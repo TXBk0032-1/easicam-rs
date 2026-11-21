@@ -1531,8 +1531,14 @@ impl Model {
 
     /// Draw everything above the video.
     pub fn draw(&self, c: &mut dyn Canvas) {
+        self.draw_base(c);
+        self.draw_top(c);
+    }
+
+    /// Toolbar and sidebar. The view paints the sidebar thumbnails over this, then
+    /// calls [`Self::draw_top`].
+    pub fn draw_base(&self, c: &mut dyn Canvas) {
         let m = self.metrics;
-        let (w, _) = self.size;
         let l = self.layout();
 
         if !self.has_frame {
@@ -1720,6 +1726,14 @@ impl Model {
             c.polyline(&[(s.x, s.y), (s.x, s.bottom())], theme::SEPARATOR, 1.0);
         }
         self.draw_items(c, &l, true);
+    }
+
+    /// Menus, popups, forms and the toast: drawn after the sidebar thumbnails so
+    /// nothing the view paints later covers them.
+    pub fn draw_top(&self, c: &mut dyn Canvas) {
+        let m = self.metrics;
+        let (w, _) = self.size;
+        let l = self.layout();
 
         if let Some((rect, entries)) = &l.menu {
             panel(c, *rect, &m);

@@ -1807,7 +1807,7 @@ impl Ui {
         }
         let mut c = GdiCanvas(hdc);
         self.model.has_frame = true;
-        self.model.draw(&mut c);
+        self.model.draw_base(&mut c);
         for (id, r) in self.model.thumbnail_rects() {
             if let Some(f) = self.thumbnails.get(&id) {
                 unsafe {
@@ -1816,6 +1816,7 @@ impl Ui {
             }
         }
         self.model.draw_thumbnail_overlays(&mut c);
+        self.model.draw_top(&mut c);
         draw_overlay(
             &mut c,
             &self.model,
@@ -2119,7 +2120,7 @@ impl D2d {
                 write: &self.write,
                 formats: &mut self.formats,
             };
-            model.draw(&mut canvas);
+            model.draw_base(&mut canvas);
             for (id, r) in model.thumbnail_rects() {
                 if let Some((bmp, w, h)) = self.thumbnails.get(&id) {
                     let dest = fit_rect(*w, *h, r);
@@ -2134,6 +2135,7 @@ impl D2d {
                 }
             }
             model.draw_thumbnail_overlays(&mut canvas);
+            model.draw_top(&mut canvas);
             draw_overlay(&mut canvas, model, session, drag, countdown);
             if let (Some((id, _, _)), Some(point)) = (drag, drag_point) {
                 if let Some(cell) = session.cells().iter().find(|cell| cell.id() == id) {
