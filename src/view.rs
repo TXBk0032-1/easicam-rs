@@ -345,6 +345,8 @@ struct Ui {
     contacts: BTreeMap<u32, Contact>,
     drag: Option<(u64, Area, bool)>,
     pinch: Option<(f32, f32, Point)>,
+    /// A camera frame arrived since the last render and must be uploaded.
+    upload: bool,
     dirty: bool,
     last_snapshot: Instant,
     countdown: Option<(Instant, u8)>,
@@ -452,6 +454,7 @@ fn ui_main(
             contacts: BTreeMap::new(),
             drag: None,
             pinch: None,
+            upload: false,
             dirty: false,
             last_snapshot: Instant::now(),
             countdown: None,
@@ -1075,7 +1078,10 @@ impl Ui {
             let _ = self.recycle.send(old.data);
         }
         self.model.has_frame = true;
-        self.present(hwnd, true);
+        // Rendered with the next WM_PAINT, after pending input, so a busy camera
+        // never holds the pen's points back behind a frame of its own.
+        self.upload = true;
+        self.invalidate(hwnd);
     }
     fn work_results(&mut self, hwnd: HWND) {
         let mut received = false;
@@ -1893,7 +1899,8 @@ impl Ui {
     }
     fn paint(&mut self, hwnd: HWND, hdc: HDC) {
         if matches!(self.renderer, Renderer::D2d(_)) {
-            self.present(hwnd, false);
+            let upload = std::mem::take(&mut self.upload);
+            self.present(hwnd, upload);
             return;
         }
         let (w, h) = client_size(hwnd);
