@@ -1411,7 +1411,13 @@ impl Ui {
                     .unwrap()
                     .get(i)
                     .map(|(_, l)| l.clone());
-                if let Some(link) = link {
+                let open = self.shared.link.lock().unwrap().clone();
+                let same =
+                    matches!((&link, &open), (Some(l), Some((o, _))) if camera::same_link(l, o));
+                // Choosing the open camera only returns to live; reopening it would
+                // blank the picture for seconds.
+                if let (Some(link), false) = (link, same) {
+                    // Only presenters are remembered across starts (see platform).
                     let mut s = self.store.settings();
                     s.device_link = Some(link.clone());
                     if let Err(e) = self.store.save_settings(s) {

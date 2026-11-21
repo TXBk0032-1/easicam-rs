@@ -92,7 +92,11 @@ impl LivePlatform {
                     cam: None,
                     epoch: 0,
                     pool: None,
-                    selected_link: settings.device_link,
+                    // Every start opens an SC presenter by default; a saved choice
+                    // is reused only if it is a presenter itself (§4.4).
+                    selected_link: settings
+                        .device_link
+                        .filter(|link| crate::camera::presenter_model(link).is_some()),
                     resolution: settings.resolution,
                     prefer_high_frame_rate: settings.prefer_high_frame_rate,
                 }
