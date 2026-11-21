@@ -23,6 +23,7 @@ pub mod session;
 pub mod state;
 pub mod storage;
 pub mod theme;
+pub mod touch;
 pub mod ui;
 pub mod whiteboard;
 pub mod yuy2;

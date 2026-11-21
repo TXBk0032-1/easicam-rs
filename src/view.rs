@@ -22,6 +22,7 @@ use crate::render_canvas::{D2dCanvas, GdiCanvas};
 use crate::resident::Msg;
 use crate::session::{Area, Instance, Point, Session, Source, Stroke, ViewTransform};
 use crate::state::Event;
+use crate::touch::{Device, Region, Sample, Tool, Touches};
 use crate::storage::{Pixels, Recovery, SavedPhoto, Store};
 use crate::ui::{Command, Mode, Model};
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,15 @@ const PREDICT_MAX: f32 = 12.0;
 /// How far smoothed ink may stray from its true curve, in pixels; Direct2D
 /// flattens curves to the same tolerance.
 const INK_TOLERANCE: f32 = 0.25;
+/// Eraser radius, in window pixels.
+const ERASER_PX: f32 = 18.0;
+/// The smallest touch taken for a palm, shorter and longer side in mm: wider
+/// than a thumb pressed flat, narrower than the side of a fist.
+const PALM_MM: (f32, f32) = (25.0, 35.0);
+/// Tablet input service flags (WM_TABLET_QUERYSYSTEMGESTURESTATUS): no press
+/// and hold, no tap and barrel feedback, no flicks.
+const WM_TABLET_QUERYSYSTEMGESTURESTATUS: u32 = 0x02CC;
+const TABLET_GESTURES_OFF: isize = 0x1 | 0x8 | 0x10 | 0x1_0000 | 0x8_0000 | 0x10_0000;
 
 /// Interface class of Media Foundation video capture devices.
 const KSCATEGORY_VIDEO_CAMERA: GUID = GUID::from_u128(0xe5323777_f976_4f5b_9b55_b94699c46e44);
@@ -325,13 +335,6 @@ impl Drop for Worker {
         }
     }
 }
-struct Contact {
-    start: Point,
-    point: Point,
-    at: Instant,
-    cell: u64,
-    overlay: bool,
-}
 struct Ui {
     handle: ViewHandle,
     inbox: Sender<Msg>,
@@ -353,16 +356,17 @@ struct Ui {
     camera_keys: Option<(String, crate::device_keys::KeyReceiver)>,
     generation: u64,
     initial_recovery: Option<Recovery<SavedSession>>,
-    contacts: BTreeMap<u32, Contact>,
+    /// Contacts on the pictures: writing, erasing and gestures.
+    touches: Touches,
+    /// The pointer pressing the toolbar or a menu; one at a time.
+    overlay: Option<u32>,
+    /// A comparison cell being dragged to another place.
     drag: Option<(u64, Area, bool)>,
-    pinch: Option<(f32, f32, Point)>,
-    /// Recent window positions of the pen stroke being drawn, for predicting
-    /// where its tip is by the time the frame shows.
-    tip: crate::ink_predict::Predictor,
-    /// When the last pen sample arrived, to stop predicting once the pen rests.
-    tip_arrival: Option<Instant>,
-    /// Device time (ms) of the input sample being handled.
-    input_ms: f64,
+    /// The pointer dragging it, and where it is.
+    dragging: Option<(u32, Point)>,
+    /// The smallest touch taken for a palm, in window pixels, where the
+    /// screen's physical size is known.
+    palm: Option<(f32, f32)>,
     /// A camera frame arrived since the last render and must be uploaded.
     upload: bool,
     dirty: bool,
@@ -418,6 +422,7 @@ fn ui_main(
             return;
         }
     };
+    unsafe { touch_setup(hwnd) };
     let store = match Store::open() {
         Ok(s) => s,
         Err(e) => {
@@ -469,12 +474,11 @@ fn ui_main(
             camera_keys: None,
             generation: 1,
             initial_recovery: recovery,
-            contacts: BTreeMap::new(),
+            touches: Touches::default(),
+            overlay: None,
             drag: None,
-            pinch: None,
-            tip: Default::default(),
-            tip_arrival: None,
-            input_ms: 0.0,
+            dragging: None,
+            palm: None,
             upload: false,
             dirty: false,
             last_snapshot: Instant::now(),
@@ -500,6 +504,61 @@ fn ui_main(
     }
     UI.with(|c| c.borrow_mut().take());
 }
+/// Touch and pen go to the ink without Windows drawing its own feedback over
+/// them or turning a held finger into a right click, and swipes in from the
+/// screen edge do not open the system panels while the window covers it.
+unsafe fn touch_setup(hwnd: HWND) {
+    use windows::Win32::UI::Controls::*;
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    unsafe {
+        let off = windows::core::BOOL(0);
+        for kind in [
+            FEEDBACK_TOUCH_CONTACTVISUALIZATION,
+            FEEDBACK_PEN_BARRELVISUALIZATION,
+            FEEDBACK_PEN_TAP,
+            FEEDBACK_PEN_DOUBLETAP,
+            FEEDBACK_PEN_PRESSANDHOLD,
+            FEEDBACK_PEN_RIGHTTAP,
+            FEEDBACK_TOUCH_TAP,
+            FEEDBACK_TOUCH_DOUBLETAP,
+            FEEDBACK_TOUCH_PRESSANDHOLD,
+            FEEDBACK_TOUCH_RIGHTTAP,
+            FEEDBACK_GESTURE_PRESSANDTAP,
+        ] {
+            let _ = SetWindowFeedbackSetting(
+                hwnd,
+                kind,
+                0,
+                size_of::<windows::core::BOOL>() as u32,
+                Some((&off as *const windows::core::BOOL).cast()),
+            );
+        }
+        // PKEY_EdgeGesture_DisableTouchWhenFullscreen.
+        if let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) {
+            let key = PROPERTYKEY {
+                fmtid: GUID::from_u128(0x32ce38b2_2c9a_41b1_9bc5_b3784394aa44),
+                pid: 2,
+            };
+            let on = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(true);
+            let _ = store.SetValue(&key, &on);
+        }
+    }
+}
+
+/// The smallest palm in window pixels, from the screen's size in mm as its
+/// EDID gives it; none when the monitor does not say.
+fn palm_px(hwnd: HWND) -> Option<(f32, f32)> {
+    unsafe {
+        let hdc = GetDC(Some(hwnd));
+        let (mm, px) = (GetDeviceCaps(Some(hdc), HORZSIZE), GetDeviceCaps(Some(hdc), HORZRES));
+        ReleaseDC(Some(hwnd), hdc);
+        (mm > 0 && px > 0).then(|| {
+            let per_mm = px as f32 / mm as f32;
+            (PALM_MM.0 * per_mm, PALM_MM.1 * per_mm)
+        })
+    }
+}
+
 unsafe fn create_window() -> Result<HWND> {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -650,6 +709,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE => {
+                DEVICE_RECTS.with(|d| d.borrow_mut().clear());
                 if !IsIconic(hwnd).as_bool() {
                     cover_monitor(hwnd);
                     with_ui(|ui| ui.resize(hwnd));
@@ -677,86 +737,66 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         x: lp.0 as i16 as f32,
                         y: (lp.0 >> 16) as i16 as f32,
                     };
+                    let sample = |point: Point, time: f64| Sample {
+                        point,
+                        time,
+                        ..Default::default()
+                    };
+                    let now = GetMessageTime() as u32 as f64;
                     with_ui(|ui| match msg {
                         WM_LBUTTONDOWN => {
                             SetCapture(hwnd);
                             mouse_trail(hwnd, lp, false);
-                            ui.input_ms = GetMessageTime() as u32 as f64;
-                            ui.pointer_down(hwnd, 0, p);
+                            ui.pointer_down(hwnd, 0, Device::Mouse, sample(p, now));
                         }
                         WM_LBUTTONUP => {
-                            ui.pointer_up(hwnd, 0, p);
+                            ui.pointer_up(hwnd, 0, sample(p, now), false);
                             let _ = ReleaseCapture();
                         }
                         // While a button is down, replay the moves Windows merged.
-                        _ if ui.contacts.contains_key(&0) => {
+                        _ if ui.pressed(0) => {
                             for (p, ms) in mouse_trail(hwnd, lp, true) {
-                                ui.input_ms = ms;
-                                ui.pointer_move(hwnd, 0, p);
+                                ui.pointer_move(hwnd, 0, sample(p, ms));
                             }
                         }
-                        _ => ui.pointer_move(hwnd, 0, p),
+                        _ => ui.pointer_move(hwnd, 0, sample(p, now)),
                     });
                 }
                 LRESULT(0)
             }
             WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
                 let id = (wp.0 & 0xffff) as u32;
-                let mut info = POINTER_INFO::default();
-                if GetPointerInfo(id, &mut info).is_ok() {
-                    let client = |mut pos: POINT| {
-                        let _ = ScreenToClient(hwnd, &mut pos);
-                        Point {
-                            x: pos.x as f32,
-                            y: pos.y as f32,
-                        }
-                    };
-                    // An update carries the samples merged into it; replay them
-                    // oldest first so fast strokes keep their shape.
-                    let mut points = Vec::new();
-                    if msg == WM_POINTERUPDATE && info.historyCount > 1 {
-                        let mut count = info.historyCount.min(256);
-                        let mut history = vec![POINTER_INFO::default(); count as usize];
-                        if GetPointerInfoHistory(id, &mut count, Some(history.as_mut_ptr())).is_ok()
-                        {
-                            let count = (count as usize).min(history.len());
-                            points.extend(
-                                history[1..count]
-                                    .iter()
-                                    .rev()
-                                    .map(|h| (client(h.ptPixelLocation), pointer_ms(h))),
-                            );
-                        }
-                    }
-                    let p = client(info.ptPixelLocation);
-                    points.push((p, pointer_ms(&info)));
+                if let Some((device, samples, flags)) =
+                    pointer_samples(hwnd, id, msg == WM_POINTERUPDATE)
+                {
+                    let canceled = flags.0 & POINTER_FLAG_CANCELED.0 != 0;
+                    let last = *samples.last().expect("at least the current sample");
                     with_ui(|ui| match msg {
-                        WM_POINTERDOWN => {
-                            ui.input_ms = pointer_ms(&info);
-                            ui.pointer_down(hwnd, id, p)
-                        }
-                        WM_POINTERUP => ui.pointer_up(hwnd, id, p),
+                        WM_POINTERDOWN => ui.pointer_down(hwnd, id, device, last),
+                        WM_POINTERUP => ui.pointer_up(hwnd, id, last, canceled),
                         _ => {
-                            for (p, ms) in points {
-                                ui.input_ms = ms;
-                                ui.pointer_move(hwnd, id, p);
+                            for s in samples {
+                                ui.pointer_move(hwnd, id, s);
                             }
                         }
                     });
                 }
                 LRESULT(0)
             }
-            WM_POINTERCAPTURECHANGED | WM_CAPTURECHANGED => {
-                with_ui(|ui| {
-                    ui.contacts.clear();
-                    ui.model.pointer_cancel();
-                    ui.drag = None;
-                    ui.pinch = None;
-                    ui.session.current_mut().cancel_stroke();
-                    ui.invalidate(hwnd);
-                });
+            WM_POINTERCAPTURECHANGED => {
+                let id = (wp.0 & 0xffff) as u32;
+                with_ui(|ui| ui.pointer_cancel(hwnd, id));
                 LRESULT(0)
             }
+            WM_CAPTURECHANGED => {
+                with_ui(|ui| ui.pointer_cancel(hwnd, 0));
+                LRESULT(0)
+            }
+            WM_POINTERDEVICECHANGE => {
+                DEVICE_RECTS.with(|d| d.borrow_mut().clear());
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_TABLET_QUERYSYSTEMGESTURESTATUS => LRESULT(TABLET_GESTURES_OFF),
             WM_MOUSEWHEEL => {
                 // The wheel scrolls the sidebar under the pointer and zooms elsewhere.
                 let mut at = POINT {
@@ -769,15 +809,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         ui.model.scroll((wp.0 >> 16) as i16 as i32);
                         ui.ensure_images();
                     } else {
-                        let v = &mut ui.session.current_mut().transform;
-                        v.set_zoom(
-                            v.zoom
-                                * if (wp.0 >> 16) as i16 > 0 {
-                                    1.14
-                                } else {
-                                    1.0 / 1.14
-                                },
-                        );
+                        // Zoom the picture under the pointer, about the pointer.
+                        let at = Point {
+                            x: at.x as f32,
+                            y: at.y as f32,
+                        };
+                        let factor = if (wp.0 >> 16) as i16 > 0 {
+                            1.14
+                        } else {
+                            1.0 / 1.14
+                        };
+                        if let Some(region) = ui.picture_at(at)
+                            && let Some(i) = ui.session.instance_mut(region.id)
+                        {
+                            crate::touch::zoom_about(&mut i.transform, region.rect, at, at, factor);
+                        }
                         ui.dirty = true;
                     }
                     ui.invalidate(hwnd);
@@ -929,9 +975,10 @@ impl Ui {
         self.visible = false;
         // A held picture never outlives the window (it would look like a hang).
         self.frozen = false;
-        self.contacts.clear();
+        self.touches = Touches::default();
+        self.overlay = None;
         self.drag = None;
-        self.pinch = None;
+        self.dragging = None;
         self.countdown = None;
         if let Some(f) = self.current.take() {
             let _ = self.recycle.send(f.data);
@@ -1277,22 +1324,22 @@ impl Ui {
             }
             self.invalidate(hwnd);
         }
-        if self.contacts.len() == 1
+        // Holding a cell still in the move mode picks it up to drag elsewhere.
+        if let Some((id, cell, start, at, point)) = self.touches.only()
+            && self.overlay.is_none()
+            && self.drag.is_none()
             && self.model.mode == Mode::Move
             && self.session.comparison_active
             && self.session.fullscreen_cell_id().is_none()
+            && at.elapsed() >= Duration::from_millis(550)
+            && dist(start, point) < 12.0
         {
-            let c = self.contacts.values().next().unwrap();
-            if !c.overlay
-                && c.at.elapsed() >= Duration::from_millis(550)
-                && dist(c.start, c.point) < 12.0
-                && self.drag.is_none()
-            {
-                if let Some(cell) = self.session.cells().iter().find(|cell| cell.id() == c.cell) {
-                    self.drag = Some((c.cell, cell.area, false));
-                }
-                self.invalidate(hwnd);
+            if let Some(c) = self.session.cells().iter().find(|c| c.id() == cell) {
+                self.drag = Some((cell, c.area, false));
+                self.dragging = Some((id, point));
+                self.touches.forget(&mut self.session, id);
             }
+            self.invalidate(hwnd);
         }
         if self.dirty && self.last_snapshot.elapsed() >= Duration::from_millis(500) {
             // One lightweight snapshot per 500 ms, only while active and changed.
@@ -1675,11 +1722,18 @@ impl Ui {
             vec![(self.session.current(), v)]
         }
     }
-    fn region_at(&self, p: Point) -> Option<(u64, Rect, Source)> {
-        self.regions()
+    /// The picture under `p`.
+    fn picture_at(&self, p: Point) -> Option<Region> {
+        let (i, rect) = self
+            .regions()
             .into_iter()
-            .find(|(_, r)| r.contains(p.x, p.y))
-            .map(|(i, r)| (i.id, r, i.source))
+            .find(|(_, r)| r.contains(p.x, p.y))?;
+        let (w, h) = self.dimensions(i.source);
+        Some(Region {
+            id: i.id,
+            rect,
+            image: (w, h),
+        })
     }
     fn dimensions(&self, source: Source) -> (f32, f32) {
         let f = match source {
@@ -1689,191 +1743,111 @@ impl Ui {
         f.map(|f| (f.width as f32, f.height as f32))
             .unwrap_or((1920.0, 1080.0))
     }
-    fn current_image_point(&self, p: Point) -> (Point, f32) {
-        let i = self.session.current();
-        let r = self
-            .regions()
-            .iter()
-            .find(|(j, _)| j.id == i.id)
-            .map(|(_, r)| *r)
-            .unwrap_or(self.model.video_rect());
-        let (w, h) = self.dimensions(i.source);
-        let q = i.transform.screen_to_image(
-            w,
-            h,
-            r.w,
-            r.h,
-            Point {
-                x: p.x - r.x,
-                y: p.y - r.y,
+    fn touch_settings(&self) -> crate::touch::Settings {
+        crate::touch::Settings {
+            tool: match self.model.mode {
+                Mode::Pen => Tool::Pen,
+                Mode::Eraser => Tool::Eraser,
+                Mode::Move => Tool::Move,
             },
-        );
-        let a = i
-            .transform
-            .image_to_screen(w, h, r.w, r.h, Point { x: 0.0, y: 0.0 });
-        let b = i
-            .transform
-            .image_to_screen(w, h, r.w, r.h, Point { x: 1.0, y: 0.0 });
-        (q, dist(a, b).max(0.001))
+            color: self.model.pen_color,
+            width: self.model.pen_stroke_px(),
+            eraser: ERASER_PX,
+            dip: self.model.metrics.radius / crate::theme::Metrics::BASE.radius,
+            palm: self.palm,
+        }
     }
-    fn pointer_down(&mut self, hwnd: HWND, id: u32, p: Point) {
+    /// Pointer `id` is pressing something: the toolbar, a cell or a picture.
+    fn pressed(&self, id: u32) -> bool {
+        self.overlay == Some(id)
+            || self.dragging.is_some_and(|(d, _)| d == id)
+            || self.touches.contains(id)
+    }
+    fn pointer_down(&mut self, hwnd: HWND, id: u32, device: Device, s: Sample) {
         if self.countdown.is_some() {
             return;
         }
-        let overlay = self.model.pointer_down(p.x, p.y);
-        let cell = if !overlay {
-            self.region_at(p).map(|(id, _, _)| id).unwrap_or(0)
-        } else {
-            0
-        };
-        if let Some(first) = self.contacts.values().next() {
-            if first.overlay || overlay || first.cell != cell {
-                return;
+        let p = s.point;
+        // The toolbar and menus take one press at a time; any press closes an
+        // open menu.
+        if self.model.takes(p.x, p.y) {
+            if self.overlay.is_none() && self.model.pointer_down(p.x, p.y) {
+                self.overlay = Some(id);
             }
-        }
-        if self.session.comparison_active && !overlay {
-            self.session.select_cell(cell);
-        }
-        self.contacts.insert(
-            id,
-            Contact {
-                start: p,
-                point: p,
-                at: Instant::now(),
-                cell,
-                overlay,
-            },
-        );
-        if overlay {
             self.invalidate(hwnd);
             return;
         }
-        let same = self
-            .contacts
-            .values()
-            .filter(|c| !c.overlay && c.cell == cell)
-            .count();
-        if same == 2 {
-            self.session.current_mut().cancel_stroke();
-            self.drag = None;
-            let mut ps = self.contacts.values().filter(|c| c.cell == cell);
-            let a = ps.next().unwrap().point;
-            let b = ps.next().unwrap().point;
-            self.pinch = Some((
-                dist(a, b).max(1.0),
-                self.session.current().transform.zoom,
-                Point {
-                    x: (a.x + b.x) / 2.0,
-                    y: (a.y + b.y) / 2.0,
-                },
-            ));
-        } else if self.contacts.len() == 1 {
-            let (q, scale) = self.current_image_point(p);
-            match self.model.mode {
-                Mode::Pen => {
-                    self.tip.reset();
-                    self.note_tip(p);
-                    self.session.current_mut().pen_begin(
-                        q,
-                        self.model.pen_color,
-                        self.model.pen_stroke_px() / scale,
-                    )
-                }
-                Mode::Eraser => {
-                    self.session.current_mut().erase_at(q, 18.0 / scale);
-                }
-                Mode::Move => {}
-            }
-        }
-        self.invalidate(hwnd);
-    }
-    fn pointer_move(&mut self, hwnd: HWND, id: u32, p: Point) {
-        let Some(contact) = self.contacts.get_mut(&id) else {
-            if self.model.pointer_move(p.x, p.y) {
-                self.invalidate(hwnd);
-            }
+        let Some(region) = self.picture_at(p) else {
             return;
         };
-        let old = contact.point;
-        contact.point = p;
-        if contact.overlay {
+        if self.session.comparison_active {
+            self.session.select_cell(region.id);
+        }
+        let settings = self.touch_settings();
+        self.touches
+            .down(&mut self.session, &settings, region, id, device, s);
+        self.invalidate(hwnd);
+    }
+    fn pointer_move(&mut self, hwnd: HWND, id: u32, s: Sample) {
+        let p = s.point;
+        if self.overlay == Some(id) {
             self.model.pointer_move(p.x, p.y);
             self.invalidate(hwnd);
             return;
         }
-        if let Some((initial, zoom, center)) = self.pinch {
-            let active = self.session.current().id;
-            let points: Vec<_> = self
-                .contacts
-                .values()
-                .filter(|c| !c.overlay && c.cell == active)
-                .map(|c| c.point)
-                .collect();
-            if points.len() == 2 {
-                let a = points[0];
-                let b = points[1];
-                let t = &mut self.session.current_mut().transform;
-                t.set_zoom(zoom * dist(a, b) / initial);
-                let now = Point {
-                    x: (a.x + b.x) / 2.0,
-                    y: (a.y + b.y) / 2.0,
-                };
-                t.pan_x += now.x - center.x;
-                t.pan_y += now.y - center.y;
-                self.pinch = Some((initial, zoom, now));
-            }
-        } else if self.contacts.len() == 1 {
+        if self.dragging.is_some_and(|(d, _)| d == id) {
+            self.dragging = Some((id, p));
             if let Some((cell, _, _)) = self.drag {
                 let area = self.drop_area(p);
                 let mut preview = self.session.clone();
                 let valid = self.model.video_rect().contains(p.x, p.y)
                     && preview.apply_drop(cell, area).is_ok();
                 self.drag = Some((cell, area, valid));
-            } else {
-                let (q, scale) = self.current_image_point(p);
-                match self.model.mode {
-                    Mode::Pen => {
-                        self.note_tip(p);
-                        self.session.current_mut().pen_append(q);
-                    }
-                    Mode::Eraser => {
-                        self.session.current_mut().erase_at(q, 18.0 / scale);
-                    }
-                    Mode::Move => {
-                        let t = &mut self.session.current_mut().transform;
-                        t.pan_x += p.x - old.x;
-                        t.pan_y += p.y - old.y;
-                    }
-                }
             }
+            self.invalidate(hwnd);
+            return;
         }
+        if !self.touches.contains(id) {
+            // A mouse or a pen hovering.
+            if self.model.pointer_move(p.x, p.y) {
+                self.invalidate(hwnd);
+            }
+            return;
+        }
+        let settings = self.touch_settings();
+        self.touches.moved(&mut self.session, &settings, id, s);
         self.invalidate(hwnd);
     }
-    fn pointer_up(&mut self, hwnd: HWND, id: u32, p: Point) {
-        let Some(contact) = self.contacts.remove(&id) else {
-            return;
-        };
-        if contact.overlay {
-            if let Some(cmd) = self.model.pointer_up(p.x, p.y) {
+    /// Pointer `id` lifted; `canceled` when the system took it away, which
+    /// keeps nothing it was doing.
+    fn pointer_up(&mut self, hwnd: HWND, id: u32, s: Sample, canceled: bool) {
+        if self.overlay == Some(id) {
+            self.overlay = None;
+            if canceled {
+                self.model.pointer_cancel();
+            } else if let Some(cmd) = self.model.pointer_up(s.point.x, s.point.y) {
                 self.command(hwnd, cmd);
             }
-        } else if let Some((cell, area, valid)) = self.drag.take() {
-            if valid {
+        } else if self.dragging.is_some_and(|(d, _)| d == id) {
+            self.dragging = None;
+            if let Some((cell, area, true)) = self.drag.take()
+                && !canceled
+            {
                 let _ = self.session.apply_drop(cell, area);
             }
-        } else if self.pinch.is_none() {
-            self.session.current_mut().pen_end();
+        } else if self.touches.contains(id) {
+            self.touches.up(&mut self.session, id, canceled);
+        } else {
+            return;
         }
-        self.tip.reset();
-        self.tip_arrival = None;
         self.animate(hwnd);
-        if self.contacts.len() < 2 {
-            self.pinch = None;
-        }
         self.dirty = true;
         self.sync_model();
         self.ensure_images();
         self.invalidate(hwnd);
+    }
+    fn pointer_cancel(&mut self, hwnd: HWND, id: u32) {
+        self.pointer_up(hwnd, id, Sample::default(), true);
     }
     fn drop_area(&self, p: Point) -> Area {
         let r = self.model.video_rect();
@@ -1896,6 +1870,7 @@ impl Ui {
         let (w, h) = client_size(hwnd);
         self.model.metrics = crate::theme::Metrics::for_window(unsafe { GetDpiForWindow(hwnd) }, w);
         self.model.resize(w as f32, h as f32);
+        self.palm = palm_px(hwnd);
         self.ensure_images();
         if let Renderer::D2d(r) = &mut self.renderer {
             if unsafe { r.resize() }.is_err() {
@@ -1909,8 +1884,9 @@ impl Ui {
         if !self.visible {
             return;
         }
-        let tip = self.predicted_tip();
-        if tip.is_some() {
+        let max = PREDICT_MAX * self.model.metrics.radius / crate::theme::Metrics::BASE.radius;
+        let tips = self.touches.tips(PREDICT_AHEAD_MS, PREDICT_STALE, max);
+        if !tips.is_empty() {
             unsafe {
                 SetTimer(
                     Some(hwnd),
@@ -1933,9 +1909,9 @@ impl Ui {
                 &self.session,
                 &self.model,
                 self.drag,
-                self.contacts.values().next().map(|contact| contact.point),
+                self.dragging.map(|(_, point)| point),
                 self.countdown,
-                tip,
+                &tips,
             )
         } {
             crate::diagnostic!("render failed: {e}");
@@ -1947,19 +1923,6 @@ impl Ui {
         if let (true, Renderer::D2d(r)) = (self.visible, &mut self.renderer) {
             r.wait_ready();
         }
-    }
-    /// Where the pen tip will be about one frame from now, by its recent speed.
-    fn predicted_tip(&self) -> Option<Point> {
-        if self.tip_arrival?.elapsed() > PREDICT_STALE {
-            return None;
-        }
-        let max = PREDICT_MAX * self.model.metrics.radius / crate::theme::Metrics::BASE.radius;
-        let (x, y) = self.tip.predict(PREDICT_AHEAD_MS, max)?;
-        Some(Point { x, y })
-    }
-    fn note_tip(&mut self, p: Point) {
-        self.tip.push(self.input_ms, p.x, p.y);
-        self.tip_arrival = Some(Instant::now());
     }
     fn paint(&mut self, hwnd: HWND, hdc: HDC) {
         if matches!(self.renderer, Renderer::D2d(_)) {
@@ -2010,14 +1973,14 @@ impl Ui {
             self.drag,
             self.countdown,
         );
-        if let (Some((id, _, _)), Some(contact)) = (self.drag, self.contacts.values().next()) {
+        if let (Some((id, _, _)), Some((_, point))) = (self.drag, self.dragging) {
             if let Some(cell) = self.session.cells().iter().find(|cell| cell.id() == id) {
                 let frame = match cell.instance.source {
                     Source::Live => self.current.as_ref(),
                     Source::Photo(id) => self.images.get(&id),
                 };
                 if let Some(frame) = frame {
-                    let r = drag_thumbnail_rect(contact.point);
+                    let r = drag_thumbnail_rect(point);
                     unsafe {
                         gdi_thumbnail(hdc, frame, r);
                     }
@@ -2279,7 +2242,7 @@ impl D2d {
         drag: Option<(u64, Area, bool)>,
         drag_point: Option<Point>,
         countdown: Option<(Instant, u8)>,
-        tip: Option<Point>,
+        tips: &[(u32, Point)],
     ) -> Result<()> {
         unsafe {
             if let Some(f) = live {
@@ -2367,14 +2330,14 @@ impl D2d {
                     );
                     self.ctx.SetTransform(&identity());
                     self.ink.draw(&self.ctx, i.id);
-                    if let Some(s) = i.pending() {
-                        let mut c = D2dCanvas {
-                            ctx: &self.ctx,
-                            write: &self.write,
-                            formats: &mut self.formats,
-                        };
-                        let tip = tip.filter(|_| i.id == session.current().id);
-                        InkView::new(i, r, *w as f32, *h as f32).stroke(&mut c, s, tip);
+                    let mut c = D2dCanvas {
+                        ctx: &self.ctx,
+                        write: &self.write,
+                        formats: &mut self.formats,
+                    };
+                    let v = InkView::new(i, r, *w as f32, *h as f32);
+                    for (pointer, s) in i.pending() {
+                        v.stroke(&mut c, s, tip_of(tips, pointer));
                     }
                 } else {
                     let mut c = D2dCanvas {
@@ -2639,38 +2602,62 @@ impl<'a> InkView<'a> {
             scale: (r.w / rw).min(r.h / rh) * t.zoom,
         }
     }
-    /// Draw `s` smoothed. `tip` extends it to where the pen is predicted to be
-    /// (window coordinates); it is never stored.
+    /// Draw `s` smoothed, as wide as its pressure where it has one. `tip`
+    /// extends it to where the pen is predicted to be (window coordinates);
+    /// it is never stored.
     fn stroke(&self, c: &mut dyn Canvas, s: &Stroke, tip: Option<Point>) {
         let (w, h, r) = (self.image.0, self.image.1, self.r);
-        let mut p: Vec<_> = s
+        let at = |p: &Point| {
+            let q = self.t.image_to_screen(w, h, r.w, r.h, *p);
+            (q.x + r.x, q.y + r.y)
+        };
+        let width = s.width * self.scale;
+        if s.pressure.is_empty() {
+            let mut p: Vec<_> = s.points.iter().map(at).collect();
+            if let Some(t) = tip {
+                p.push((t.x, t.y));
+            }
+            c.stroke_path(
+                &crate::canvas::smooth(&p, INK_TOLERANCE),
+                Color(s.color),
+                width,
+            );
+            return;
+        }
+        let mut p: Vec<(f32, f32, f32)> = s
             .points
             .iter()
-            .map(|p| {
-                let q = self.t.image_to_screen(w, h, r.w, r.h, *p);
-                (q.x + r.x, q.y + r.y)
+            .zip(&s.pressure)
+            .map(|(q, &pressure)| {
+                let (x, y) = at(q);
+                (x, y, width * crate::session::pressure_scale(pressure) * 0.5)
             })
             .collect();
-        if let Some(t) = tip {
-            p.push((t.x, t.y));
+        if let (Some(t), Some(&(_, _, radius))) = (tip, p.last()) {
+            p.push((t.x, t.y, radius));
         }
-        c.stroke_path(
-            &crate::canvas::smooth(&p, INK_TOLERANCE),
+        let smooth = crate::canvas::smooth_with(&p, INK_TOLERANCE);
+        c.fill_union(
+            &crate::canvas::stroke_outline(&smooth, INK_TOLERANCE),
             Color(s.color),
-            s.width * self.scale,
         );
     }
 }
 
-/// Every stroke of one picture, drawn afresh. `tip` extends the stroke being
-/// drawn to where the pen is predicted to be.
-fn draw_ink(c: &mut dyn Canvas, i: &Instance, r: Rect, w: f32, h: f32, tip: Option<Point>) {
+/// The predicted tip of the stroke `pointer` draws.
+fn tip_of(tips: &[(u32, Point)], pointer: u32) -> Option<Point> {
+    tips.iter().find(|(p, _)| *p == pointer).map(|(_, t)| *t)
+}
+
+/// Every stroke of one picture, drawn afresh. `tips` extend the strokes being
+/// drawn to where their pens are predicted to be.
+fn draw_ink(c: &mut dyn Canvas, i: &Instance, r: Rect, w: f32, h: f32, tips: &[(u32, Point)]) {
     let v = InkView::new(i, r, w, h);
     for s in &i.strokes {
         v.stroke(c, s, None);
     }
-    if let Some(s) = i.pending() {
-        v.stroke(c, s, tip);
+    for (pointer, s) in i.pending() {
+        v.stroke(c, s, tip_of(tips, pointer));
     }
 }
 
@@ -2952,7 +2939,7 @@ unsafe fn gdi_region(hdc: HDC, frame: Option<&Frame>, i: &Instance, r: Rect, mod
                 r,
                 f.width as f32,
                 f.height as f32,
-                None,
+                &[],
             );
         } else if i.source == Source::Live {
             model.draw_live_placeholder(&mut GdiCanvas(hdc), r);
@@ -2961,6 +2948,121 @@ unsafe fn gdi_region(hdc: HDC, frame: Option<&Frame>, i: &Instance, r: Rect, mod
         }
         let _ = RestoreDC(hdc, save);
     }
+}
+
+thread_local! {
+    /// Each pointer device's HIMETRIC rectangle and the screen pixels it maps to.
+    static DEVICE_RECTS: RefCell<HashMap<isize, Option<(RECT, RECT)>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Where a pointer sample is in the window, to a fraction of a pixel where the
+/// digitizer is finer than the screen: its HIMETRIC position mapped through
+/// the device's rectangles. The whole pixel stands where the two disagree.
+fn pointer_point(hwnd: HWND, info: &POINTER_INFO) -> Point {
+    let pixel = info.ptPixelLocation;
+    let (mut x, mut y) = (pixel.x as f64, pixel.y as f64);
+    let rects = DEVICE_RECTS.with(|d| {
+        *d.borrow_mut()
+            .entry(info.sourceDevice.0 as isize)
+            .or_insert_with(|| {
+                let (mut device, mut display) = (RECT::default(), RECT::default());
+                unsafe { GetPointerDeviceRects(info.sourceDevice, &mut device, &mut display) }
+                    .ok()
+                    .map(|_| (device, display))
+            })
+    });
+    if let Some((device, display)) = rects {
+        let span = |a: i32, b: i32| (b - a) as f64;
+        let (dw, dh) = (span(device.left, device.right), span(device.top, device.bottom));
+        if dw > 0.0 && dh > 0.0 {
+            let him = info.ptHimetricLocation;
+            let fx = display.left as f64
+                + (him.x - device.left) as f64 * span(display.left, display.right) / dw;
+            let fy = display.top as f64
+                + (him.y - device.top) as f64 * span(display.top, display.bottom) / dh;
+            if (fx - x).abs() <= 1.5 && (fy - y).abs() <= 1.5 {
+                (x, y) = (fx, fy);
+            }
+        }
+    }
+    let mut origin = POINT::default();
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut origin);
+    }
+    Point {
+        x: (x - origin.x as f64) as f32,
+        y: (y - origin.y as f64) as f32,
+    }
+}
+
+/// The samples of pointer `id` in its current message, oldest first; with
+/// `history`, those Windows merged into it come before it. Also its device
+/// and flags.
+fn pointer_samples(hwnd: HWND, id: u32, history: bool) -> Option<(Device, Vec<Sample>, POINTER_FLAGS)> {
+    let mut kind = POINTER_INPUT_TYPE::default();
+    unsafe { GetPointerType(id, &mut kind) }.ok()?;
+    /// All of `first`'s merged entries when asked for, newest first.
+    fn entries<T: Copy + Default>(
+        first: T,
+        count: u32,
+        history: bool,
+        read: impl FnOnce(&mut u32, *mut T) -> bool,
+    ) -> Vec<T> {
+        if history && count > 1 {
+            let mut n = count.min(256);
+            let mut all = vec![T::default(); n as usize];
+            if read(&mut n, all.as_mut_ptr()) {
+                all.truncate(n as usize);
+                return all;
+            }
+        }
+        vec![first]
+    }
+    let sample = |info: &POINTER_INFO| Sample {
+        point: pointer_point(hwnd, info),
+        time: pointer_ms(info),
+        ..Default::default()
+    };
+    let (device, mut samples, flags) = if kind == PT_PEN {
+        let mut pen = POINTER_PEN_INFO::default();
+        unsafe { GetPointerPenInfo(id, &mut pen) }.ok()?;
+        let all = entries(pen, pen.pointerInfo.historyCount, history, |n, out| unsafe {
+            GetPointerPenInfoHistory(id, n, Some(out)).is_ok()
+        });
+        let samples = all.iter().map(|p| Sample {
+            pressure: (p.penMask & PEN_MASK_PRESSURE != 0).then(|| (p.pressure as f32 / 1024.0).min(1.0)),
+            eraser: p.penFlags & (PEN_FLAG_INVERTED | PEN_FLAG_ERASER) != 0,
+            ..sample(&p.pointerInfo)
+        });
+        (Device::Pen, samples.collect::<Vec<_>>(), pen.pointerInfo.pointerFlags)
+    } else if kind == PT_TOUCH {
+        let mut touch = POINTER_TOUCH_INFO::default();
+        unsafe { GetPointerTouchInfo(id, &mut touch) }.ok()?;
+        let all = entries(touch, touch.pointerInfo.historyCount, history, |n, out| unsafe {
+            GetPointerTouchInfoHistory(id, n, Some(out)).is_ok()
+        });
+        let samples = all.iter().map(|t| {
+            let c = t.rcContact;
+            Sample {
+                // Touch digitizers' pressure is rarely real; the original
+                // ignores it on some boards. Pens draw with pressure.
+                contact: (t.touchMask & TOUCH_MASK_CONTACTAREA != 0)
+                    .then(|| ((c.right - c.left) as f32, (c.bottom - c.top) as f32)),
+                ..sample(&t.pointerInfo)
+            }
+        });
+        (Device::Touch, samples.collect::<Vec<_>>(), touch.pointerInfo.pointerFlags)
+    } else {
+        let mut info = POINTER_INFO::default();
+        unsafe { GetPointerInfo(id, &mut info) }.ok()?;
+        let all = entries(info, info.historyCount, history, |n, out| unsafe {
+            GetPointerInfoHistory(id, n, Some(out)).is_ok()
+        });
+        (Device::Mouse, all.iter().map(sample).collect::<Vec<_>>(), info.pointerFlags)
+    };
+    samples.reverse();
+    Some((device, samples, flags))
 }
 
 /// A pointer sample's device time in ms: the high-resolution counter when the
@@ -3106,7 +3208,7 @@ mod d2d_tests {
             );
             match layers {
                 Some(l) => l.draw(&o.ctx, i.id),
-                None => draw_ink(&mut c, i, r, IMAGE.0, IMAGE.1, None),
+                None => draw_ink(&mut c, i, r, IMAGE.0, IMAGE.1, &[]),
             }
             o.ctx.PopAxisAlignedClip();
             o.ctx.EndDraw(None, None).unwrap();
@@ -3137,11 +3239,11 @@ mod d2d_tests {
                     x: 40.0 + n as f32 * 9.0,
                     y: 60.0 + k as f32 * 70.0 + 35.0 * (n as f32 * 0.35 + k as f32).sin(),
                 };
-                i.pen_begin(at(0), color, 3.0 + k as f32);
+                i.pen_begin(0, at(0), color, 3.0 + k as f32, None);
                 for n in 1..60 {
-                    i.pen_append(at(n));
+                    i.pen_append(0, at(n), None);
                 }
-                i.pen_end();
+                i.pen_end(0);
             };
             let mut layers = InkLayers::default();
             let mut check = |s: &Session, what: &str| {
@@ -3170,21 +3272,65 @@ mod d2d_tests {
         }
     }
 
+    /// Rows of the frame column `x` covered by ink (red over the grey).
+    fn inked_rows(px: &[u8], width: u32, x: u32) -> usize {
+        px.chunks_exact(width as usize * 4)
+            .filter(|row| {
+                let p = &row[x as usize * 4..x as usize * 4 + 4];
+                p[2] > 200 && p[1] < 80
+            })
+            .count()
+    }
+
+    /// A pen pressing harder draws wider, and its layer matches it drawn afresh.
+    #[test]
+    fn pressure_widens_the_ink() {
+        unsafe {
+            let size = (400, 120);
+            let mut o = offscreen(D3D_DRIVER_TYPE_WARP, size.0, size.1);
+            let r = Rect::new(0.0, 0.0, 400.0, 120.0);
+            let mut s = Session::new();
+            // The picture is 640x480 in a 400x120 region: 0.25 window px per
+            // image px, centred at window x 120..280, so 40 image px of width
+            // are 10 window px and image x 80..560 is window x 140..260.
+            let i = s.current_mut();
+            i.pen_begin(0, Point { x: 80.0, y: 240.0 }, 0xFFFF0000, 40.0, Some(0.0));
+            for n in 1..=40 {
+                let p = Point {
+                    x: 80.0 + n as f32 * 12.0,
+                    y: 240.0,
+                };
+                i.pen_append(0, p, Some(n as f32 / 40.0));
+            }
+            let live = ink_frame(&mut o, None, s.current(), r, size);
+            s.current_mut().pen_end(0);
+            let direct = ink_frame(&mut o, None, s.current(), r, size);
+            assert_eq!(live, direct, "drawn the same while drawing and after");
+            let mut layers = InkLayers::default();
+            let layered = ink_frame(&mut o, Some(&mut layers), s.current(), r, size);
+            assert!(max_difference(&direct, &layered) <= 3);
+            // Window x 150 is pressed at 1/12, 3.75 px wide; x 250 at 11/12,
+            // 16.25 px wide.
+            let light = inked_rows(&direct, size.0, 150);
+            let heavy = inked_rows(&direct, size.0, 250);
+            assert!((3..=4).contains(&light), "light {light}");
+            assert!((15..=17).contains(&heavy), "heavy {heavy}");
+        }
+    }
+
     /// 40 strokes of 400 samples each across a 1920x1080 picture: a full board.
     fn busy_session() -> Session {
         let mut s = Session::new();
         for k in 0..40 {
             let i = s.current_mut();
             let y0 = 40.0 + k as f32 * 25.0;
-            i.pen_begin(Point { x: 50.0, y: y0 }, 0xFFFF1000, 3.0);
+            i.pen_begin(0, Point { x: 50.0, y: y0 }, 0xFFFF1000, 3.0, None);
             for n in 1..400 {
                 let x = 50.0 + n as f32 * 4.5;
-                i.pen_append(Point {
-                    x,
-                    y: y0 + (x / 40.0).sin() * 12.0,
-                });
+                let y = y0 + (x / 40.0).sin() * 12.0;
+                i.pen_append(0, Point { x, y }, None);
             }
-            i.pen_end();
+            i.pen_end(0);
         }
         s
     }
@@ -3322,7 +3468,7 @@ mod d2d_tests {
                         formats: &mut o.formats,
                     };
                     match ink {
-                        Ink::Direct => draw_ink(&mut c, shown, rect, 1920.0, 1080.0, None),
+                        Ink::Direct => draw_ink(&mut c, shown, rect, 1920.0, 1080.0, &[]),
                         Ink::Cached | Ink::Moving => layers.draw(&o.ctx, shown.id),
                         Ink::None => {}
                     }

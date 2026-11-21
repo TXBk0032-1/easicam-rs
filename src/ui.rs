@@ -994,6 +994,13 @@ impl Model {
         self.palette_drag = None;
     }
 
+    /// A press at (x, y) goes to the UI: it hits the toolbar or a menu, or
+    /// closes the one open. What [`Self::pointer_down`] returns, without
+    /// pressing anything.
+    pub fn takes(&self, x: f32, y: f32) -> bool {
+        self.hit_test(x, y).is_some() || self.menu_open || self.popup.is_some()
+    }
+
     /// Returns true if the UI took the press (the video area did not get it).
     pub fn pointer_down(&mut self, x: f32, y: f32) -> bool {
         let hit = self.hit_test(x, y);

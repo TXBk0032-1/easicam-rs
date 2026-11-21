@@ -1,0 +1,746 @@
+//! Contacts on the pictures from touch, pen and mouse: each one writes,
+//! erases, or joins the gesture that pans and zooms its picture.
+//!
+//! The rules follow the original board (Cvte.Paint's ManipulationGestureSettings
+//! and EraserGestureSettings as EasiCamera 2.1.0.4419 sets them up):
+//! - pen mode: a finger writes, and fingers that land together pan and zoom;
+//! - move mode: one finger pans, more pan and zoom about their centre;
+//! - eraser mode: every finger erases, without gestures;
+//! - in all three a palm-sized touch erases, as wide as the touch.
+//!
+//! Fingers that land apart in the pen mode each write a stroke of their own,
+//! so several people can write at once. A pen's eraser end erases, and while
+//! a pen writes, touches on its picture are the hand resting on the board,
+//! as are those that came down just before it, even palm-sized ones.
+
+use crate::canvas::Rect;
+use crate::ink_predict::Predictor;
+use crate::session::{Point, Session, ViewTransform};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+/// Fingers that land within this many milliseconds of each other start a
+/// gesture rather than strokes.
+pub const TOGETHER_MS: f64 = 150.0;
+/// ... unless the first has already written this far (DIP).
+const WRITTEN_DIP: f32 = 24.0;
+/// How long after landing a touch can still turn out to be a palm
+/// (CloseDurationFromInputStarting in the original).
+pub const PALM_MS: f64 = 200.0;
+/// Touches that landed this soon before a pen on their picture are the hand
+/// holding it.
+const HAND_BEFORE_PEN: Duration = Duration::from_millis(1000);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Device {
+    Mouse,
+    Touch,
+    Pen,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Pen,
+    Eraser,
+    Move,
+}
+
+/// One pointer sample, in window pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sample {
+    pub point: Point,
+    /// Device time in milliseconds.
+    pub time: f64,
+    /// 0..=1 where the device reports it.
+    pub pressure: Option<f32>,
+    /// A touch's width and height where the digitizer reports them.
+    pub contact: Option<(f32, f32)>,
+    /// A pen's eraser end, or its eraser button held.
+    pub eraser: bool,
+}
+
+/// A picture on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Region {
+    /// Its instance in the session.
+    pub id: u64,
+    pub rect: Rect,
+    /// Width and height of the image it shows.
+    pub image: (f32, f32),
+}
+
+/// The tool in use; lengths in window pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    pub tool: Tool,
+    pub color: u32,
+    /// Ink width.
+    pub width: f32,
+    /// Eraser radius.
+    pub eraser: f32,
+    /// Window pixels per DIP.
+    pub dip: f32,
+    /// The smallest touch, as (shorter side, longer side), taken for a palm;
+    /// none turns palms off.
+    pub palm: Option<(f32, f32)>,
+}
+
+/// What a contact does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Role {
+    /// Draws the stroke keyed by its pointer.
+    Ink,
+    /// Erases within this radius, in window pixels.
+    Erase(f32),
+    /// Moves its picture together with the other gesture contacts on it.
+    Gesture,
+    /// Rests on the board and does nothing.
+    Resting,
+}
+
+struct Contact {
+    device: Device,
+    region: Region,
+    role: Role,
+    down: Sample,
+    last: Sample,
+    /// How far it has moved, in window pixels.
+    travel: f32,
+    /// It erased something: later erasing joins that undo step.
+    erased: bool,
+    at: Instant,
+    tip: Predictor,
+    /// When its last sample came, to predict only while it moves.
+    arrived: Instant,
+}
+
+/// Every contact on the pictures.
+#[derive(Default)]
+pub struct Touches {
+    contacts: BTreeMap<u32, Contact>,
+    /// Each moving picture's gesture as last applied: the centre of its
+    /// contacts and their mean distance from it.
+    gestures: BTreeMap<u64, (Point, f32)>,
+}
+
+fn dist(a: Point, b: Point) -> f32 {
+    (a.x - b.x).hypot(a.y - b.y)
+}
+
+/// `p` in the image of `region` as `t` shows it, and window pixels per image
+/// pixel there.
+fn to_image(t: &ViewTransform, region: &Region, p: Point) -> (Point, f32) {
+    let ((w, h), r) = (region.image, region.rect);
+    let q = t.screen_to_image(
+        w,
+        h,
+        r.w,
+        r.h,
+        Point {
+            x: p.x - r.x,
+            y: p.y - r.y,
+        },
+    );
+    let a = t.image_to_screen(w, h, r.w, r.h, Point { x: 0.0, y: 0.0 });
+    let b = t.image_to_screen(w, h, r.w, r.h, Point { x: 1.0, y: 0.0 });
+    (q, dist(a, b).max(0.001))
+}
+
+/// Zoom `t` (showing a picture in `rect`) by `factor` about the window point
+/// `from`, and move that point to `to`: what was under the fingers stays
+/// under them.
+pub fn zoom_about(t: &mut ViewTransform, rect: Rect, from: Point, to: Point, factor: f32) {
+    let before = t.zoom;
+    t.set_zoom(before * factor);
+    let k = t.zoom / before;
+    let (ox, oy) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+    t.pan_x = to.x - ox - (from.x - ox - t.pan_x) * k;
+    t.pan_y = to.y - oy - (from.y - oy - t.pan_y) * k;
+}
+
+/// The eraser radius for a touch of `contact` size if it is a palm: enough to
+/// cover the touch, and at least one and a half times the eraser, the
+/// original's smallest palm eraser.
+fn palm(settings: &Settings, contact: Option<(f32, f32)>) -> Option<f32> {
+    let (short, long) = settings.palm?;
+    let (w, h) = contact?;
+    (w.min(h) > short && w.max(h) > long).then(|| (w.max(h) * 0.5).max(settings.eraser * 1.5))
+}
+
+impl Touches {
+    pub fn is_empty(&self) -> bool {
+        self.contacts.is_empty()
+    }
+    pub fn contains(&self, id: u32) -> bool {
+        self.contacts.contains_key(&id)
+    }
+    pub fn role(&self, id: u32) -> Option<Role> {
+        self.contacts.get(&id).map(|c| c.role)
+    }
+    /// The only contact, when there is just one: its pointer, its picture,
+    /// where and when it landed, and where it is.
+    pub fn only(&self) -> Option<(u32, u64, Point, Instant, Point)> {
+        let mut all = self.contacts.iter();
+        match (all.next(), all.next()) {
+            (Some((id, c)), None) => Some((*id, c.region.id, c.down.point, c.at, c.last.point)),
+            _ => None,
+        }
+    }
+
+    pub fn down(
+        &mut self,
+        session: &mut Session,
+        settings: &Settings,
+        region: Region,
+        id: u32,
+        device: Device,
+        s: Sample,
+    ) {
+        // A pointer id comes back only after its contact ended.
+        self.forget(session, id);
+        let picture = region.id;
+        let on_picture = |c: &&Contact| c.region.id == picture;
+        let pen_writing = self
+            .contacts
+            .values()
+            .filter(on_picture)
+            .any(|c| c.device == Device::Pen && c.role == Role::Ink);
+        let mut role = match (settings.tool, device) {
+            (Tool::Move, _) => Role::Gesture,
+            (Tool::Eraser, _) => Role::Erase(settings.eraser),
+            (Tool::Pen, Device::Pen) if s.eraser => Role::Erase(settings.eraser),
+            (Tool::Pen, Device::Touch) if pen_writing => Role::Resting,
+            (Tool::Pen, Device::Touch) if self.gestures.contains_key(&picture) => Role::Gesture,
+            (Tool::Pen, Device::Touch) => {
+                // A finger landing with another that has not written yet
+                // starts a gesture with it; that one's stroke is dropped.
+                let partner = self
+                    .contacts
+                    .iter()
+                    .find(|(_, c)| {
+                        c.region.id == picture
+                            && c.device == Device::Touch
+                            && c.role == Role::Ink
+                            && (s.time - c.down.time).abs() <= TOGETHER_MS
+                            && c.travel < WRITTEN_DIP * settings.dip
+                    })
+                    .map(|(k, _)| *k);
+                match partner {
+                    Some(k) => {
+                        if let Some(i) = session.instance_mut(picture) {
+                            i.cancel_stroke(k);
+                        }
+                        if let Some(c) = self.contacts.get_mut(&k) {
+                            c.role = Role::Gesture;
+                        }
+                        Role::Gesture
+                    }
+                    None => Role::Ink,
+                }
+            }
+            (Tool::Pen, _) => Role::Ink,
+        };
+        if device == Device::Touch
+            && role != Role::Resting
+            && let Some(r) = palm(settings, s.contact)
+        {
+            role = Role::Erase(r);
+        }
+        if device == Device::Pen && role == Role::Ink {
+            // The hand holding the pen often touches first: what it was doing
+            // stops, and what it drew goes.
+            let mut moving = false;
+            for (k, c) in &mut self.contacts {
+                if c.region.id != picture
+                    || c.device != Device::Touch
+                    || c.at.elapsed() > HAND_BEFORE_PEN
+                {
+                    continue;
+                }
+                match std::mem::replace(&mut c.role, Role::Resting) {
+                    Role::Ink => {
+                        if let Some(i) = session.instance_mut(picture) {
+                            i.cancel_stroke(*k);
+                        }
+                    }
+                    Role::Gesture => moving = true,
+                    _ => {}
+                }
+            }
+            if moving {
+                self.rebase(picture);
+            }
+        }
+        let now = Instant::now();
+        self.contacts.insert(
+            id,
+            Contact {
+                device,
+                region,
+                role,
+                down: s,
+                last: s,
+                travel: 0.0,
+                erased: false,
+                at: now,
+                tip: Predictor::default(),
+                arrived: now,
+            },
+        );
+        if role == Role::Gesture {
+            // Joining a gesture moves nothing until the contacts move.
+            self.rebase(picture);
+        } else {
+            self.act(session, settings, id, s.point);
+        }
+    }
+
+    pub fn moved(&mut self, session: &mut Session, settings: &Settings, id: u32, s: Sample) {
+        let Some(c) = self.contacts.get_mut(&id) else {
+            return;
+        };
+        let from = c.last.point;
+        c.travel += dist(from, s.point);
+        c.last = s;
+        let picture = c.region.id;
+        // A touch that spreads out soon after landing is a palm after all.
+        if c.device == Device::Touch
+            && matches!(c.role, Role::Ink | Role::Gesture)
+            && s.time - c.down.time <= PALM_MS
+            && let Some(r) = palm(settings, s.contact)
+        {
+            let was = std::mem::replace(&mut c.role, Role::Erase(r));
+            match was {
+                Role::Ink => {
+                    if let Some(i) = session.instance_mut(picture) {
+                        i.cancel_stroke(id);
+                    }
+                }
+                Role::Gesture => self.rebase(picture),
+                _ => {}
+            }
+        }
+        self.act(session, settings, id, from);
+    }
+
+    /// Do what contact `id` does on reaching its last sample from `from`.
+    fn act(&mut self, session: &mut Session, settings: &Settings, id: u32, from: Point) {
+        let Some(c) = self.contacts.get_mut(&id) else {
+            return;
+        };
+        let picture = c.region.id;
+        let Some(i) = session.instance_mut(picture) else {
+            return;
+        };
+        let s = c.last;
+        match c.role {
+            Role::Ink => {
+                let (q, scale) = to_image(&i.transform, &c.region, s.point);
+                if i.pending().any(|(p, _)| p == id) {
+                    i.pen_append(id, q, s.pressure);
+                } else {
+                    i.pen_begin(id, q, settings.color, settings.width / scale, s.pressure);
+                    c.tip.reset();
+                }
+                c.tip.push(s.time, s.point.x, s.point.y);
+                c.arrived = Instant::now();
+            }
+            Role::Erase(r) => {
+                // Sweep the whole way, so a fast hand leaves nothing behind.
+                let steps = (dist(from, s.point) / (r * 0.5).max(1.0)).ceil().max(1.0) as usize;
+                for k in 1..=steps {
+                    let t = k as f32 / steps as f32;
+                    let p = Point {
+                        x: from.x + (s.point.x - from.x) * t,
+                        y: from.y + (s.point.y - from.y) * t,
+                    };
+                    let (q, scale) = to_image(&i.transform, &c.region, p);
+                    let n = if c.erased {
+                        i.erase_more(q, r / scale)
+                    } else {
+                        i.erase_at(q, r / scale)
+                    };
+                    c.erased |= n > 0;
+                }
+            }
+            Role::Gesture => self.apply(session, picture),
+            Role::Resting => {}
+        }
+    }
+
+    /// End contact `id`: its stroke is kept, or dropped when `canceled`.
+    pub fn up(&mut self, session: &mut Session, id: u32, canceled: bool) {
+        let Some(c) = self.contacts.remove(&id) else {
+            return;
+        };
+        if c.role == Role::Ink
+            && let Some(i) = session.instance_mut(c.region.id)
+        {
+            if canceled {
+                i.cancel_stroke(id);
+            } else {
+                i.pen_end(id);
+            }
+        }
+        if c.role == Role::Gesture {
+            self.rebase(c.region.id);
+        }
+    }
+
+    /// End contact `id` without keeping what it was drawing.
+    pub fn forget(&mut self, session: &mut Session, id: u32) {
+        self.up(session, id, true);
+    }
+
+    /// End every contact without keeping what they were drawing.
+    pub fn cancel(&mut self, session: &mut Session) {
+        let ids: Vec<u32> = self.contacts.keys().copied().collect();
+        for id in ids {
+            self.forget(session, id);
+        }
+    }
+
+    /// Where each pen tip writing will be `ahead_ms` from its last sample, by
+    /// at most `max` pixels; none for a tip that has not moved for `stale`.
+    pub fn tips(&self, ahead_ms: f64, stale: Duration, max: f32) -> Vec<(u32, Point)> {
+        self.contacts
+            .iter()
+            .filter(|(_, c)| c.role == Role::Ink && c.arrived.elapsed() <= stale)
+            .filter_map(|(id, c)| {
+                let (x, y) = c.tip.predict(ahead_ms, max)?;
+                Some((*id, Point { x, y }))
+            })
+            .collect()
+    }
+
+    /// Centre, mean distance from it, and number of the gesture contacts on
+    /// `picture`.
+    fn spread(&self, picture: u64) -> Option<(Point, f32, usize)> {
+        let points: Vec<Point> = self
+            .contacts
+            .values()
+            .filter(|c| c.region.id == picture && c.role == Role::Gesture)
+            .map(|c| c.last.point)
+            .collect();
+        let n = points.len();
+        if n == 0 {
+            return None;
+        }
+        let centre = Point {
+            x: points.iter().map(|p| p.x).sum::<f32>() / n as f32,
+            y: points.iter().map(|p| p.y).sum::<f32>() / n as f32,
+        };
+        let spread = points.iter().map(|p| dist(*p, centre)).sum::<f32>() / n as f32;
+        Some((centre, spread, n))
+    }
+
+    /// Start measuring the gesture on `picture` afresh, as its contacts change.
+    fn rebase(&mut self, picture: u64) {
+        match self.spread(picture) {
+            Some((centre, spread, _)) => {
+                self.gestures.insert(picture, (centre, spread));
+            }
+            None => {
+                self.gestures.remove(&picture);
+            }
+        }
+    }
+
+    fn apply(&mut self, session: &mut Session, picture: u64) {
+        let (Some(&(was, was_spread)), Some((centre, spread, n))) =
+            (self.gestures.get(&picture), self.spread(picture))
+        else {
+            return;
+        };
+        let Some(rect) = self
+            .contacts
+            .values()
+            .find(|c| c.region.id == picture)
+            .map(|c| c.region.rect)
+        else {
+            return;
+        };
+        if let Some(i) = session.instance_mut(picture) {
+            let factor = if n >= 2 && was_spread > 1.0 {
+                spread / was_spread
+            } else {
+                1.0
+            };
+            zoom_about(&mut i.transform, rect, was, centre, factor);
+        }
+        self.gestures.insert(picture, (centre, spread));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PEN: Settings = Settings {
+        tool: Tool::Pen,
+        color: 0xFFFF0000,
+        width: 4.0,
+        eraser: 18.0,
+        dip: 1.0,
+        palm: Some((50.0, 70.0)),
+    };
+
+    /// A 1000x500 picture filling a 1000x500 window: window and image pixels
+    /// are the same while the view is untouched.
+    fn board() -> (Session, Region) {
+        let s = Session::new();
+        let id = s.current().id;
+        let region = Region {
+            id,
+            rect: Rect::new(0.0, 0.0, 1000.0, 500.0),
+            image: (1000.0, 500.0),
+        };
+        (s, region)
+    }
+
+    fn at(x: f32, y: f32, time: f64) -> Sample {
+        Sample {
+            point: Point { x, y },
+            time,
+            ..Default::default()
+        }
+    }
+
+    fn image_under(s: &Session, r: &Region, p: Point) -> Point {
+        to_image(&s.current().transform, r, p).0
+    }
+
+    #[test]
+    fn a_finger_writes_and_fingers_landing_together_zoom_about_their_centre() {
+        let (mut s, r) = board();
+        let mut t = Touches::default();
+        t.down(&mut s, &PEN, r, 1, Device::Touch, at(400.0, 250.0, 0.0));
+        assert_eq!(t.role(1), Some(Role::Ink));
+        assert_eq!(s.current().pending().count(), 1);
+        t.down(&mut s, &PEN, r, 2, Device::Touch, at(600.0, 250.0, 60.0));
+        assert_eq!((t.role(1), t.role(2)), (Some(Role::Gesture), Some(Role::Gesture)));
+        assert_eq!(s.current().pending().count(), 0, "the first finger's dot is dropped");
+        // Spread to twice the distance while sliding right by 50.
+        let under = image_under(&s, &r, Point { x: 500.0, y: 250.0 });
+        t.moved(&mut s, &PEN, 1, at(350.0, 250.0, 80.0));
+        t.moved(&mut s, &PEN, 2, at(750.0, 250.0, 80.0));
+        let v = s.current().transform;
+        assert!((v.zoom - 2.0).abs() < 1e-3, "{v:?}");
+        let now = image_under(&s, &r, Point { x: 550.0, y: 250.0 });
+        assert!(dist(now, under) < 1e-2, "{now:?} vs {under:?}");
+        // Lifting one finger and moving the other does not jump, nor write.
+        t.up(&mut s, 2, false);
+        t.moved(&mut s, &PEN, 1, at(360.0, 250.0, 100.0));
+        assert!((s.current().transform.zoom - 2.0).abs() < 1e-3);
+        t.up(&mut s, 1, false);
+        assert!(s.current().strokes.is_empty());
+        assert!(t.is_empty());
+    }
+
+    #[test]
+    fn fingers_landing_apart_each_write_their_own_stroke() {
+        let (mut s, r) = board();
+        let mut t = Touches::default();
+        t.down(&mut s, &PEN, r, 1, Device::Touch, at(100.0, 100.0, 0.0));
+        t.moved(&mut s, &PEN, 1, at(110.0, 104.0, 20.0));
+        // Landing together, but the first has written far already.
+        for k in 1..10 {
+            t.moved(&mut s, &PEN, 1, at(110.0 + 10.0 * k as f32, 104.0, 20.0 + k as f64));
+        }
+        t.down(&mut s, &PEN, r, 2, Device::Touch, at(700.0, 300.0, 40.0));
+        // And one landing well after.
+        t.down(&mut s, &PEN, r, 3, Device::Touch, at(500.0, 400.0, 900.0));
+        for id in 1..=3 {
+            assert_eq!(t.role(id), Some(Role::Ink));
+        }
+        t.moved(&mut s, &PEN, 2, at(720.0, 300.0, 950.0));
+        t.moved(&mut s, &PEN, 3, at(520.0, 400.0, 950.0));
+        assert_eq!(s.current().pending().count(), 3);
+        // Only the first has samples enough to predict where it goes.
+        let tips = t.tips(12.0, Duration::from_secs(1), 12.0);
+        assert_eq!(tips.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [1]);
+        t.up(&mut s, 2, false);
+        t.up(&mut s, 1, false);
+        t.up(&mut s, 3, true);
+        let strokes = &s.current().strokes;
+        assert_eq!(strokes.len(), 2, "the cancelled one is dropped");
+        assert_eq!(strokes[0].points[0], Point { x: 700.0, y: 300.0 });
+        assert_eq!(strokes[1].points.len(), 11);
+    }
+
+    #[test]
+    fn move_mode_pans_with_one_finger_and_zooms_with_more() {
+        let (mut s, r) = board();
+        let mut t = Touches::default();
+        let settings = Settings {
+            tool: Tool::Move,
+            ..PEN
+        };
+        t.down(&mut s, &settings, r, 1, Device::Touch, at(100.0, 100.0, 0.0));
+        t.moved(&mut s, &settings, 1, at(130.0, 90.0, 10.0));
+        let v = s.current().transform;
+        assert_eq!((v.pan_x, v.pan_y, v.zoom), (30.0, -10.0, 1.0));
+        // Three fingers pinching in to half their spread.
+        t.down(&mut s, &settings, r, 2, Device::Touch, at(330.0, 90.0, 500.0));
+        t.down(&mut s, &settings, r, 3, Device::Touch, at(230.0, 290.0, 500.0));
+        t.moved(&mut s, &settings, 2, at(280.0, 90.0, 510.0));
+        t.moved(&mut s, &settings, 3, at(230.0, 190.0, 510.0));
+        t.moved(&mut s, &settings, 1, at(180.0, 90.0, 510.0));
+        let v = s.current().transform;
+        assert!((v.zoom - 0.5).abs() < 0.05, "{v:?}");
+        // Zoom stops at the limit and moving back in starts from there.
+        for k in 0..8 {
+            let x = 230.0 - 2.0 * k as f32;
+            t.moved(&mut s, &settings, 2, at(x, 90.0, 600.0 + k as f64));
+        }
+        assert!(s.current().transform.zoom >= crate::session::MIN_ZOOM);
+        assert!(s.current().strokes.is_empty());
+    }
+
+    #[test]
+    fn every_finger_erases_in_the_eraser_mode_and_one_sweep_is_one_step() {
+        let (mut s, r) = board();
+        let mut t = Touches::default();
+        for (k, y) in [100.0, 200.0, 300.0].into_iter().enumerate() {
+            t.down(&mut s, &PEN, r, k as u32, Device::Mouse, at(100.0, y, 0.0));
+            t.moved(&mut s, &PEN, k as u32, at(900.0, y, 10.0));
+            t.up(&mut s, k as u32, false);
+        }
+        assert_eq!(s.current().strokes.len(), 3);
+        let eraser = Settings {
+            tool: Tool::Eraser,
+            ..PEN
+        };
+        // One finger sweeps fast through the first two lines, another the third.
+        t.down(&mut s, &eraser, r, 5, Device::Touch, at(500.0, 50.0, 0.0));
+        t.down(&mut s, &eraser, r, 6, Device::Touch, at(800.0, 300.0, 5.0));
+        t.moved(&mut s, &eraser, 5, at(500.0, 250.0, 10.0));
+        assert_eq!(s.current().strokes.len(), 0);
+        t.up(&mut s, 5, false);
+        t.up(&mut s, 6, false);
+        assert!(s.current_mut().undo());
+        assert_eq!(s.current().strokes.len(), 2, "the sweep comes back at once");
+    }
+
+    #[test]
+    fn a_palm_erases_in_every_mode() {
+        let (mut s, r) = board();
+        let mut t = Touches::default();
+        t.down(&mut s, &PEN, r, 1, Device::Pen, at(100.0, 100.0, 0.0));
+        t.moved(&mut s, &PEN, 1, at(900.0, 100.0, 10.0));
+        t.up(&mut s, 1, false);
+        // A touch that lands small and spreads out within 200 ms.
+        let mut palm = at(500.0, 60.0, 1000.0);
+        palm.contact = Some((20.0, 20.0));
+        t.down(&mut s, &PEN, r, 2, Device::Touch, palm);
+        assert_eq!(t.role(2), Some(Role::Ink));
+        palm.contact = Some((60.0, 90.0));
+        palm.point.y = 90.0;
+        palm.time = 1100.0;
+        t.moved(&mut s, &PEN, 2, palm);
+        assert_eq!(t.role(2), Some(Role::Erase(45.0)));
+        assert_eq!(s.current().pending().count(), 0);
+        assert!(s.current().strokes.is_empty());
+        // Too late to become one: it keeps writing.
+        let mut late = at(300.0, 300.0, 2000.0);
+        t.down(&mut s, &PEN, r, 3, Device::Touch, late);
+        late.contact = Some((60.0, 90.0));
+        late.time = 2300.0;
+        t.moved(&mut s, &PEN, 3, late);
+        assert_eq!(t.role(3), Some(Role::Ink));
+        // Without a palm size the digitizer cannot tell, and nothing erases.
+        let off = Settings { palm: None, ..PEN };
+        t.down(&mut s, &off, r, 4, Device::Touch, palm);
+        assert_eq!(t.role(4), Some(Role::Ink));
+    }
+
+    #[test]
+    fn a_pens_eraser_end_erases_and_a_resting_hand_does_nothing() {
+        let (mut s, r) = board();
+        let mut t = Touches::default();
+        let mut pen = at(100.0, 100.0, 0.0);
+        pen.pressure = Some(0.3);
+        t.down(&mut s, &PEN, r, 1, Device::Pen, pen);
+        // The hand comes down while the pen writes, as large as a palm or
+        // growing to it, and erases nothing.
+        t.down(&mut s, &PEN, r, 2, Device::Touch, at(300.0, 300.0, 10.0));
+        let mut hand = at(350.0, 300.0, 20.0);
+        hand.contact = Some((60.0, 90.0));
+        t.moved(&mut s, &PEN, 2, hand);
+        assert_eq!(t.role(2), Some(Role::Resting));
+        hand.point.y = 100.0;
+        t.down(&mut s, &PEN, r, 4, Device::Touch, hand);
+        t.moved(&mut s, &PEN, 4, hand);
+        assert_eq!(t.role(4), Some(Role::Resting));
+        t.up(&mut s, 4, false);
+        pen.point.x = 400.0;
+        pen.pressure = Some(0.8);
+        t.moved(&mut s, &PEN, 1, pen);
+        t.up(&mut s, 1, false);
+        t.up(&mut s, 2, false);
+        let strokes = &s.current().strokes;
+        assert_eq!(strokes.len(), 1);
+        assert_eq!(strokes[0].pressure, [0.3, 0.8]);
+        let mut flipped = at(250.0, 100.0, 50.0);
+        flipped.eraser = true;
+        t.down(&mut s, &PEN, r, 3, Device::Pen, flipped);
+        assert_eq!(t.role(3), Some(Role::Erase(18.0)));
+        assert!(s.current().strokes.is_empty());
+    }
+
+    #[test]
+    fn the_hand_that_touches_just_before_the_pen_rests() {
+        let (mut s, r) = board();
+        let mut t = Touches::default();
+        // Someone has been writing with a finger for a while; then a hand
+        // touches the board, twice, and its pen lands.
+        t.down(&mut s, &PEN, r, 1, Device::Touch, at(100.0, 400.0, 0.0));
+        t.moved(&mut s, &PEN, 1, at(150.0, 400.0, 10.0));
+        t.contacts.get_mut(&1).unwrap().at -= Duration::from_secs(2);
+        t.down(&mut s, &PEN, r, 2, Device::Touch, at(500.0, 200.0, 1500.0));
+        t.moved(&mut s, &PEN, 2, at(505.0, 210.0, 1510.0));
+        t.down(&mut s, &PEN, r, 3, Device::Touch, at(540.0, 230.0, 1700.0));
+        assert_eq!(s.current().pending().count(), 3);
+        let mut pen = at(450.0, 150.0, 1800.0);
+        pen.pressure = Some(0.5);
+        t.down(&mut s, &PEN, r, 4, Device::Pen, pen);
+        assert_eq!((t.role(2), t.role(3)), (Some(Role::Resting), Some(Role::Resting)));
+        assert_eq!(t.role(1), Some(Role::Ink), "the finger writing before goes on");
+        pen.point.x = 480.0;
+        t.moved(&mut s, &PEN, 4, pen);
+        t.moved(&mut s, &PEN, 2, at(520.0, 220.0, 1820.0));
+        for id in [4, 3, 2, 1] {
+            t.up(&mut s, id, false);
+        }
+        let strokes = &s.current().strokes;
+        assert_eq!(strokes.len(), 2, "the pen's and the finger's");
+        assert!(strokes.iter().all(|k| k.points[0].y != 200.0 && k.points[0].y != 230.0));
+        assert_eq!(s.current().transform, ViewTransform::default());
+    }
+
+    #[test]
+    fn zooming_keeps_the_point_under_the_fingers_in_every_orientation() {
+        let rect = Rect::new(40.0, 30.0, 800.0, 600.0);
+        for turns in 0..4 {
+            for mirror in [false, true] {
+                let mut v = ViewTransform {
+                    zoom: 1.3,
+                    pan_x: 25.0,
+                    pan_y: -40.0,
+                    quarter_turns: turns,
+                    mirror,
+                };
+                let region = Region {
+                    id: 1,
+                    rect,
+                    image: (640.0, 480.0),
+                };
+                let (from, to) = (Point { x: 300.0, y: 200.0 }, Point { x: 330.0, y: 260.0 });
+                let before = to_image(&v, &region, from).0;
+                zoom_about(&mut v, rect, from, to, 1.7);
+                let after = to_image(&v, &region, to).0;
+                assert!(dist(before, after) < 1e-2, "{turns} {mirror}: {before:?} {after:?}");
+            }
+        }
+    }
+}

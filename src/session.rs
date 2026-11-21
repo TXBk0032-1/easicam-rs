@@ -46,12 +46,22 @@ impl From<Point> for [f32; 2] {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stroke {
     pub points: Vec<Point>,
+    /// Pen pressure (0..=1) at each point, when the pen reported it; the width
+    /// then varies along the stroke (see [`pressure_scale`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pressure: Vec<f32>,
     pub color: u32,
     pub width: f32,
     /// Unique while the program runs, so a drawing of finished strokes can be
     /// reused for as long as the same strokes are on the board.
     #[serde(skip, default = "stroke_id")]
     pub id: u64,
+}
+
+/// How pressure (0..=1) scales a stroke's width: 0.25 to 1.75 times, 1 at half
+/// pressure, as WPF ink (and so the original's board) draws it.
+pub fn pressure_scale(pressure: f32) -> f32 {
+    0.25 + 1.5 * pressure.clamp(0.0, 1.0)
 }
 
 fn stroke_id() -> u64 {
@@ -266,8 +276,9 @@ pub struct Instance {
     /// Older files kept a full copy of the strokes per step; those are dropped.
     #[serde(default, rename = "edits")]
     history: Vec<Edit>,
+    /// Strokes being drawn, with the pointer drawing each, oldest first.
     #[serde(skip)]
-    pending: Option<Stroke>,
+    pending: Vec<(u32, Stroke)>,
 }
 
 impl Instance {
@@ -278,7 +289,7 @@ impl Instance {
             transform: ViewTransform::default(),
             strokes: vec![],
             history: vec![],
-            pending: None,
+            pending: vec![],
         }
     }
     fn record(&mut self, edit: Edit) {
@@ -287,27 +298,48 @@ impl Instance {
         }
         self.history.push(edit);
     }
-    pub fn pen_begin(&mut self, point: Point, color: u32, width: f32) {
-        self.pending = Some(Stroke {
-            points: vec![point],
-            color,
-            width: width.max(0.1),
-            id: stroke_id(),
-        });
+    /// Start the stroke drawn by `pointer`; several pointers can draw at once.
+    pub fn pen_begin(
+        &mut self,
+        pointer: u32,
+        point: Point,
+        color: u32,
+        width: f32,
+        pressure: Option<f32>,
+    ) {
+        self.cancel_stroke(pointer);
+        self.pending.push((
+            pointer,
+            Stroke {
+                points: vec![point],
+                pressure: pressure.into_iter().collect(),
+                color,
+                width: width.max(0.1),
+                id: stroke_id(),
+            },
+        ));
     }
-    pub fn pen_append(&mut self, point: Point) {
-        if let Some(s) = &mut self.pending {
+    /// A pressure-less sample of a stroke with pressure keeps the last one.
+    pub fn pen_append(&mut self, pointer: u32, point: Point, pressure: Option<f32>) {
+        if let Some((_, s)) = self.pending.iter_mut().find(|(p, _)| *p == pointer) {
             s.points.push(point);
+            if let Some(&last) = s.pressure.last() {
+                s.pressure.push(pressure.unwrap_or(last));
+            }
         }
     }
-    pub fn pen_end(&mut self) {
-        if let Some(s) = self.pending.take() {
+    pub fn pen_end(&mut self, pointer: u32) {
+        if let Some(at) = self.pending.iter().position(|(p, _)| *p == pointer) {
+            let (_, s) = self.pending.remove(at);
             self.record(Edit::Added);
             self.strokes.push(s);
         }
     }
-    pub fn cancel_stroke(&mut self) {
-        self.pending = None;
+    pub fn cancel_stroke(&mut self, pointer: u32) {
+        self.pending.retain(|(p, _)| *p != pointer);
+    }
+    pub fn cancel_strokes(&mut self) {
+        self.pending.clear();
     }
     pub fn clear(&mut self) {
         if !self.strokes.is_empty() {
@@ -362,12 +394,43 @@ impl Instance {
         n
     }
 
-    /// The stroke being drawn; the last of [`Self::visible_strokes`].
-    pub fn pending(&self) -> Option<&Stroke> {
-        self.pending.as_ref()
+    /// [`Self::erase_at`] as part of the erase just before it, when nothing
+    /// came between: one sweep of the eraser is one step to undo.
+    pub fn erase_more(&mut self, point: Point, radius: f32) -> usize {
+        let Some(Edit::Erased(_)) = self.history.last() else {
+            return self.erase_at(point, radius);
+        };
+        let n = self.erase_at(point, radius);
+        if n > 0
+            && let Some(Edit::Erased(later)) = self.history.pop()
+            && let Some(Edit::Erased(first)) = self.history.last_mut()
+        {
+            // `later` counts positions without the strokes `first` took out.
+            let taken: Vec<usize> = first.iter().map(|(at, _)| *at).collect();
+            for (mut at, s) in later {
+                for &t in &taken {
+                    if t <= at {
+                        at += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let i = first.partition_point(|(t, _)| *t < at);
+                first.insert(i, (at, s));
+            }
+        }
+        n
+    }
+
+    /// The strokes being drawn with their pointers, oldest first; they come
+    /// last in [`Self::visible_strokes`].
+    pub fn pending(&self) -> impl Iterator<Item = (u32, &Stroke)> {
+        self.pending.iter().map(|(p, s)| (*p, s))
     }
     pub fn visible_strokes(&self) -> impl Iterator<Item = &Stroke> {
-        self.strokes.iter().chain(self.pending.iter())
+        self.strokes
+            .iter()
+            .chain(self.pending.iter().map(|(_, s)| s))
     }
 }
 
@@ -490,6 +553,25 @@ impl Session {
         } else {
             self.single()
         }
+    }
+    /// The picture with instance `id`: the live view, a photo or a cell.
+    pub fn instance(&self, id: u64) -> Option<&Instance> {
+        if self.live.id == id {
+            return Some(&self.live);
+        }
+        if let Some(c) = self.cells.iter().find(|c| c.id() == id) {
+            return Some(&c.instance);
+        }
+        self.photos.values().find(|i| i.id == id)
+    }
+    pub fn instance_mut(&mut self, id: u64) -> Option<&mut Instance> {
+        if self.live.id == id {
+            return Some(&mut self.live);
+        }
+        if let Some(c) = self.cells.iter_mut().find(|c| c.id() == id) {
+            return Some(&mut c.instance);
+        }
+        self.photos.values_mut().find(|i| i.id == id)
     }
     pub fn current_mut(&mut self) -> &mut Instance {
         if self.comparison_active {
@@ -741,12 +823,16 @@ impl Session {
 mod tests {
     use super::*;
     fn stroke(i: &mut Instance, x: f32) {
-        i.pen_begin(Point { x, y: 0.0 }, 0xff00ff00, 2.0);
-        i.pen_append(Point {
-            x: x + 10.0,
-            y: 0.0,
-        });
-        i.pen_end();
+        i.pen_begin(0, Point { x, y: 0.0 }, 0xff00ff00, 2.0, None);
+        i.pen_append(
+            0,
+            Point {
+                x: x + 10.0,
+                y: 0.0,
+            },
+            None,
+        );
+        i.pen_end(0);
     }
     #[test]
     fn instances_keep_independent_ink_and_history() {
@@ -862,6 +948,83 @@ mod tests {
     }
 
     #[test]
+    fn pointers_draw_their_own_strokes_at_once() {
+        let mut i = Instance::new(1, Source::Live);
+        let at = |x: f32| Point { x, y: 0.0 };
+        i.pen_begin(7, at(0.0), 1, 2.0, None);
+        i.pen_begin(9, at(100.0), 2, 2.0, Some(0.2));
+        i.pen_append(9, at(110.0), None);
+        i.pen_append(7, at(10.0), Some(0.9));
+        i.pen_append(9, at(120.0), Some(0.6));
+        assert_eq!(i.pending().map(|(p, _)| p).collect::<Vec<_>>(), [7, 9]);
+        // The one that ends first is committed first, without the other.
+        i.pen_end(9);
+        assert_eq!(i.strokes.len(), 1);
+        assert_eq!(i.strokes[0].points, [at(100.0), at(110.0), at(120.0)]);
+        assert_eq!(i.strokes[0].pressure, [0.2, 0.2, 0.6]);
+        assert_eq!(i.visible_strokes().count(), 2);
+        // A stroke started without pressure stays without it.
+        i.pen_end(7);
+        assert!(i.strokes[1].pressure.is_empty());
+        assert!(i.undo() && i.strokes.len() == 1 && i.strokes[0].color == 2);
+        // Ending or cancelling a pointer that draws nothing does nothing.
+        i.pen_begin(3, at(5.0), 1, 2.0, None);
+        i.cancel_stroke(3);
+        i.pen_end(3);
+        assert_eq!(i.strokes.len(), 1);
+        i.pen_begin(4, at(5.0), 1, 2.0, None);
+        i.pen_begin(5, at(6.0), 1, 2.0, None);
+        i.cancel_strokes();
+        assert_eq!(i.pending().count(), 0);
+        assert_eq!(pressure_scale(0.5), 1.0);
+        assert_eq!((pressure_scale(0.0), pressure_scale(2.0)), (0.25, 1.75));
+    }
+
+    #[test]
+    fn pictures_are_found_by_instance() {
+        let mut s = Session::new();
+        let live = s.current().id;
+        s.set_source(Source::Photo(4));
+        let photo = s.current().id;
+        let cell = s.add_comparison(Source::Photo(4)).unwrap();
+        for id in [live, photo, cell] {
+            assert_eq!(s.instance(id).map(|i| i.id), Some(id));
+            stroke(s.instance_mut(id).unwrap(), 0.0);
+        }
+        assert!(s.instance(999).is_none() && s.instance_mut(999).is_none());
+        assert_eq!(s.instance(photo).unwrap().strokes.len(), 1);
+    }
+
+    #[test]
+    fn one_sweep_of_the_eraser_is_one_undo_step() {
+        let mut i = Instance::new(1, Source::Live);
+        for k in 0..6 {
+            stroke(&mut i, k as f32 * 100.0);
+        }
+        let all = i.strokes.clone();
+        // A sweep takes 3, then 1, then 4 and 5 together, then misses.
+        assert_eq!(i.erase_at(Point { x: 305.0, y: 0.0 }, 1.0), 1);
+        assert_eq!(i.erase_more(Point { x: 105.0, y: 0.0 }, 1.0), 1);
+        assert_eq!(i.erase_more(Point { x: 450.0, y: 0.0 }, 60.0), 2);
+        assert_eq!(i.erase_more(Point { x: 5.0, y: 90.0 }, 1.0), 0);
+        assert_eq!(i.strokes, [all[0].clone(), all[2].clone()]);
+        assert!(i.undo());
+        assert_eq!(i.strokes, all);
+        assert!(i.undo() && i.strokes.len() == 5);
+        // After another kind of step it starts a new one.
+        let mut i = Instance::new(1, Source::Live);
+        stroke(&mut i, 0.0);
+        stroke(&mut i, 100.0);
+        assert_eq!(i.erase_more(Point { x: 5.0, y: 0.0 }, 1.0), 1);
+        stroke(&mut i, 200.0);
+        assert_eq!(i.erase_more(Point { x: 105.0, y: 0.0 }, 1.0), 1);
+        assert!(i.undo());
+        assert_eq!(i.strokes.len(), 2);
+        assert!(i.undo() && i.undo());
+        assert_eq!(i.strokes.len(), 2);
+    }
+
+    #[test]
     fn undo_keeps_the_latest_steps_only() {
         let mut i = Instance::new(1, Source::Live);
         for k in 0..UNDO_LIMIT + 6 {
@@ -905,15 +1068,13 @@ mod tests {
         let mut i = Instance::new(1, Source::Live);
         for k in 0..40 {
             let y0 = 40.0 + k as f32 * 25.0;
-            i.pen_begin(Point { x: 50.123, y: y0 }, 0xFFFF1000, 3.0);
+            i.pen_begin(0, Point { x: 50.123, y: y0 }, 0xFFFF1000, 3.0, None);
             for n in 1..400 {
                 let x = 50.123 + n as f32 * 4.517;
-                i.pen_append(Point {
-                    x,
-                    y: y0 + (x / 40.0).sin() * 12.0,
-                });
+                let y = y0 + (x / 40.0).sin() * 12.0;
+                i.pen_append(0, Point { x, y }, None);
             }
-            i.pen_end();
+            i.pen_end(0);
         }
         i
     }
