@@ -633,6 +633,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_PAINT => {
+                // Wait until the swap chain takes a frame without queueing, then
+                // handle the input that arrived meanwhile: the frame drawn next
+                // carries the newest pen points.
+                with_ui(|ui| ui.wait_frame());
+                pump_input(hwnd);
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
                 with_ui(|ui| ui.paint(hwnd, hdc));
@@ -1881,6 +1886,11 @@ impl Ui {
             self.invalidate(hwnd);
         }
     }
+    fn wait_frame(&mut self) {
+        if let (true, Renderer::D2d(r)) = (self.visible, &mut self.renderer) {
+            r.wait_ready();
+        }
+    }
     fn paint(&mut self, hwnd: HWND, hdc: HDC) {
         if matches!(self.renderer, Renderer::D2d(_)) {
             self.present(hwnd, false);
@@ -2015,6 +2025,8 @@ struct D2d {
     /// others; waiting on it keeps ink one frame behind the pointer at most.
     waitable: Option<HANDLE>,
     swap_flags: u32,
+    /// `waitable` was already waited on for the next frame.
+    ready: bool,
 }
 impl Drop for D2d {
     fn drop(&mut self) {
@@ -2114,10 +2126,21 @@ impl D2d {
                 formats: HashMap::new(),
                 waitable,
                 swap_flags: desc.Flags,
+                ready: false,
             };
             r.bind_target()?;
             Ok(r)
         }
+    }
+    /// Block until the swap chain can take a frame without queueing it, once per
+    /// frame. Bounded so a stalled compositor cannot freeze the window.
+    fn wait_ready(&mut self) {
+        if let (false, Some(h)) = (self.ready, self.waitable) {
+            unsafe {
+                windows_sys::Win32::System::Threading::WaitForSingleObjectEx(h.0, 100, 1);
+            }
+        }
+        self.ready = true;
     }
     unsafe fn bind_target(&mut self) -> Result<()> {
         unsafe {
@@ -2212,10 +2235,7 @@ impl D2d {
                         .insert(*id, (Self::bitmap_for(&self.ctx, f)?, f.width, f.height));
                 }
             }
-            if let Some(h) = self.waitable {
-                // Bounded so a stalled compositor cannot freeze the window.
-                windows_sys::Win32::System::Threading::WaitForSingleObjectEx(h.0, 100, 1);
-            }
+            self.wait_ready();
             self.ctx.BeginDraw();
             self.ctx.SetTransform(&identity());
             let bg = crate::theme::VIDEO_BG;
@@ -2317,6 +2337,7 @@ impl D2d {
                 }
             }
             self.ctx.EndDraw(None, None)?;
+            self.ready = false;
             self.swap.Present(1, DXGI_PRESENT(0)).ok()
         }
     }
@@ -2476,6 +2497,24 @@ fn mouse_trail(hwnd: HWND, lp: LPARAM, replay: bool) -> Vec<Point> {
     }
     trail.push(here);
     trail
+}
+
+/// Window messages carrying pointer input, handled before a frame is drawn.
+fn pump_input(hwnd: HWND) {
+    let mut msg = MSG::default();
+    for (first, last) in [
+        (WM_MOUSEFIRST, WM_MOUSELAST),
+        (WM_POINTERUPDATE, WM_POINTERUP),
+    ] {
+        for _ in 0..256 {
+            if !unsafe { PeekMessageW(&mut msg, Some(hwnd), first, last, PM_REMOVE) }.as_bool() {
+                break;
+            }
+            unsafe {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
 }
 
 fn draw_ink(c: &mut dyn Canvas, i: &Instance, r: Rect, w: f32, h: f32) {
