@@ -454,12 +454,27 @@ impl Model {
             }
         }
         if let Some(control) = form.controls.iter().find(|c| c.rect.contains(x, y)) {
-            // A checked radio button ignores clicks (IsHitTestVisible = !IsChecked).
-            return Some(if control.enabled && !(control.checked && !control.combo) {
-                control.hit
-            } else {
-                Hit::Absorb
-            });
+            // A checked radio button ignores clicks (IsHitTestVisible = !IsChecked),
+            // except camera settings: the device may not be in the state shown, and
+            // sending the command again puts it there.
+            let resend = matches!(
+                control.hit,
+                Hit::Popup(
+                    Command::AutoBrightness
+                        | Command::ImageMode
+                        | Command::TextMode
+                        | Command::DynamicMode
+                        | Command::FocusAuto
+                        | Command::FocusLock
+                )
+            );
+            return Some(
+                if control.enabled && (resend || !(control.checked && !control.combo)) {
+                    control.hit
+                } else {
+                    Hit::Absorb
+                },
+            );
         }
         form.rect.contains(x, y).then_some(Hit::Absorb)
     }

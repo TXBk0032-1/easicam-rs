@@ -350,6 +350,11 @@ struct Ui {
     no_camera_since: Option<Instant>,
     /// 画面锁定: keep showing the current live frame.
     frozen: bool,
+    /// Camera settings last sent, shown by the forms. Kept here because the
+    /// Model is rebuilt whenever the window hides.
+    auto_brightness: bool,
+    picture: crate::ui::PictureKind,
+    focus_auto: bool,
 }
 thread_local! {static UI:RefCell<Option<Ui>>=const{RefCell::new(None)};}
 struct ComApartment;
@@ -450,6 +455,9 @@ fn ui_main(
             countdown: None,
             no_camera_since: None,
             frozen: false,
+            auto_brightness: true,
+            picture: crate::ui::PictureKind::Image,
+            focus_auto: true,
         })
     });
     let notify = unsafe { register_device_notification(hwnd) };
@@ -897,7 +905,12 @@ impl Ui {
         self.model.is_live = self.session.current().source == Source::Live;
         self.model.mirrored = self.session.current().transform.mirror;
         self.model.frozen = self.frozen;
-        if let Some(f) = &self.current {
+        self.model.auto_brightness = self.auto_brightness;
+        self.model.picture = self.picture;
+        self.model.focus_auto = self.focus_auto;
+        if self.shared.link.lock().unwrap().is_none() {
+            self.model.current_resolution = None;
+        } else if let Some(f) = &self.current {
             self.model.current_resolution = Some((f.width, f.height));
         }
         self.model.fullscreen = self.session.fullscreen_cell_id().is_some();
@@ -1429,8 +1442,14 @@ impl Ui {
             SetMirror(on) => {
                 self.session.current_mut().transform.mirror = on;
             }
-            FocusAuto => self.control(DeviceCommand::Focus(true)),
-            FocusLock => self.control(DeviceCommand::Focus(false)),
+            FocusAuto => {
+                self.focus_auto = true;
+                self.control(DeviceCommand::Focus(true))
+            }
+            FocusLock => {
+                self.focus_auto = false;
+                self.control(DeviceCommand::Focus(false))
+            }
             RetentionOff => {
                 if self.store.settings().retention_days.is_some() {
                     self.command(hwnd, ToggleRetention);
@@ -1445,12 +1464,30 @@ impl Ui {
                 }
                 self.control(DeviceCommand::PreferHighFrameRate(pref));
             }
-            BrightnessDown => self.control(DeviceCommand::Brightness(-1)),
-            BrightnessUp => self.control(DeviceCommand::Brightness(1)),
-            AutoBrightness => self.control(DeviceCommand::AutoBrightness),
-            TextMode => self.control(DeviceCommand::TextMode),
-            ImageMode => self.control(DeviceCommand::ImageMode),
-            DynamicMode => self.control(DeviceCommand::DynamicMode),
+            BrightnessDown => {
+                self.auto_brightness = false;
+                self.control(DeviceCommand::Brightness(-1))
+            }
+            BrightnessUp => {
+                self.auto_brightness = false;
+                self.control(DeviceCommand::Brightness(1))
+            }
+            AutoBrightness => {
+                self.auto_brightness = true;
+                self.control(DeviceCommand::AutoBrightness)
+            }
+            TextMode => {
+                self.picture = crate::ui::PictureKind::Text;
+                self.control(DeviceCommand::TextMode)
+            }
+            ImageMode => {
+                self.picture = crate::ui::PictureKind::Image;
+                self.control(DeviceCommand::ImageMode)
+            }
+            DynamicMode => {
+                self.picture = crate::ui::PictureKind::Dynamic;
+                self.control(DeviceCommand::DynamicMode)
+            }
             ToggleRetention => {
                 let mut s = self.store.settings();
                 s.retention_days = if s.retention_days.is_some() {
