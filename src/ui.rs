@@ -853,6 +853,7 @@ impl Model {
         self.pressed = None;
         self.pressed_at = None;
         self.long_pressed = false;
+        self.combo_open = None;
         self.clear_drag_start = None;
         self.clear_drag_progress = 0.0;
         self.toast = None;
