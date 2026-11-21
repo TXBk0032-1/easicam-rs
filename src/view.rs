@@ -2011,6 +2011,19 @@ struct D2d {
     thumbnails: HashMap<u64, (ID2D1Bitmap1, u32, u32)>,
     write: IDWriteFactory,
     formats: HashMap<u32, IDWriteTextFormat>,
+    /// Signalled when the swap chain can take a frame without queueing it behind
+    /// others; waiting on it keeps ink one frame behind the pointer at most.
+    waitable: Option<HANDLE>,
+    swap_flags: u32,
+}
+impl Drop for D2d {
+    fn drop(&mut self) {
+        if let Some(h) = self.waitable.take() {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
 }
 const BGRA_IGNORE: D2D1_PIXEL_FORMAT = D2D1_PIXEL_FORMAT {
     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -2050,15 +2063,43 @@ impl D2d {
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
                 ..Default::default()
             };
-            let swap = match dxgi_factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None) {
-                Ok(s) => s,
-                Err(_) => {
-                    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-                    dxgi_factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)?
+            // Prefer a waitable flip-discard chain; older systems get the plainer ones.
+            let mut created = None;
+            for (effect, flags) in [
+                (DXGI_SWAP_EFFECT_FLIP_DISCARD, desc.Flags),
+                (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, desc.Flags),
+                (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 0),
+            ] {
+                desc.SwapEffect = effect;
+                desc.Flags = flags;
+                match dxgi_factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None) {
+                    Ok(s) => {
+                        created = Some(Ok(s));
+                        break;
+                    }
+                    Err(e) => created = Some(Err(e)),
                 }
+            }
+            let swap = created.expect("swap chain attempted")?;
+            // The default queue of three frames puts ink 30-50 ms behind the pen
+            // while camera frames keep it full. Hold it to one.
+            let waitable = if desc.Flags != 0 {
+                swap.cast::<IDXGISwapChain2>().ok().and_then(|s2| {
+                    s2.SetMaximumFrameLatency(1).ok()?;
+                    let h = s2.GetFrameLatencyWaitableObject();
+                    (!h.is_invalid()).then_some(h)
+                })
+            } else {
+                None
             };
+            if waitable.is_none()
+                && let Ok(d1) = dxgi.cast::<IDXGIDevice1>()
+            {
+                let _ = d1.SetMaximumFrameLatency(1);
+            }
             let _ = dxgi_factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             let write = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)?;
             let mut r = Self {
@@ -2071,6 +2112,8 @@ impl D2d {
                 thumbnails: HashMap::new(),
                 write,
                 formats: HashMap::new(),
+                waitable,
+                swap_flags: desc.Flags,
             };
             r.bind_target()?;
             Ok(r)
@@ -2098,8 +2141,13 @@ impl D2d {
         unsafe {
             self.ctx.SetTarget(None::<&ID2D1Image>);
             self.target = None;
-            self.swap
-                .ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+            self.swap.ResizeBuffers(
+                0,
+                0,
+                0,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_SWAP_CHAIN_FLAG(self.swap_flags as i32),
+            )?;
             self.bind_target()
         }
     }
@@ -2163,6 +2211,10 @@ impl D2d {
                     self.thumbnails
                         .insert(*id, (Self::bitmap_for(&self.ctx, f)?, f.width, f.height));
                 }
+            }
+            if let Some(h) = self.waitable {
+                // Bounded so a stalled compositor cannot freeze the window.
+                windows_sys::Win32::System::Threading::WaitForSingleObjectEx(h.0, 100, 1);
             }
             self.ctx.BeginDraw();
             self.ctx.SetTransform(&identity());
