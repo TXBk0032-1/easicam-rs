@@ -586,6 +586,13 @@ impl Model {
         true
     }
 
+    /// Whether (x, y) is on the open sidebar.
+    pub fn over_sidebar(&self, x: f32, y: f32) -> bool {
+        self.layout()
+            .side
+            .is_some_and(|side| side.rect.contains(x, y))
+    }
+
     fn overlay_key(&self) -> (bool, Option<Popup>) {
         (self.menu_open, self.popup)
     }

@@ -690,8 +690,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
+                // The wheel scrolls the sidebar under the pointer and zooms elsewhere.
+                let mut at = POINT {
+                    x: lp.0 as i16 as i32,
+                    y: (lp.0 >> 16) as i16 as i32,
+                };
+                let _ = ScreenToClient(hwnd, &mut at);
                 with_ui(|ui| {
-                    if ui.model.panel.is_some() {
+                    if ui.model.over_sidebar(at.x as f32, at.y as f32) {
                         ui.model.scroll((wp.0 >> 16) as i16 as i32);
                         ui.ensure_images();
                     } else {
