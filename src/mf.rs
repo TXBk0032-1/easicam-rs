@@ -531,35 +531,20 @@ fn convert_yuy2(
     {
         return false;
     }
-    let (ys, bias, rv, gu, gv, bu) = match (color.bt709, color.full_range) {
-        (false, false) => (298, 16, 409, -100, -208, 516),
-        (true, false) => (298, 16, 459, -55, -136, 541),
-        (false, true) => (256, 0, 359, -88, -183, 454),
-        (true, true) => (256, 0, 403, -48, -120, 475),
-    };
+    let k = crate::yuy2::Coeffs::new(color.bt709, color.full_range);
+    let path = crate::yuy2::Path::detect();
     for y in 0..height {
         let sy = if stride < 0 {
             row0 - y * pitch
         } else {
             row0 + y * pitch
         };
-        for (pair, dst) in src[sy..sy + row]
-            .chunks_exact(4)
-            .zip(out[y * dst_row..(y + 1) * dst_row].chunks_exact_mut(8))
-        {
-            let u = pair[1] as i32 - 128;
-            let v = pair[3] as i32 - 128;
-            let r = rv * v;
-            let g = gu * u + gv * v;
-            let b = bu * u;
-            for (luma, pixel) in [pair[0], pair[2]].into_iter().zip(dst.chunks_exact_mut(4)) {
-                let luma = ys * (luma as i32 - bias);
-                pixel[0] = ((luma + b + 128) >> 8).clamp(0, 255) as u8;
-                pixel[1] = ((luma + g + 128) >> 8).clamp(0, 255) as u8;
-                pixel[2] = ((luma + r + 128) >> 8).clamp(0, 255) as u8;
-                pixel[3] = 255;
-            }
-        }
+        crate::yuy2::row(
+            path,
+            &src[sy..sy + row],
+            &mut out[y * dst_row..(y + 1) * dst_row],
+            k,
+        );
     }
     true
 }

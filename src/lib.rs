@@ -25,6 +25,7 @@ pub mod storage;
 pub mod theme;
 pub mod ui;
 pub mod whiteboard;
+pub mod yuy2;
 
 #[macro_export]
 macro_rules! diagnostic {
