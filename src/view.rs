@@ -2343,8 +2343,12 @@ fn draw_ink(c: &mut dyn Canvas, i: &Instance, r: Rect, w: f32, h: f32) {
                 let q = t.image_to_screen(w, h, r.w, r.h, *p);
                 (q.x + r.x, q.y + r.y)
             })
-            .collect();
-        c.polyline(&p, Color(s.color), s.width * scale);
+            .collect::<Vec<_>>();
+        c.stroke_path(
+            &crate::canvas::smooth(&p, 3.0),
+            Color(s.color),
+            s.width * scale,
+        );
     }
 }
 fn draw_overlay(

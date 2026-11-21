@@ -83,12 +83,48 @@ pub trait Canvas {
         let _ = align;
         self.text(s, r, size, color);
     }
+    /// One continuous open stroke with round caps and joins, drawn as a single
+    /// shape so a translucent colour does not darken where segments meet.
+    fn stroke_path(&mut self, pts: &[(f32, f32)], color: Color, width: f32) {
+        self.polyline(pts, color, width);
+    }
     /// Draw what follows at `opacity` (0..=1), composited as one layer, until the
     /// matching [`Self::pop_opacity`]. Targets without layers draw it opaque.
     fn push_opacity(&mut self, opacity: f32) {
         let _ = opacity;
     }
     fn pop_opacity(&mut self) {}
+}
+
+/// A smooth curve through `pts` (uniform Catmull-Rom), as a polyline with a
+/// point about every `step` pixels. Ink samples arrive at the input rate, so a
+/// fast stroke has long straight gaps that this rounds off like InkCanvas does.
+pub fn smooth(pts: &[(f32, f32)], step: f32) -> Vec<(f32, f32)> {
+    if pts.len() < 3 {
+        return pts.to_vec();
+    }
+    let step = step.max(0.5);
+    let mut out = Vec::with_capacity(pts.len() * 4);
+    out.push(pts[0]);
+    for i in 0..pts.len() - 1 {
+        let p0 = pts[i.saturating_sub(1)];
+        let (p1, p2) = (pts[i], pts[i + 1]);
+        let p3 = pts[(i + 2).min(pts.len() - 1)];
+        let len = ((p2.0 - p1.0).powi(2) + (p2.1 - p1.1).powi(2)).sqrt();
+        let n = ((len / step).ceil() as usize).clamp(1, 32);
+        for k in 1..=n {
+            let t = k as f32 / n as f32;
+            let (t2, t3) = (t * t, t * t * t);
+            let f = |a: f32, b: f32, c: f32, d: f32| {
+                0.5 * (2.0 * b
+                    + (c - a) * t
+                    + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
+                    + (3.0 * b - a - 3.0 * c + d) * t3)
+            };
+            out.push((f(p0.0, p1.0, p2.0, p3.0), f(p0.1, p1.1, p2.1, p3.1)));
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +191,30 @@ mod tests {
         assert_eq!(Color(0xFF123456).over(Color(0xFF000000)), Color(0xFF123456));
         assert_eq!(Color(0x00123456).over(Color(0xFFFFFFFF)), Color(0xFFFFFFFF));
         assert_eq!(Color(0x80FFFFFF).over(Color(0xFF000000)), Color(0xFF808080));
+    }
+
+    #[test]
+    fn smooth_passes_through_samples_and_fills_gaps() {
+        let pts = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)];
+        let out = smooth(&pts, 4.0);
+        // Every sample is still on the curve, in order.
+        let mut from = 0;
+        for p in pts {
+            let at = out[from..]
+                .iter()
+                .position(|q| (q.0 - p.0).abs() < 1e-3 && (q.1 - p.1).abs() < 1e-3)
+                .expect("sample kept");
+            from += at;
+        }
+        // No gap is longer than about the step, and corners are rounded off.
+        let longest = out
+            .windows(2)
+            .map(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt())
+            .fold(0.0, f32::max);
+        assert!(longest < 6.0, "{longest}");
+        assert!(out.iter().any(|p| p.0 > 100.5), "the corner bulges out");
+        // Too few points to curve: unchanged.
+        assert_eq!(smooth(&pts[..2], 4.0), pts[..2].to_vec());
     }
 
     #[test]

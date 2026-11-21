@@ -202,6 +202,56 @@ impl Canvas for D2dCanvas<'_> {
             }
         }
     }
+    fn stroke_path(&mut self, pts: &[(f32, f32)], c: Color, width: f32) {
+        if pts.len() < 2 {
+            if let Some(&(x, y)) = pts.first() {
+                self.fill_ellipse(x, y, width / 2.0, width / 2.0, c);
+            }
+            return;
+        }
+        let Some(brush) = self.brush(c) else {
+            return;
+        };
+        unsafe {
+            let Ok(factory) = self.ctx.GetFactory() else {
+                return;
+            };
+            let round = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 10.0,
+                dashStyle: D2D1_DASH_STYLE_SOLID,
+                dashOffset: 0.0,
+            };
+            let (Ok(style), Ok(geometry)) = (
+                factory.CreateStrokeStyle(&round, None),
+                factory.CreatePathGeometry(),
+            ) else {
+                return;
+            };
+            let Ok(sink) = geometry.Open() else {
+                return;
+            };
+            sink.BeginFigure(
+                Vector2 {
+                    X: pts[0].0,
+                    Y: pts[0].1,
+                },
+                D2D1_FIGURE_BEGIN_HOLLOW,
+            );
+            let rest: Vec<_> = pts[1..]
+                .iter()
+                .map(|&(x, y)| Vector2 { X: x, Y: y })
+                .collect();
+            sink.AddLines(&rest);
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if sink.Close().is_ok() {
+                self.ctx.DrawGeometry(&geometry, &brush, width, &style);
+            }
+        }
+    }
     fn push_opacity(&mut self, opacity: f32) {
         let params = D2D1_LAYER_PARAMETERS1 {
             contentBounds: D2D_RECT_F {
