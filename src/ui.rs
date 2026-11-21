@@ -686,7 +686,7 @@ impl Model {
     fn photo_capacity(&self) -> usize {
         let m = &self.metrics;
         let sm = self.sidebar_metrics();
-        let tab_y = self.size.1 - m.bottom_margin - sm.bottom_h - sm.tab_h;
+        let tab_y = self.size.1 - m.bottom_margin - m.item_h - sm.tab_h;
         let body_bottom = (tab_y - 13.0 * sm.scale).max(0.0);
         let bottom = body_bottom - sm.import_h - sm.gap - self.photo_context_height();
         (bottom / (sm.thumb_h + sm.gap)).floor().max(0.0) as usize
@@ -905,9 +905,8 @@ impl Model {
     /// fixed while the sidebar appears behind it, so the widths do not depend on
     /// the sidebar state.
     ///
-    /// When the sidebar is open the bar becomes its bottom row, so it must fit
-    /// inside the sidebar: 展开 is an ordinary toolbar button and the others hug
-    /// their icon and label; all shrink together only when they would overhang.
+    /// When the sidebar is open the bar becomes its bottom row, so it is exactly
+    /// as wide as the sidebar, split 72 : 120 : 92 between 展开, 对比教学 and 保存.
     fn right_item_width(&self, command: Command) -> f32 {
         let scale = self.metrics.icon / 32.0;
         let item_w = self.metrics.item_w / scale;
@@ -920,11 +919,9 @@ impl Model {
         let natural: f32 = right.clone().map(|i| base(i.command) * scale).sum();
         let dividers = right.count().saturating_sub(1) as f32 * scale;
         let room = self.sidebar_metrics().width - self.metrics.side_margin - dividers;
-        let fit = if natural > 0.0 {
-            (room / natural).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
+        // Spread to exactly the sidebar's width, so the opened sidebar's bottom
+        // row is this bar edge to edge.
+        let fit = if natural > 0.0 { room / natural } else { 1.0 };
         base(command) * scale * fit
     }
 
@@ -1497,7 +1494,7 @@ impl Model {
             let sm = &sidebar_metrics;
             let rect = Rect::new(window_w - sm.width * self.panel_progress, 0.0, sm.width, h);
             // Tabs end where the fixed right bar starts; the bar is the bottom row.
-            let action_y = h - m.bottom_margin - sm.bottom_h;
+            let action_y = h - m.bottom_margin - m.item_h;
             let tab_y = action_y - sm.tab_h;
             let tabs = [
                 (
@@ -2588,8 +2585,20 @@ mod tests {
                 .find(|(i, _)| m.items[*i].id == "panel")
                 .unwrap();
             assert!(r.contains(toggle.0, toggle.1));
-            assert!(r.w <= m.metrics.item_w + 0.01);
-            assert!(bar.w < 300.0 * m.metrics.icon / 32.0, "{}", bar.w);
+            // Opened, the sidebar's bottom row is this bar edge to edge, with the
+            // tabs right on top of it.
+            click_item(&mut m, "panel");
+            let l = m.layout();
+            let side = l.side.as_ref().unwrap();
+            let bar = l.panels[l.right_panel.unwrap()];
+            assert!(
+                (bar.x - side.rect.x).abs() < 0.01,
+                "{} {}",
+                bar.x,
+                side.rect.x
+            );
+            assert!((bar.right() - (w - m.metrics.side_margin)).abs() < 0.01);
+            assert!((side.tabs[0].1.bottom() - bar.y).abs() < 0.01);
         }
     }
 
