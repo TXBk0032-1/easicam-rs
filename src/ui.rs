@@ -77,6 +77,8 @@ pub enum Command {
     PenColor(u32),
     PenWidth(u8),
     Clear,
+    /// Hold 撤销: clear every stroke of the current picture, keeping the tool.
+    ClearInk,
     SendToWhiteboard,
     DeletePhoto(u64),
     ExportPhoto,
@@ -377,7 +379,13 @@ pub struct Model {
     palette_drag: Option<(f32, f32)>,
     /// When the menu or popup now showing opened, for its fade-in.
     overlay_opened: Option<Instant>,
+    /// Undo clicks in a row; the third shows how to clear everything.
+    undo_clicks: u8,
+    /// A command a long press produced, for the window to carry out.
+    queued: Option<Command>,
     toast: Option<String>,
+    /// A toast was shown since the window last started its hide timer.
+    toast_fresh: bool,
     size: (f32, f32),
     clear_drag_start: Option<f32>,
     clear_drag_progress: f32,
@@ -440,6 +448,9 @@ impl Model {
             palette_pos: None,
             palette_drag: None,
             overlay_opened: None,
+            undo_clicks: 0,
+            queued: None,
+            toast_fresh: false,
             is_live: true,
             fullscreen: false,
             add_enabled: true,
@@ -575,6 +586,13 @@ impl Model {
         let (mode, popup) = match self.items[i].command {
             Command::Mode(Mode::Pen) => (Mode::Pen, Popup::Pen),
             Command::Mode(Mode::Eraser) => (Mode::Eraser, Popup::Eraser),
+            // UndoButtonHold: ClearAllInk, then 长按清屏，单击撤销.
+            Command::Undo => {
+                self.long_pressed = true;
+                self.undo_clicks = 0;
+                self.queued = Some(Command::ClearInk);
+                return true;
+            }
             _ => return false,
         };
         let before = self.overlay_key();
@@ -584,6 +602,17 @@ impl Model {
         self.long_pressed = true;
         self.note_overlay(before);
         true
+    }
+
+    /// The command a long press produced, if any.
+    pub fn take_command(&mut self) -> Option<Command> {
+        self.queued.take()
+    }
+
+    /// Whether a toast appeared since the last call (the window then starts the
+    /// timer that hides it).
+    pub fn take_fresh_toast(&mut self) -> bool {
+        std::mem::take(&mut self.toast_fresh)
     }
 
     /// Whether (x, y) is on the open sidebar.
@@ -912,6 +941,7 @@ impl Model {
 
     pub fn show_toast(&mut self, text: impl Into<String>) {
         self.toast = Some(text.into());
+        self.toast_fresh = true;
     }
 
     /// Returns true if a toast was showing.
@@ -1042,6 +1072,16 @@ impl Model {
                 } else {
                     item.command
                 };
+                // SetUndoButtonClickCount: the third undo in a row hints the hold.
+                if cmd == Command::Undo {
+                    self.undo_clicks += 1;
+                    if self.undo_clicks == 3 {
+                        self.undo_clicks = 0;
+                        self.show_toast("长按撤销清屏");
+                    }
+                } else {
+                    self.undo_clicks = 0;
+                }
                 if cmd != Command::Menu {
                     self.menu_open = false;
                 }
@@ -1242,7 +1282,7 @@ impl Model {
                     .iter_mut()
                     .find(|e| e.items().iter().any(|i| i.id == id));
                 if let Some(msg) = item_owner.and_then(|e| e.on_command(id)) {
-                    self.toast = Some(msg);
+                    self.show_toast(msg);
                 }
             }
             other => {
@@ -2493,10 +2533,74 @@ mod tests {
         assert_eq!(m.pointer_up(eraser.0, eraser.1), None);
         assert_eq!(m.popup, Some(Popup::Eraser));
         // Holding a plain button does nothing special.
+        let photo = center_of(&m, "photo");
+        m.pointer_down(photo.0, photo.1);
+        m.pressed_at = Some(Instant::now() - LONG_PRESS);
+        assert!(!m.long_press_tick());
+        assert_eq!(m.take_command(), None);
+    }
+
+    #[test]
+    fn holding_undo_clears_all_ink_and_three_undos_hint_it() {
+        let mut m = model();
+        click_item(&mut m, "pen");
         let undo = center_of(&m, "undo");
         m.pointer_down(undo.0, undo.1);
         m.pressed_at = Some(Instant::now() - LONG_PRESS);
-        assert!(!m.long_press_tick());
+        assert!(m.long_press_tick());
+        assert_eq!(m.take_command(), Some(Command::ClearInk));
+        assert_eq!(m.take_command(), None);
+        // The release after the hold is not also an undo; the tool stays.
+        assert_eq!(m.pointer_up(undo.0, undo.1), None);
+        assert_eq!(m.mode, Mode::Pen);
+        // SetUndoButtonClickCount: the third undo in a row shows the hint once.
+        m.take_fresh_toast();
+        assert_eq!(click_item(&mut m, "undo"), Some(Command::Undo));
+        assert_eq!(click_item(&mut m, "undo"), Some(Command::Undo));
+        assert!(m.toast.is_none());
+        assert_eq!(click_item(&mut m, "undo"), Some(Command::Undo));
+        assert_eq!(m.toast.as_deref(), Some("长按撤销清屏"));
+        assert!(m.take_fresh_toast());
+        assert!(!m.take_fresh_toast());
+        // Another button in between starts the count again.
+        m.clear_toast();
+        click_item(&mut m, "undo");
+        click_item(&mut m, "undo");
+        click_item(&mut m, "move");
+        click_item(&mut m, "undo");
+        assert!(m.toast.is_none());
+    }
+
+    #[test]
+    fn right_bar_is_as_tall_as_the_other_panels() {
+        for (w, h) in [(1280.0, 760.0), (1920.0, 1080.0)] {
+            let mut m = model();
+            m.resize(w, h);
+            let l = m.layout();
+            let bar = l.panels[l.right_panel.unwrap()];
+            for p in &l.panels {
+                assert_eq!((p.y, p.h), (bar.y, bar.h));
+            }
+            let toggle = center_of(&m, "panel");
+            let (_, r) = l
+                .items
+                .iter()
+                .find(|(i, _)| m.items[*i].id == "panel")
+                .unwrap();
+            assert!(r.contains(toggle.0, toggle.1));
+            assert!(r.w <= m.metrics.item_w + 0.01);
+            assert!(bar.w < 300.0 * m.metrics.icon / 32.0, "{}", bar.w);
+        }
+    }
+
+    #[test]
+    fn wheel_target_follows_the_pointer() {
+        let mut m = model();
+        assert!(!m.over_sidebar(1270.0, 100.0));
+        click_item(&mut m, "panel");
+        let side = m.layout().side.unwrap().rect;
+        assert!(m.over_sidebar(side.x + 5.0, 100.0));
+        assert!(!m.over_sidebar(side.x - 5.0, 100.0));
     }
 
     /// Move the running sidebar transition to `fraction` of its duration.

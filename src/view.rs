@@ -1181,6 +1181,9 @@ impl Ui {
         // Modal Win32 dialogs can consume a posted completion while Ui is borrowed.
         self.work_results(hwnd);
         if self.model.long_press_tick() {
+            if let Some(cmd) = self.model.take_command() {
+                self.command(hwnd, cmd);
+            }
             self.animate(hwnd);
             self.invalidate(hwnd);
         }
@@ -1234,6 +1237,11 @@ impl Ui {
     /// Run the 16 ms animation timer while the sidebar moves, a thumbnail flashes
     /// or a popup fades in.
     fn animate(&mut self, hwnd: HWND) {
+        if self.model.take_fresh_toast() {
+            unsafe {
+                SetTimer(Some(hwnd), TOAST_TIMER, 3500, None);
+            }
+        }
         if self.model.panel_transition_active()
             || self.model.emphasis_active()
             || self.model.popup_fade_active()
@@ -1311,6 +1319,10 @@ impl Ui {
             Clear => {
                 self.session.current_mut().clear();
                 self.model.mode = crate::ui::Mode::Pen;
+            }
+            ClearInk => {
+                self.session.current_mut().clear();
+                self.toast(hwnd, "长按清屏，单击撤销");
             }
             RotateLeft => {
                 let t = &mut self.session.current_mut().transform;
