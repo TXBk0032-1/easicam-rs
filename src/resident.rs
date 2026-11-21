@@ -1,0 +1,117 @@
+//! Resident main loop (design doc §4.1, §5).
+//!
+//! One thread owns the [`Machine`]. Pipe requests, device/window events and the
+//! backoff timer all arrive in one inbox, so the state machine never runs concurrently.
+//! Effects are performed through [`Platform`]; the retry timer is handled here because
+//! it is loop state, not a platform action.
+//!
+//! `Ping` is answered by this loop, so a stalled loop makes the launcher's probe time
+//! out (§5 看门狗).
+
+use crate::ipc::{Command, Request};
+use crate::state::{Effect, Event, Machine};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::Instant;
+
+/// Platform actions (Win32, Media Foundation, D3D11). Implemented by the platform layer.
+pub trait Platform {
+    /// Perform one effect. Never called with `ScheduleRetry` or `CancelRetry`.
+    fn perform(&mut self, effect: Effect);
+    /// Completes after previously queued camera release work has finished.
+    fn wait_for_release(&mut self) -> bool {
+        true
+    }
+}
+
+/// Everything that can wake the main loop.
+pub enum Msg {
+    /// A request from the control pipe.
+    Pipe(Request),
+    /// A device or window event from the platform layer.
+    Event(Event),
+}
+
+/// Copy pipe requests into the main inbox. Returns when the pipe side hangs up.
+pub fn forward_pipe(requests: Receiver<Request>, inbox: Sender<Msg>) {
+    for req in requests {
+        if inbox.send(Msg::Pipe(req)).is_err() {
+            break;
+        }
+    }
+}
+
+pub struct Resident<P: Platform> {
+    machine: Machine,
+    platform: P,
+    /// When the pending backoff retry fires, if one is scheduled.
+    retry_at: Option<Instant>,
+}
+
+impl<P: Platform> Resident<P> {
+    pub fn new(platform: P) -> Self {
+        Self {
+            machine: Machine::default(),
+            platform,
+            retry_at: None,
+        }
+    }
+
+    /// Process messages until `Quit` arrives or every sender is gone.
+    /// The camera and window are released before returning.
+    pub fn run(&mut self, inbox: &Receiver<Msg>) {
+        loop {
+            // Fire a due retry before taking another message, so a steady stream of
+            // pings or events cannot starve the timer.
+            if self.retry_at.is_some_and(|at| at <= Instant::now()) {
+                self.retry_at = None;
+                self.apply(Event::RetryTimer);
+                continue;
+            }
+            let next = match self.retry_at {
+                Some(at) => {
+                    match inbox.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                        Ok(msg) => Some(msg),
+                        Err(RecvTimeoutError::Timeout) => {
+                            self.retry_at = None;
+                            self.apply(Event::RetryTimer);
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => None,
+                    }
+                }
+                None => inbox.recv().ok(),
+            };
+            let Some(msg) = next else { break };
+
+            match msg {
+                Msg::Event(event) => self.apply(event),
+                Msg::Pipe(req) => match req.cmd {
+                    Command::Ping => {
+                        let _ = req.reply.send(Command::Pong);
+                    }
+                    Command::Pong => {}
+                    Command::Show => self.apply(Event::Show),
+                    Command::Hide => self.apply(Event::Hide),
+                    Command::Release => {
+                        self.apply(Event::Release);
+                        if self.platform.wait_for_release() {
+                            let _ = req.reply.send(Command::Pong);
+                        }
+                    }
+                    Command::Quit => break,
+                },
+            }
+        }
+        self.apply(Event::Release);
+    }
+
+    fn apply(&mut self, event: Event) {
+        for effect in self.machine.handle(event) {
+            match effect {
+                Effect::ScheduleRetry(after) => self.retry_at = Some(Instant::now() + after),
+                Effect::CancelRetry => self.retry_at = None,
+                other => self.platform.perform(other),
+            }
+        }
+    }
+}

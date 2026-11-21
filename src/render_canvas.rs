@@ -1,0 +1,375 @@
+//! Native drawing adapters used by the toolbar and image-coordinate ink layers.
+use crate::canvas::{Canvas, Color, Rect};
+use std::collections::HashMap;
+use windows::Win32::Foundation::{COLORREF, POINT, RECT};
+use windows::Win32::Graphics::Direct2D::{Common::*, *};
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::core::w;
+use windows_numerics::Vector2;
+
+pub fn rect(r: Rect) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: r.x,
+        top: r.y,
+        right: r.right(),
+        bottom: r.bottom(),
+    }
+}
+
+pub struct D2dCanvas<'a> {
+    pub ctx: &'a ID2D1DeviceContext,
+    pub write: &'a IDWriteFactory,
+    pub formats: &'a mut HashMap<u32, IDWriteTextFormat>,
+}
+
+impl D2dCanvas<'_> {
+    fn brush(&self, c: Color) -> Option<ID2D1SolidColorBrush> {
+        unsafe {
+            self.ctx
+                .CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: c.r() as f32 / 255.0,
+                        g: c.g() as f32 / 255.0,
+                        b: c.b() as f32 / 255.0,
+                        a: c.a() as f32 / 255.0,
+                    },
+                    None,
+                )
+                .ok()
+        }
+    }
+}
+
+impl Canvas for D2dCanvas<'_> {
+    fn fill_path(&mut self, contours: &[Vec<(f32, f32)>], color: Color) {
+        let Some(brush) = self.brush(color) else {
+            return;
+        };
+        unsafe {
+            let geometry = self
+                .ctx
+                .GetFactory()
+                .and_then(|factory| factory.CreatePathGeometry());
+            let Ok(geometry) = geometry else {
+                return;
+            };
+            let Ok(sink) = geometry.Open() else {
+                return;
+            };
+            sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+            for contour in contours.iter().filter(|contour| contour.len() >= 3) {
+                sink.BeginFigure(
+                    Vector2 {
+                        X: contour[0].0,
+                        Y: contour[0].1,
+                    },
+                    D2D1_FIGURE_BEGIN_FILLED,
+                );
+                let points: Vec<_> = contour[1..]
+                    .iter()
+                    .map(|&(x, y)| Vector2 { X: x, Y: y })
+                    .collect();
+                sink.AddLines(&points);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            }
+            if sink.Close().is_ok() {
+                self.ctx.FillGeometry(&geometry, &brush, None);
+            }
+        }
+    }
+    fn fill_round_rect(&mut self, r: Rect, radius: f32, c: Color) {
+        if let Some(b) = self.brush(c) {
+            unsafe {
+                self.ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(r),
+                        radiusX: radius,
+                        radiusY: radius,
+                    },
+                    &b,
+                );
+            }
+        }
+    }
+    fn stroke_round_rect(&mut self, r: Rect, radius: f32, c: Color, width: f32) {
+        if let Some(b) = self.brush(c) {
+            unsafe {
+                self.ctx.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(r),
+                        radiusX: radius,
+                        radiusY: radius,
+                    },
+                    &b,
+                    width,
+                    None,
+                );
+            }
+        }
+    }
+    fn fill_ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, c: Color) {
+        if let Some(b) = self.brush(c) {
+            unsafe {
+                self.ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: cx, Y: cy },
+                        radiusX: rx,
+                        radiusY: ry,
+                    },
+                    &b,
+                )
+            }
+        }
+    }
+    fn stroke_ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, c: Color, width: f32) {
+        if let Some(b) = self.brush(c) {
+            unsafe {
+                self.ctx.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: cx, Y: cy },
+                        radiusX: rx,
+                        radiusY: ry,
+                    },
+                    &b,
+                    width,
+                    None,
+                )
+            }
+        }
+    }
+    fn polyline(&mut self, pts: &[(f32, f32)], c: Color, width: f32) {
+        if let Some(b) = self.brush(c) {
+            unsafe {
+                for p in pts.windows(2) {
+                    self.ctx.DrawLine(
+                        Vector2 {
+                            X: p[0].0,
+                            Y: p[0].1,
+                        },
+                        Vector2 {
+                            X: p[1].0,
+                            Y: p[1].1,
+                        },
+                        &b,
+                        width,
+                        None,
+                    );
+                }
+                for &(x, y) in pts {
+                    self.ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 { X: x, Y: y },
+                            radiusX: width / 2.0,
+                            radiusY: width / 2.0,
+                        },
+                        &b,
+                    );
+                }
+            }
+        }
+    }
+    fn text(&mut self, s: &str, r: Rect, size: f32, c: Color) {
+        let key = (size * 10.0).round() as u32;
+        if !self.formats.contains_key(&key) {
+            unsafe {
+                if let Ok(f) = self.write.CreateTextFormat(
+                    w!("Microsoft YaHei UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("zh-CN"),
+                ) {
+                    let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    self.formats.insert(key, f);
+                }
+            }
+        }
+        if let (Some(f), Some(b)) = (self.formats.get(&key), self.brush(c)) {
+            unsafe {
+                self.ctx.DrawText(
+                    &s.encode_utf16().collect::<Vec<_>>(),
+                    f,
+                    &rect(r),
+                    &b,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    }
+}
+
+pub struct GdiCanvas(pub HDC);
+fn rgb(c: Color) -> COLORREF {
+    COLORREF(c.r() as u32 | (c.g() as u32) << 8 | (c.b() as u32) << 16)
+}
+impl GdiCanvas {
+    fn shape(&self, c: Color, width: Option<f32>, f: impl FnOnce(HDC)) {
+        unsafe {
+            let c = if c.a() < 255 {
+                c.over(crate::theme::PANEL.over(Color(0xFF1B1B1B)))
+            } else {
+                c
+            };
+            let pen = CreatePen(
+                PS_SOLID,
+                width.unwrap_or(1.0).round().max(1.0) as i32,
+                rgb(c),
+            );
+            let brush = CreateSolidBrush(rgb(c));
+            let old_pen = SelectObject(
+                self.0,
+                if width.is_some() {
+                    HGDIOBJ(pen.0)
+                } else {
+                    GetStockObject(NULL_PEN)
+                },
+            );
+            let old_brush = SelectObject(
+                self.0,
+                if width.is_some() {
+                    GetStockObject(NULL_BRUSH)
+                } else {
+                    HGDIOBJ(brush.0)
+                },
+            );
+            f(self.0);
+            SelectObject(self.0, old_pen);
+            SelectObject(self.0, old_brush);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+        }
+    }
+}
+impl Canvas for GdiCanvas {
+    fn fill_path(&mut self, contours: &[Vec<(f32, f32)>], color: Color) {
+        self.shape(color, None, |hdc| unsafe {
+            let previous = SetPolyFillMode(hdc, ALTERNATE);
+            if BeginPath(hdc).as_bool() {
+                for contour in contours.iter().filter(|contour| contour.len() >= 3) {
+                    let _ = MoveToEx(
+                        hdc,
+                        contour[0].0.round() as i32,
+                        contour[0].1.round() as i32,
+                        None,
+                    );
+                    for &(x, y) in &contour[1..] {
+                        let _ = LineTo(hdc, x.round() as i32, y.round() as i32);
+                    }
+                    let _ = CloseFigure(hdc);
+                }
+                let _ = EndPath(hdc);
+                let _ = FillPath(hdc);
+            }
+            SetPolyFillMode(hdc, CREATE_POLYGON_RGN_MODE(previous));
+        });
+    }
+    fn fill_round_rect(&mut self, r: Rect, rad: f32, c: Color) {
+        self.shape(c, None, |h| unsafe {
+            let _ = RoundRect(
+                h,
+                r.x as i32,
+                r.y as i32,
+                r.right() as i32,
+                r.bottom() as i32,
+                (rad * 2.0) as i32,
+                (rad * 2.0) as i32,
+            );
+        });
+    }
+    fn stroke_round_rect(&mut self, r: Rect, rad: f32, c: Color, w: f32) {
+        self.shape(c, Some(w), |h| unsafe {
+            let _ = RoundRect(
+                h,
+                r.x as i32,
+                r.y as i32,
+                r.right() as i32,
+                r.bottom() as i32,
+                (rad * 2.0) as i32,
+                (rad * 2.0) as i32,
+            );
+        });
+    }
+    fn fill_ellipse(&mut self, x: f32, y: f32, rx: f32, ry: f32, c: Color) {
+        self.shape(c, None, |h| unsafe {
+            let _ = Ellipse(
+                h,
+                (x - rx) as i32,
+                (y - ry) as i32,
+                (x + rx) as i32,
+                (y + ry) as i32,
+            );
+        });
+    }
+    fn stroke_ellipse(&mut self, x: f32, y: f32, rx: f32, ry: f32, c: Color, w: f32) {
+        self.shape(c, Some(w), |h| unsafe {
+            let _ = Ellipse(
+                h,
+                (x - rx) as i32,
+                (y - ry) as i32,
+                (x + rx) as i32,
+                (y + ry) as i32,
+            );
+        });
+    }
+    fn polyline(&mut self, p: &[(f32, f32)], c: Color, w: f32) {
+        self.shape(c, Some(w), |h| unsafe {
+            let _ = Polyline(
+                h,
+                &p.iter()
+                    .map(|&(x, y)| POINT {
+                        x: x as i32,
+                        y: y as i32,
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        });
+        for &(x, y) in p {
+            self.fill_ellipse(x, y, w / 2.0, w / 2.0, c);
+        }
+    }
+    fn text(&mut self, s: &str, r: Rect, size: f32, c: Color) {
+        unsafe {
+            let font = CreateFontW(
+                -(size.round() as i32),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                0,
+                w!("Microsoft YaHei UI"),
+            );
+            let old = SelectObject(self.0, HGDIOBJ(font.0));
+            let bg = SetBkMode(self.0, TRANSPARENT);
+            let color = SetTextColor(self.0, rgb(c));
+            let mut rc = RECT {
+                left: r.x as i32,
+                top: r.y as i32,
+                right: r.right() as i32,
+                bottom: r.bottom() as i32,
+            };
+            DrawTextW(
+                self.0,
+                &mut s.encode_utf16().collect::<Vec<_>>(),
+                &mut rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            SetTextColor(self.0, color);
+            SetBkMode(self.0, BACKGROUND_MODE(bg as u32));
+            SelectObject(self.0, old);
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        }
+    }
+}

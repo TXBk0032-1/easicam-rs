@@ -1,0 +1,3001 @@
+//! Presenter window UI (design doc §10): bottom toolbar, expand panel, main menu,
+//! "searching" placeholder and toasts.
+//!
+//! Platform-independent: the window feeds pointer events in and draws through
+//! [`Canvas`]; commands the window must carry out (minimise, exit, photo …) come back
+//! from [`Model::pointer_up`]. Everything else (mode, panel, menu) is handled here.
+//!
+//! The layout follows the old app so teachers find things where they expect them:
+//! floating panels at the bottom — menu/minimise on the left; selection, annotate,
+//! eraser, undo and a separate camera/settings panel in the middle; expand on the right.
+//! Items are ordered by `sort` like the old app's `SortHint`.
+//!
+//! Extension: an [`Extension`] contributes toolbar items and handles their
+//! [`Command::Custom`] clicks, without touching this module.
+
+use crate::canvas::{Canvas, Color, Rect};
+use crate::icons::Icon;
+use crate::photo_gallery::Gallery;
+use crate::theme::{self, Metrics, SidebarMetrics};
+use std::time::{Duration, Instant};
+
+#[path = "ui_form.rs"]
+mod form;
+pub use form::ComboId;
+use form::Form;
+
+const PANEL_TRANSITION_DURATION: Duration = Duration::from_millis(220);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Move,
+    Pen,
+    Eraser,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Photos,
+    Cameras,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    Left,
+    Center,
+    Right,
+}
+
+/// What a click asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Menu,
+    Minimize,
+    Mode(Mode),
+    Undo,
+    TakePhoto,
+    OpenCountdown,
+    Countdown(u8),
+    Photo(u64),
+    ReturnLive,
+    Compare,
+    AddLive,
+    ExitCompare,
+    RemoveCell,
+    RestoreLayout,
+    RotateLeft,
+    RotateRight,
+    ZoomIn,
+    ZoomOut,
+    Fit,
+    Mirror,
+    PenColor(u32),
+    PenWidth(u8),
+    Clear,
+    SendToWhiteboard,
+    DeletePhoto(u64),
+    ExportPhoto,
+    OpenPhotoFolder,
+    SelectCamera(usize),
+    SetResolution(u32, u32),
+    SetHighFrameRate(bool),
+    SetFreeze(bool),
+    SetMirror(bool),
+    FocusAuto,
+    FocusLock,
+    RetentionOff,
+    BrightnessDown,
+    BrightnessUp,
+    AutoBrightness,
+    TextMode,
+    ImageMode,
+    DynamicMode,
+    ToggleFrameRate,
+    ToggleRetention,
+    SetRetention(u16),
+    ChangePhotoFolder,
+    Light,
+    Adjust,
+    Settings,
+    TogglePanel,
+    Help,
+    About,
+    Exit,
+    Import,
+    /// Handled by the extension that registered the item.
+    Custom(&'static str),
+}
+
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub icon: Icon,
+    pub command: Command,
+    pub group: Group,
+    /// Order within the group, smallest first.
+    pub sort: f32,
+    /// Draw a separator line before this item.
+    pub separator: bool,
+    /// Start a separate floating toolbar panel before this item.
+    pub panel_break: bool,
+    pub enabled: bool,
+}
+
+impl Item {
+    pub fn new(
+        id: &'static str,
+        label: &'static str,
+        icon: Icon,
+        command: Command,
+        group: Group,
+        sort: f32,
+    ) -> Self {
+        Self {
+            id,
+            label,
+            icon,
+            command,
+            group,
+            sort,
+            separator: false,
+            panel_break: false,
+            enabled: true,
+        }
+    }
+
+    pub fn separated(mut self) -> Self {
+        self.separator = true;
+        self
+    }
+
+    pub fn new_panel(mut self) -> Self {
+        self.panel_break = true;
+        self
+    }
+}
+
+/// A feature that adds toolbar items.
+pub trait Extension {
+    fn items(&self) -> Vec<Item>;
+    /// Handle the click on one of this extension's `Command::Custom(id)` items.
+    /// Returns a message to show as a toast, if any.
+    fn on_command(&mut self, id: &'static str) -> Option<String>;
+}
+
+/// The old app's toolbar, minus account and AI features (non-goals, §2).
+pub fn default_items() -> Vec<Item> {
+    use Command as C;
+    use Group::*;
+    vec![
+        Item::new("menu", "菜单", Icon::Menu, C::Menu, Left, 1.0),
+        Item::new(
+            "minimize",
+            "最小化",
+            Icon::Minimize,
+            C::Minimize,
+            Left,
+            11.0,
+        ),
+        Item::new(
+            "move",
+            "移动",
+            Icon::Move,
+            C::Mode(Mode::Move),
+            Center,
+            41.0,
+        ),
+        Item::new("pen", "批注", Icon::Pen, C::Mode(Mode::Pen), Center, 51.0),
+        Item::new(
+            "eraser",
+            "橡皮",
+            Icon::Eraser,
+            C::Mode(Mode::Eraser),
+            Center,
+            61.0,
+        ),
+        Item::new("undo", "撤销", Icon::Undo, C::Undo, Center, 71.0),
+        Item::new("photo", "拍照", Icon::Photo, C::TakePhoto, Center, 91.0).new_panel(),
+        Item::new(
+            "countdown",
+            "倒计时",
+            Icon::Timer,
+            C::OpenCountdown,
+            Center,
+            92.0,
+        ),
+        Item::new("light", "展台灯", Icon::Light, C::Light, Center, 121.0),
+        Item::new("adjust", "画面调节", Icon::Adjust, C::Adjust, Center, 131.0).separated(),
+        Item::new(
+            "settings",
+            "设置",
+            Icon::Settings,
+            C::Settings,
+            Center,
+            132.0,
+        ),
+        Item::new(
+            "panel",
+            "展开",
+            Icon::ChevronUp,
+            C::TogglePanel,
+            Right,
+            141.0,
+        ),
+        Item::new(
+            "compare-teaching",
+            "对比教学",
+            Icon::Compare,
+            C::Compare,
+            Right,
+            142.0,
+        ),
+        Item::new(
+            "save-selected",
+            "保存",
+            Icon::Save,
+            C::ExportPhoto,
+            Right,
+            143.0,
+        ),
+    ]
+}
+
+/// Entries of the main menu (button "菜单").
+const MENU: [(Command, &str, Icon); 3] = [
+    (Command::Help, "帮助", Icon::Help),
+    (Command::About, "关于我们", Icon::About),
+    (Command::Exit, "退出", Icon::Exit),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    Item(usize),
+    Tab(Tab),
+    Entry(Command),
+    Camera(usize),
+    Import,
+    Popup(Command),
+    Photo(u64),
+    /// A drop-down box of the settings form.
+    Combo(ComboId),
+    /// Inside a panel or popup but on nothing clickable.
+    Absorb,
+}
+
+struct SidePanel {
+    rect: Rect,
+    tabs: [(Tab, Rect); 2],
+    body: Rect,
+    /// Camera rows, or the import button for the photos tab.
+    rows: Vec<(Hit, Rect)>,
+}
+
+struct Layout {
+    toolbar_top: f32,
+    panels: Vec<Rect>,
+    items: Vec<(usize, Rect)>,
+    separators: Vec<Rect>,
+    /// Index in `panels` of the right bar (展开/对比教学/保存). The same bar is the
+    /// sidebar's bottom row when expanded, so it is drawn above the sidebar and
+    /// moves with it instead of being replaced by separate sidebar buttons.
+    right_panel: Option<usize>,
+    right_separators: Vec<Rect>,
+    side: Option<SidePanel>,
+    menu: Option<(Rect, Vec<(Command, &'static str, Icon, Rect)>)>,
+    popup: Option<(Rect, Vec<(Command, &'static str, Icon, Rect)>)>,
+    /// 画面调节 or 设置.
+    form: Option<Form>,
+}
+
+/// 情景模式 of a presenter (UsageMode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureKind {
+    Image,
+    Text,
+    Dynamic,
+}
+
+struct PanelTransition {
+    started: Instant,
+    from: f32,
+    to: f32,
+    tab: Tab,
+}
+
+pub struct Model {
+    pub metrics: Metrics,
+    items: Vec<Item>,
+    extensions: Vec<Box<dyn Extension>>,
+    pub mode: Mode,
+    pub panel: Option<Tab>,
+    panel_progress: f32,
+    panel_transition: Option<PanelTransition>,
+    menu_open: bool,
+    hover: Option<Hit>,
+    pressed: Option<Hit>,
+    /// When the current press started, for long-press menus.
+    pressed_at: Option<Instant>,
+    /// The current press already opened a menu; its release does nothing.
+    long_pressed: bool,
+    pub has_frame: bool,
+    pub connection_status: String,
+    pub cameras: Vec<String>,
+    pub current_camera: Option<usize>,
+    pub gallery: Gallery,
+    /// Display rows supplied by storage/session. This keeps the UI independent of image bytes.
+    pub photo_rows: Vec<(u64, String)>,
+    pub selected_photo: Option<u64>,
+    pub compare: bool,
+    pub is_live: bool,
+    pub fullscreen: bool,
+    pub add_enabled: bool,
+    pub can_add_live: bool,
+    /// Lamp state reported by the camera; the lamp icon turns orange while it is on.
+    pub light_on: bool,
+    /// No SC06 has been found for 15 s while the window was visible.
+    pub no_camera_hint: bool,
+    pub auto_brightness: bool,
+    pub picture: PictureKind,
+    pub focus_auto: bool,
+    /// 画面锁定: the live picture holds its last frame.
+    pub frozen: bool,
+    pub mirrored: bool,
+    /// The open camera is a Seewo presenter (lamp, 情景模式, keys).
+    pub camera_is_seewo: bool,
+    pub current_resolution: Option<(u32, u32)>,
+    combo_open: Option<ComboId>,
+    /// A just-captured photo whose thumbnail flashes (SlideEnphasizeEffectStoryBoard).
+    emphasis: Option<(u64, Instant)>,
+    popup: Option<Popup>,
+    pub scroll_offset: usize,
+    pub resolutions: Vec<(u32, u32)>,
+    pub prefer_high_frame_rate: bool,
+    pub retention_enabled: bool,
+    pub retention_days: u16,
+    pub storage_path: String,
+    pub pen_color: u32,
+    pub pen_width: u8,
+    toast: Option<String>,
+    size: (f32, f32),
+    clear_drag_start: Option<f32>,
+    clear_drag_progress: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Popup {
+    Pen,
+    Eraser,
+    Adjust,
+    Settings,
+    Countdown,
+}
+
+impl Model {
+    pub fn new(metrics: Metrics) -> Self {
+        let mut m = Self {
+            metrics,
+            items: Vec::new(),
+            extensions: Vec::new(),
+            mode: Mode::Move,
+            panel: None,
+            panel_progress: 0.0,
+            panel_transition: None,
+            menu_open: false,
+            hover: None,
+            pressed: None,
+            pressed_at: None,
+            long_pressed: false,
+            has_frame: false,
+            connection_status: "正在连接展台…".into(),
+            cameras: Vec::new(),
+            current_camera: None,
+            gallery: Gallery::new(),
+            photo_rows: Vec::new(),
+            selected_photo: None,
+            compare: false,
+            can_add_live: true,
+            light_on: false,
+            no_camera_hint: false,
+            emphasis: None,
+            auto_brightness: true,
+            picture: PictureKind::Image,
+            focus_auto: true,
+            frozen: false,
+            mirrored: false,
+            camera_is_seewo: false,
+            current_resolution: None,
+            combo_open: None,
+            popup: None,
+            scroll_offset: 0,
+            resolutions: vec![(1920, 1080), (1280, 720), (640, 480)],
+            prefer_high_frame_rate: false,
+            retention_enabled: true,
+            retention_days: 180,
+            storage_path: String::new(),
+            pen_color: 0xFFFF0000,
+            pen_width: 3,
+            is_live: true,
+            fullscreen: false,
+            add_enabled: true,
+            toast: None,
+            size: (0.0, 0.0),
+            clear_drag_start: None,
+            clear_drag_progress: 0.0,
+        };
+        for item in default_items() {
+            m.add_item(item);
+        }
+        m
+    }
+
+    /// Add an item, keeping each group ordered by `sort`.
+    pub fn add_item(&mut self, item: Item) {
+        let at = self
+            .items
+            .iter()
+            .position(|i| i.sort > item.sort)
+            .unwrap_or(self.items.len());
+        self.items.insert(at, item);
+    }
+
+    pub fn register(&mut self, ext: Box<dyn Extension>) {
+        for item in ext.items() {
+            self.add_item(item);
+        }
+        self.extensions.push(ext);
+    }
+
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    pub fn resize(&mut self, w: f32, h: f32) {
+        self.size = (w, h);
+    }
+
+    pub fn toolbar_top(&self) -> f32 {
+        self.layout().toolbar_top
+    }
+
+    /// Area available to the live or photo surface above the toolbar.
+    pub fn video_rect(&self) -> Rect {
+        // 4419 keeps the board full width; the sidebar covers its right edge.
+        let (w, _) = self.size;
+        Rect::new(0.0, 0.0, w.max(1.0), self.toolbar_top())
+    }
+
+    /// Live cell that has no frame yet. With no SC06 attached this is 4419's
+    /// NoCameraPromote (camera glyph, 正在查找展台设备..., a hint after 15 s);
+    /// otherwise the link status, which carries open and reconnect errors.
+    pub fn draw_live_placeholder(&self, c: &mut dyn Canvas, r: Rect) {
+        let s = self.metrics.radius / Metrics::BASE.radius;
+        if !self.cameras.is_empty() {
+            c.text(
+                &self.connection_status,
+                r,
+                20.0 * s,
+                theme::PLACEHOLDER_TEXT,
+            );
+            return;
+        }
+        // StackPanel: 64x48 image, 18 + 20 px title, 36 + 24 px hint row. The hint
+        // row is Hidden rather than Collapsed in 4419, so it always takes its space.
+        let title_h = 28.0 * s;
+        let hint_h = 34.0 * s;
+        let total = 48.0 * s + 18.0 * s + title_h + 36.0 * s + hint_h;
+        let top = r.y + (r.h - total) / 2.0;
+        let gx = r.x + (r.w - 64.0 * s) / 2.0;
+        c.fill_round_rect(
+            Rect::new(gx, top, 46.0 * s, 48.0 * s),
+            4.0 * s,
+            theme::NO_CAMERA_GLYPH,
+        );
+        const LENS: [(f32, f32); 8] = [
+            (42.0, 12.381),
+            (58.401, 6.133),
+            (61.493, 4.955),
+            (64.0, 6.687),
+            (64.0, 38.001),
+            (61.498, 41.047),
+            (58.401, 41.867),
+            (42.0, 35.619),
+        ];
+        let lens = LENS
+            .iter()
+            .map(|&(x, y)| (gx + x * s, top + y * s))
+            .collect();
+        c.fill_path(&[lens], theme::NO_CAMERA_GLYPH);
+        let title_y = top + 48.0 * s + 18.0 * s;
+        c.text(
+            "正在查找展台设备...",
+            Rect::new(r.x, title_y, r.w, title_h),
+            20.0 * s,
+            theme::NO_CAMERA_TEXT,
+        );
+        if self.no_camera_hint {
+            // 4419 links to its environment checker here; the rewrite has none.
+            c.text(
+                "查找不到？请检查展台的 USB 连接",
+                Rect::new(r.x, title_y + title_h + 36.0 * s, r.w, hint_h),
+                24.0 * s,
+                theme::NO_CAMERA_TEXT,
+            );
+        }
+    }
+
+    fn select_tool(&mut self, mode: Mode, popup: Popup) {
+        if self.mode == mode {
+            self.popup = toggle_popup(self.popup, popup);
+        } else {
+            self.mode = mode;
+            self.popup = None;
+        }
+    }
+
+    /// Holding a tool with options opens them. Call periodically while a press is
+    /// down; returns true when the menu just opened.
+    pub fn long_press_tick(&mut self) -> bool {
+        if self.long_pressed || !self.pressed_at.is_some_and(|at| at.elapsed() >= LONG_PRESS) {
+            return false;
+        }
+        let Some(Hit::Item(i)) = self.pressed else {
+            return false;
+        };
+        let (mode, popup) = match self.items[i].command {
+            Command::Mode(Mode::Pen) => (Mode::Pen, Popup::Pen),
+            Command::Mode(Mode::Eraser) => (Mode::Eraser, Popup::Eraser),
+            _ => return false,
+        };
+        self.mode = mode;
+        self.menu_open = false;
+        self.popup = Some(popup);
+        self.long_pressed = true;
+        true
+    }
+
+    /// Our own photo actions above the import button (4419 has none here; its
+    /// selected thumbnail itself says 再次点击，返回直播).
+    fn photo_context_commands(&self) -> Vec<Command> {
+        let mut commands = Vec::new();
+        if let Some(id) = self.selected_photo {
+            commands.push(Command::SendToWhiteboard);
+            commands.push(Command::DeletePhoto(id));
+        }
+        if self.compare {
+            commands.push(Command::AddLive);
+            commands.push(Command::RemoveCell);
+            if self.fullscreen {
+                commands.push(Command::RestoreLayout);
+            }
+        }
+        commands
+    }
+
+    fn photo_context_height(&self) -> f32 {
+        let rows = self
+            .photo_context_commands()
+            .len()
+            .div_ceil(PHOTO_CONTEXT_PER_ROW);
+        rows as f32 * 32.0 * self.sidebar_metrics().scale
+    }
+
+    /// Thumbnails that fit in the photo list at once.
+    fn photo_capacity(&self) -> usize {
+        let m = &self.metrics;
+        let sm = self.sidebar_metrics();
+        let tab_y = self.size.1 - m.bottom_margin - sm.bottom_h - sm.tab_h;
+        let body_bottom = (tab_y - 13.0 * sm.scale).max(0.0);
+        let bottom = body_bottom - sm.import_h - sm.gap - self.photo_context_height();
+        (bottom / (sm.thumb_h + sm.gap)).floor().max(0.0) as usize
+    }
+
+    /// Show the photo page if the sidebar is hidden (4419 only selects the photo
+    /// page when it has to open the sidebar).
+    fn show_photo_sidebar(&mut self) {
+        if !self.panel_opening() {
+            self.panel_transition = Some(PanelTransition {
+                started: Instant::now(),
+                from: self.panel_progress,
+                to: 1.0,
+                tab: Tab::Photos,
+            });
+            self.panel = Some(Tab::Photos);
+        }
+    }
+
+    /// Scroll so that `index` is a visible row.
+    fn scroll_into_view(&mut self, index: usize) {
+        let capacity = self.photo_capacity().max(1);
+        if index < self.scroll_offset {
+            self.scroll_offset = index;
+        } else if index >= self.scroll_offset + capacity {
+            self.scroll_offset = index + 1 - capacity;
+        }
+    }
+
+    /// Take-photo while a photo is shown: 4419 shows 返回直播画面即可拍照 and
+    /// RaiseTryToSetSelectedItemVisible (open the sidebar, scroll to the photo).
+    pub fn remind_return_to_live(&mut self) {
+        self.popup = None;
+        self.show_toast("返回直播画面即可拍照");
+        self.show_photo_sidebar();
+        if let Some(index) = self
+            .selected_photo
+            .and_then(|id| self.rows().iter().position(|(p, _)| *p == id))
+        {
+            self.scroll_into_view(index);
+        }
+    }
+
+    /// A new capture: open the photo page if hidden, scroll to the end and flash
+    /// the new thumbnail. The view itself stays where it is.
+    pub fn photo_captured(&mut self, id: u64) {
+        self.show_photo_sidebar();
+        self.scroll_to_end();
+        self.emphasis = Some((id, Instant::now()));
+    }
+
+    /// Slides.CollectionChanged scrolls the list to its end.
+    pub fn scroll_to_end(&mut self) {
+        let count = self.rows().len();
+        self.scroll_offset = count.saturating_sub(self.photo_capacity().max(1));
+    }
+
+    /// Whether a thumbnail is flashing; drops a finished flash.
+    pub fn emphasis_active(&mut self) -> bool {
+        if self
+            .emphasis
+            .is_some_and(|(_, at)| at.elapsed() >= EMPHASIS_DURATION * 2)
+        {
+            self.emphasis = None;
+        }
+        self.emphasis.is_some()
+    }
+
+    /// Flash opacity: 0.15 -> 1 over 1 s with PowerEase(3) EaseIn, auto-reversed.
+    fn emphasis_opacity(&self, id: u64) -> Option<f32> {
+        let (photo, at) = self.emphasis?;
+        if photo != id {
+            return None;
+        }
+        let e = at.elapsed().as_secs_f32() / EMPHASIS_DURATION.as_secs_f32();
+        if e >= 2.0 {
+            return None;
+        }
+        let t = if e <= 1.0 { e } else { 2.0 - e };
+        Some(0.15 + 0.85 * t.powi(3))
+    }
+
+    /// Selection and flash drawn over the thumbnail bitmaps (SlideManagerView
+    /// item template): mask, back-to-live hint, 4 px accent and 1 px white border.
+    pub fn draw_thumbnail_overlays(&self, c: &mut dyn Canvas) {
+        let sm = self.sidebar_metrics();
+        for (id, thumb) in self.thumbnail_rects() {
+            let selected = self.selected_photo == Some(id);
+            let opacity = if selected {
+                Some(1.0)
+            } else {
+                self.emphasis_opacity(id)
+            };
+            let Some(opacity) = opacity else {
+                continue;
+            };
+            let alpha =
+                |c: Color| Color(((c.a() as f32 * opacity) as u32) << 24 | (c.0 & 0xFF_FFFF));
+            if selected && self.compare {
+                // Comparison picks keep only the frame.
+                c.stroke_round_rect(
+                    thumb.inflate(-2.0 * sm.scale),
+                    0.0,
+                    theme::SIDEBAR_SELECTED,
+                    4.0 * sm.scale,
+                );
+                continue;
+            }
+            c.fill_round_rect(thumb, 0.0, alpha(theme::THUMB_MASK));
+            if selected {
+                let icon = back_to_live_icon_size(sm.thumb_h / sm.scale) * sm.scale;
+                let text_h = sm.font * 1.4;
+                let top = thumb.y + (thumb.h - icon - text_h) * 0.5;
+                draw_back_to_live_icon(
+                    c,
+                    Rect::new(thumb.x + (thumb.w - icon) * 0.5, top, icon, icon),
+                );
+                c.text(
+                    "再次点击，返回直播",
+                    Rect::new(thumb.x, top + icon, thumb.w, text_h),
+                    sm.font,
+                    theme::CHECKED,
+                );
+                c.stroke_round_rect(
+                    thumb.inflate(-3.5 * sm.scale),
+                    0.0,
+                    theme::CHECKED,
+                    sm.scale,
+                );
+            }
+            c.stroke_round_rect(
+                thumb.inflate(-2.0 * sm.scale),
+                0.0,
+                alpha(theme::SIDEBAR_SELECTED),
+                4.0 * sm.scale,
+            );
+        }
+    }
+
+    pub fn panel_transition_active(&self) -> bool {
+        self.panel_transition.is_some()
+    }
+
+    /// Advance the sidebar and available video area together.
+    pub fn advance_panel_transition(&mut self) -> bool {
+        let Some(transition) = &self.panel_transition else {
+            return false;
+        };
+        let elapsed = transition.started.elapsed().as_secs_f32();
+        let t = (elapsed / PANEL_TRANSITION_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        let progress = transition.from + (transition.to - transition.from) * eased;
+        let finished = t >= 1.0;
+        let target = transition.to;
+        let tab = transition.tab;
+        self.panel_progress = if finished { target } else { progress };
+        if finished {
+            self.panel = (target > 0.5).then_some(tab);
+            self.panel_transition = None;
+        }
+        true
+    }
+
+    fn visible_panel_tab(&self) -> Option<Tab> {
+        self.panel.or_else(|| {
+            self.panel_transition
+                .as_ref()
+                .filter(|_| self.panel_progress > 0.0)
+                .map(|transition| transition.tab)
+        })
+    }
+
+    /// Scroll the currently open list. Positive values move toward newer rows.
+    pub fn scroll(&mut self, delta: i32) {
+        let count = if self.panel == Some(Tab::Photos) {
+            self.rows().len()
+        } else {
+            self.cameras.len()
+        };
+        self.scroll_offset = self
+            .scroll_offset
+            .saturating_add_signed(delta.signum() as isize)
+            .min(count.saturating_sub(1));
+    }
+
+    /// Visible thumbnail bounds keyed by the gallery photo id.
+    pub fn thumbnail_rects(&self) -> Vec<(u64, Rect)> {
+        let Some(side) = self.layout().side else {
+            return Vec::new();
+        };
+        if self.visible_panel_tab() != Some(Tab::Photos) {
+            return Vec::new();
+        }
+        side.rows
+            .iter()
+            .filter_map(|(hit, row)| match hit {
+                Hit::Photo(id) => Some((*id, self.photo_thumbnail_rect(*row))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn sidebar_metrics(&self) -> SidebarMetrics {
+        SidebarMetrics::for_window(
+            self.size.0,
+            self.metrics.panel_pad / Metrics::BASE.panel_pad,
+        )
+    }
+
+    /// Right bar item widths. 4419 keeps this bar (DisplayToolbar.RightContainer)
+    /// fixed while the sidebar appears behind it, so the widths do not depend on
+    /// the sidebar state.
+    ///
+    /// When the sidebar is open the bar becomes its bottom row with a transparent
+    /// background in 4419, so it must fit inside the sidebar. Keep the natural
+    /// 98:172:126 proportions and shrink them only when they would overhang.
+    fn right_item_width(&self, command: Command) -> f32 {
+        let scale = self.metrics.icon / 32.0;
+        let base = |command: Command| match command {
+            Command::TogglePanel => 98.0,
+            Command::Compare => 172.0,
+            Command::ExportPhoto => 126.0,
+            _ => 72.0,
+        };
+        let right = self.items.iter().filter(|i| i.group == Group::Right);
+        let natural: f32 = right.clone().map(|i| base(i.command) * scale).sum();
+        let dividers = right.count().saturating_sub(1) as f32 * scale;
+        let room = self.sidebar_metrics().width - self.metrics.side_margin - dividers;
+        let fit = if natural > 0.0 {
+            (room / natural).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        base(command) * scale * fit
+    }
+
+    fn rows(&self) -> Vec<(u64, String)> {
+        if !self.photo_rows.is_empty() {
+            return self.photo_rows.clone();
+        }
+        self.gallery
+            .all()
+            .iter()
+            .map(|p| (p.id, p.name.clone()))
+            .collect()
+    }
+
+    pub fn show_toast(&mut self, text: impl Into<String>) {
+        self.toast = Some(text.into());
+    }
+
+    /// Returns true if a toast was showing.
+    pub fn clear_toast(&mut self) -> bool {
+        self.toast.take().is_some()
+    }
+
+    /// Window hidden: close transient UI. Mode and panel stay as the teacher left them.
+    pub fn reset_transient(&mut self) {
+        self.menu_open = false;
+        self.popup = None;
+        self.hover = None;
+        self.pressed = None;
+        self.pressed_at = None;
+        self.long_pressed = false;
+        self.clear_drag_start = None;
+        self.clear_drag_progress = 0.0;
+        self.toast = None;
+    }
+
+    /// Returns true if the hover highlight changed.
+    pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
+        if let Some(start) = self.clear_drag_start {
+            let threshold = self.layout().popup.map(|(r, _)| r.w * 0.8).unwrap_or(100.0);
+            self.clear_drag_progress = ((x - start).abs() / threshold).clamp(0.0, 1.0);
+        }
+        let hit = self.hit_test(x, y).filter(|h| *h != Hit::Absorb);
+        let changed = hit != self.hover;
+        self.hover = hit;
+        changed
+    }
+
+    pub fn pointer_leave(&mut self) -> bool {
+        self.hover.take().is_some()
+    }
+
+    /// Returns true if the UI took the press (the video area did not get it).
+    pub fn pointer_down(&mut self, x: f32, y: f32) -> bool {
+        let hit = self.hit_test(x, y);
+        self.clear_drag_start = (hit == Some(Hit::Popup(Command::Clear))).then_some(x);
+        self.clear_drag_progress = 0.0;
+        self.pressed = hit;
+        self.pressed_at = Some(Instant::now());
+        self.long_pressed = false;
+        if hit.is_none() && (self.menu_open || self.popup.is_some()) {
+            // A press outside closes the popup and does nothing else.
+            self.menu_open = false;
+            self.popup = None;
+            return true;
+        }
+        hit.is_some()
+    }
+
+    /// Finish a click. Returns a command the window must carry out.
+    pub fn pointer_up(&mut self, x: f32, y: f32) -> Option<Command> {
+        let combo = matches!(self.pressed, Some(Hit::Combo(_)));
+        let result = self.release(x, y);
+        // Any click other than on a drop-down box closes the open list.
+        if !combo {
+            self.combo_open = None;
+        }
+        result
+    }
+
+    fn release(&mut self, x: f32, y: f32) -> Option<Command> {
+        if self.clear_drag_start.take().is_some() {
+            let complete = self.clear_drag_progress >= 1.0;
+            self.clear_drag_progress = 0.0;
+            self.pressed = None;
+            return if complete {
+                self.run(Command::Clear)
+            } else {
+                None
+            };
+        }
+        self.pressed_at = None;
+        if std::mem::take(&mut self.long_pressed) {
+            self.pressed = None;
+            return None;
+        }
+        let pressed = self.pressed.take()?;
+        if self.hit_test(x, y) != Some(pressed) {
+            return None;
+        }
+        match pressed {
+            Hit::Item(i) => {
+                let item = &self.items[i];
+                if !item.enabled
+                    || (item.command == Command::Light && !self.camera_is_seewo)
+                    || (item.command == Command::Compare && !self.compare && self.rows().is_empty())
+                    || (item.command == Command::ExportPhoto && self.selected_photo.is_none())
+                {
+                    return None;
+                }
+                let cmd = if item.command == Command::Compare && self.compare {
+                    Command::ExitCompare
+                } else {
+                    item.command
+                };
+                if cmd != Command::Menu {
+                    self.menu_open = false;
+                }
+                self.run(cmd)
+            }
+            Hit::Entry(cmd) => {
+                self.menu_open = false;
+                self.run(cmd)
+            }
+            Hit::Tab(t) => {
+                // 4419 only switches the page here; a camera row click returns to live.
+                self.panel = Some(t);
+                self.panel_progress = 1.0;
+                self.panel_transition = None;
+                self.scroll_offset = 0;
+                None
+            }
+            Hit::Import => Some(Command::Import),
+            Hit::Combo(id) => {
+                self.combo_open = (self.combo_open != Some(id)).then_some(id);
+                None
+            }
+            // 4419 NormalSlideMode: clicking the shown photo again deselects it and
+            // goes back to the slide it was opened from, which is the live view.
+            Hit::Photo(id) if !self.compare && self.selected_photo == Some(id) => {
+                self.run(Command::ReturnLive)
+            }
+            Hit::Photo(id) => {
+                self.selected_photo = Some(id);
+                if self.compare && !self.add_enabled {
+                    None
+                } else {
+                    self.run(Command::Photo(id))
+                }
+            }
+            Hit::Popup(Command::Compare) if self.rows().is_empty() => None,
+            Hit::Popup(Command::ExportPhoto) if self.selected_photo.is_none() => None,
+            Hit::Popup(Command::AddLive) if !self.can_add_live => None,
+            Hit::Popup(Command::AddLive) if !self.add_enabled => None,
+            Hit::Popup(cmd) => self.run(cmd),
+            Hit::Camera(i) => {
+                // CameraManagerView.TrySwitchToCamera: GoToSlide(0), then switch.
+                self.current_camera = Some(i);
+                if !self.compare {
+                    self.selected_photo = None;
+                }
+                Some(Command::SelectCamera(i))
+            }
+            Hit::Absorb => None,
+        }
+    }
+
+    fn run(&mut self, cmd: Command) -> Option<Command> {
+        match cmd {
+            Command::Mode(Mode::Move) => self.mode = Mode::Move,
+            Command::Menu => self.menu_open = !self.menu_open,
+            Command::TogglePanel => {
+                self.popup = None;
+                // Reverse from wherever the sidebar is: a press while collapsing
+                // re-opens it, a press while opening closes it.
+                let to = if self.panel_opening() { 0.0 } else { 1.0 };
+                let tab = self
+                    .panel
+                    .or(self.panel_transition.as_ref().map(|t| t.tab))
+                    .unwrap_or(Tab::Photos);
+                if to > 0.5 {
+                    if self.panel_progress <= 0.0 {
+                        self.scroll_offset = 0;
+                    }
+                    self.panel = Some(tab);
+                }
+                self.panel_transition = Some(PanelTransition {
+                    started: Instant::now(),
+                    from: self.panel_progress,
+                    to,
+                    tab,
+                });
+            }
+            Command::Adjust => self.popup = toggle_popup(self.popup, Popup::Adjust),
+            Command::Settings => self.popup = toggle_popup(self.popup, Popup::Settings),
+            // A tool with options: the first click selects it, a second click on
+            // the selected tool (or a long press, see long_press_tick) opens them.
+            Command::Mode(Mode::Pen) => self.select_tool(Mode::Pen, Popup::Pen),
+            Command::Mode(Mode::Eraser) => self.select_tool(Mode::Eraser, Popup::Eraser),
+            Command::OpenCountdown if !self.is_live && !self.compare => {
+                self.remind_return_to_live()
+            }
+            Command::OpenCountdown => self.popup = toggle_popup(self.popup, Popup::Countdown),
+            Command::Countdown(_) => {
+                self.popup = None;
+                return Some(cmd);
+            }
+            Command::Photo(id) => {
+                self.selected_photo = Some(id);
+                self.popup = None;
+                return Some(cmd);
+            }
+            Command::ReturnLive => {
+                self.selected_photo = None;
+                self.popup = None;
+                return Some(cmd);
+            }
+            Command::Compare => {
+                self.compare = true;
+                self.popup = None;
+                return Some(cmd);
+            }
+            Command::ExitCompare => {
+                self.compare = false;
+                self.popup = None;
+                return Some(cmd);
+            }
+            Command::DeletePhoto(id) => {
+                if self.selected_photo == Some(id) {
+                    self.selected_photo = None;
+                }
+                self.popup = None;
+                return Some(cmd);
+            }
+            Command::ToggleFrameRate => {
+                self.prefer_high_frame_rate = !self.prefer_high_frame_rate;
+                return Some(cmd);
+            }
+            // Form choices act at once and leave the form open (4419 menus stay up).
+            Command::SetHighFrameRate(high) => {
+                self.prefer_high_frame_rate = high;
+                return Some(cmd);
+            }
+            Command::SetFreeze(on) => {
+                self.frozen = on;
+                return Some(cmd);
+            }
+            Command::SetMirror(on) => {
+                self.mirrored = on;
+                return Some(cmd);
+            }
+            Command::FocusAuto | Command::FocusLock => {
+                self.focus_auto = cmd == Command::FocusAuto;
+                return Some(cmd);
+            }
+            Command::AutoBrightness | Command::BrightnessDown | Command::BrightnessUp => {
+                self.auto_brightness = cmd == Command::AutoBrightness;
+                return Some(cmd);
+            }
+            Command::ImageMode | Command::TextMode | Command::DynamicMode => {
+                self.picture = match cmd {
+                    Command::TextMode => PictureKind::Text,
+                    Command::DynamicMode => PictureKind::Dynamic,
+                    _ => PictureKind::Image,
+                };
+                return Some(cmd);
+            }
+            Command::RetentionOff => {
+                self.retention_enabled = false;
+                return Some(cmd);
+            }
+            Command::ToggleRetention => {
+                self.retention_enabled = !self.retention_enabled;
+                return Some(cmd);
+            }
+            Command::SetRetention(days) => {
+                self.retention_days = days;
+                self.retention_enabled = true;
+                if !self.form_open() {
+                    self.popup = None;
+                }
+                return Some(cmd);
+            }
+            Command::PenColor(color) => {
+                self.pen_color = color;
+                self.popup = None;
+                return Some(cmd);
+            }
+            Command::PenWidth(width) => {
+                self.pen_width = width;
+                self.popup = None;
+                return Some(cmd);
+            }
+            Command::Clear => {
+                self.mode = Mode::Pen;
+                self.popup = None;
+                return Some(cmd);
+            }
+            Command::Custom(id) => {
+                let item_owner = self
+                    .extensions
+                    .iter_mut()
+                    .find(|e| e.items().iter().any(|i| i.id == id));
+                if let Some(msg) = item_owner.and_then(|e| e.on_command(id)) {
+                    self.toast = Some(msg);
+                }
+            }
+            other => {
+                if !self.form_open() {
+                    self.popup = None;
+                }
+                return Some(other);
+            }
+        }
+        None
+    }
+
+    fn hit_test(&self, x: f32, y: f32) -> Option<Hit> {
+        let l = self.layout();
+        if let Some(hit) = l.form.as_ref().and_then(|f| Self::form_hit(f, x, y)) {
+            return Some(hit);
+        }
+        if let Some((rect, entries)) = &l.popup {
+            if let Some((cmd, ..)) = entries.iter().find(|e| e.3.contains(x, y)) {
+                return Some(Hit::Popup(*cmd));
+            }
+            if rect.contains(x, y) {
+                return Some(Hit::Absorb);
+            }
+        }
+        if let Some((rect, entries)) = &l.menu {
+            if let Some((cmd, ..)) = entries.iter().find(|e| e.3.contains(x, y)) {
+                return Some(Hit::Entry(*cmd));
+            }
+            if rect.contains(x, y) {
+                return Some(Hit::Absorb);
+            }
+        }
+        // The toolbar is drawn above the sidebar, so it also takes hits first.
+        if let Some((i, _)) = l.items.iter().find(|(_, r)| r.contains(x, y)) {
+            return Some(Hit::Item(*i));
+        }
+        if l.panels.iter().any(|p| p.contains(x, y)) {
+            return Some(Hit::Absorb);
+        }
+        if let Some(side) = &l.side {
+            if let Some((t, _)) = side.tabs.iter().find(|t| t.1.contains(x, y)) {
+                return Some(Hit::Tab(*t));
+            }
+            if let Some((h, _)) = side.rows.iter().find(|r| r.1.contains(x, y)) {
+                return Some(*h);
+            }
+            if side.rect.contains(x, y) {
+                return Some(Hit::Absorb);
+            }
+        }
+        None
+    }
+
+    fn popup_commands(&self, popup: Popup) -> Vec<(Command, &'static str, Icon)> {
+        use Command as C;
+        match popup {
+            Popup::Countdown => vec![
+                (C::Countdown(5), "5 秒", Icon::Timer),
+                (C::Countdown(10), "10 秒", Icon::Timer),
+            ],
+            Popup::Pen => vec![
+                (C::PenColor(0xFF000000), "黑色", Icon::Pen),
+                (C::PenColor(0xFFFF0000), "红色", Icon::Pen),
+                (C::PenColor(0xFF0000FF), "蓝色", Icon::Pen),
+                (C::PenColor(0xFF008000), "绿色", Icon::Pen),
+                (C::PenWidth(1), "细", Icon::Pen),
+                (C::PenWidth(3), "中", Icon::Pen),
+                (C::PenWidth(8), "粗", Icon::Pen),
+            ],
+            Popup::Eraser => vec![(C::Clear, "滑动清除全部笔迹", Icon::Eraser)],
+            // Forms, laid out by form_layout.
+            Popup::Adjust | Popup::Settings => Vec::new(),
+        }
+    }
+
+    fn layout(&self) -> Layout {
+        let m = &self.metrics;
+        let (window_w, h) = self.size;
+        let sidebar_metrics = self.sidebar_metrics();
+        // The sidebar slides over the board; nothing underneath moves.
+        let w = window_w;
+        let panel_h = m.item_h;
+        let top = h - m.bottom_margin - panel_h;
+        let sep_w = 2.0 * m.separator_gap + 1.0;
+        let right_scale = m.icon / 32.0;
+
+        let group_width = |g: Group| {
+            self.items
+                .iter()
+                .filter(|i| i.group == g)
+                .enumerate()
+                .map(|(n, i)| {
+                    if g == Group::Right {
+                        self.right_item_width(i.command) + if n > 0 { right_scale } else { 0.0 }
+                    } else {
+                        m.item_w
+                            + if n == 0 {
+                                0.0
+                            } else if i.panel_break {
+                                m.panel_gap
+                            } else if i.separator {
+                                sep_w
+                            } else {
+                                0.0
+                            }
+                    }
+                })
+                .sum::<f32>()
+        };
+        let (lw, cw, rw) = (
+            group_width(Group::Left),
+            group_width(Group::Center),
+            group_width(Group::Right),
+        );
+        let left_x = m.side_margin;
+        let right_x = window_w - rw - m.side_margin;
+        // Centre the middle panel, but never under the side panels.
+        let center_x = ((w - cw) / 2.0)
+            .max(left_x + lw + m.side_margin)
+            .min(right_x - m.side_margin - cw);
+
+        let mut l = Layout {
+            toolbar_top: top,
+            panels: Vec::new(),
+            items: Vec::new(),
+            separators: Vec::new(),
+            right_panel: None,
+            right_separators: Vec::new(),
+            side: None,
+            menu: None,
+            popup: None,
+            form: None,
+        };
+        let mut menu_item = None;
+        for (g, gx, gw) in [
+            (Group::Left, left_x, lw),
+            (Group::Center, center_x, cw),
+            (Group::Right, right_x, rw),
+        ] {
+            if gw <= 0.0 {
+                continue;
+            }
+            if g == Group::Right {
+                // Fixed in every sidebar state, as in 4419: the sidebar appears
+                // behind this bar and reserves its bottom row for it.
+                let toolbar_h = sidebar_metrics.bottom_h;
+                let toolbar_y = h - m.bottom_margin - toolbar_h;
+                l.right_panel = Some(l.panels.len());
+                l.panels.push(Rect::new(gx, toolbar_y, gw, toolbar_h));
+                let mut x = gx;
+                for (index, (item_index, item)) in self
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| item.group == Group::Right)
+                    .enumerate()
+                {
+                    if index > 0 {
+                        let divider_w = right_scale;
+                        let divider_h = 38.0 * right_scale;
+                        l.right_separators.push(Rect::new(
+                            x,
+                            toolbar_y + (toolbar_h - divider_h) * 0.5,
+                            divider_w,
+                            divider_h,
+                        ));
+                        x += divider_w;
+                    }
+                    let item_w = self.right_item_width(item.command);
+                    l.items.push((
+                        item_index,
+                        Rect::new(
+                            x,
+                            toolbar_y + (toolbar_h - m.item_h) * 0.5,
+                            item_w,
+                            m.item_h,
+                        ),
+                    ));
+                    x += item_w;
+                }
+                continue;
+            }
+            let mut segment_x = gx;
+            let mut x = gx;
+            for (n, (i, item)) in self
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| i.group == g)
+                .enumerate()
+            {
+                if item.panel_break && n > 0 {
+                    l.panels
+                        .push(Rect::new(segment_x, top, x - segment_x, panel_h));
+                    x += m.panel_gap;
+                    segment_x = x;
+                } else if item.separator && n > 0 {
+                    let sy = top + (panel_h - m.separator_h) / 2.0;
+                    l.separators
+                        .push(Rect::new(x + m.separator_gap, sy, 1.0, m.separator_h));
+                    x += sep_w;
+                }
+                let r = Rect::new(x, top, m.item_w, m.item_h);
+                if item.command == Command::Menu {
+                    menu_item = Some(r);
+                }
+                l.items.push((i, r));
+                x += m.item_w;
+            }
+            l.panels
+                .push(Rect::new(segment_x, top, x - segment_x, panel_h));
+        }
+
+        if let Some(tab) = self.visible_panel_tab() {
+            let sm = &sidebar_metrics;
+            let rect = Rect::new(window_w - sm.width * self.panel_progress, 0.0, sm.width, h);
+            // Tabs end where the fixed right bar starts; the bar is the bottom row.
+            let action_y = h - m.bottom_margin - sm.bottom_h;
+            let tab_y = action_y - sm.tab_h;
+            let tabs = [
+                (
+                    Tab::Photos,
+                    Rect::new(rect.x, tab_y, rect.w * 0.5, sm.tab_h),
+                ),
+                (
+                    Tab::Cameras,
+                    Rect::new(rect.x + rect.w * 0.5, tab_y, rect.w * 0.5, sm.tab_h),
+                ),
+            ];
+            let body = Rect::new(rect.x, 0.0, rect.w, (tab_y - 13.0 * sm.scale).max(0.0));
+            // The bottom row (收起/对比教学/保存) is the right toolbar group itself.
+            let mut rows = Vec::new();
+            match tab {
+                Tab::Photos => {
+                    let import = Rect::new(
+                        rect.x + (rect.w - sm.import_w) * 0.5,
+                        body.bottom() - sm.import_h,
+                        sm.import_w,
+                        sm.import_h,
+                    );
+                    rows.push((Hit::Import, import));
+                    let mut content_bottom = import.y - sm.gap;
+                    let commands = self.photo_context_commands();
+                    let per_row = PHOTO_CONTEXT_PER_ROW;
+                    let context_h = 32.0 * sm.scale;
+                    content_bottom -= self.photo_context_height();
+                    for (n, command) in commands.iter().enumerate() {
+                        let cols = (commands.len() - n / per_row * per_row).min(per_row);
+                        let cw = rect.w / cols as f32;
+                        rows.push((
+                            Hit::Popup(*command),
+                            Rect::new(
+                                rect.x + (n % per_row) as f32 * cw,
+                                content_bottom + (n / per_row) as f32 * context_h,
+                                cw,
+                                context_h,
+                            ),
+                        ));
+                    }
+                    let row_h = sm.thumb_h + sm.gap;
+                    let visible = self.photo_capacity();
+                    debug_assert_eq!(visible, (content_bottom / row_h).floor().max(0.0) as usize);
+                    for (n, (id, _)) in self
+                        .rows()
+                        .iter()
+                        .skip(self.scroll_offset)
+                        .take(visible)
+                        .enumerate()
+                    {
+                        rows.push((
+                            Hit::Photo(*id),
+                            Rect::new(
+                                rect.x,
+                                n as f32 * row_h,
+                                sm.index_w + sm.thumb_w + 6.0 * sm.scale,
+                                row_h,
+                            ),
+                        ));
+                    }
+                }
+                Tab::Cameras => {
+                    rows.extend(
+                        (0..self.cameras.len())
+                            .skip(self.scroll_offset)
+                            .take((body.h / m.popup_item_h).floor() as usize)
+                            .map(|i| {
+                                (
+                                    Hit::Camera(i),
+                                    Rect::new(
+                                        body.x,
+                                        body.y + (i - self.scroll_offset) as f32 * m.popup_item_h,
+                                        body.w,
+                                        m.popup_item_h,
+                                    ),
+                                )
+                            }),
+                    );
+                }
+            }
+            l.side = Some(SidePanel {
+                rect,
+                tabs,
+                body,
+                rows,
+            });
+        }
+
+        if self.menu_open {
+            if let Some(anchor) = menu_item {
+                let mh = MENU.len() as f32 * m.popup_item_h + 2.0 * m.panel_pad;
+                let rect = Rect::new(
+                    anchor.x - m.panel_pad,
+                    top - m.bottom_margin - mh,
+                    m.popup_w,
+                    mh,
+                );
+                let entries = MENU
+                    .iter()
+                    .enumerate()
+                    .map(|(n, &(cmd, label, icon))| {
+                        let r = Rect::new(
+                            rect.x + m.panel_pad,
+                            rect.y + m.panel_pad + n as f32 * m.popup_item_h,
+                            rect.w - 2.0 * m.panel_pad,
+                            m.popup_item_h,
+                        );
+                        (cmd, label, icon, r)
+                    })
+                    .collect();
+                l.menu = Some((rect, entries));
+            }
+        }
+        if let Some(popup) = self.popup.filter(|_| self.form_open()) {
+            let anchor_command = if popup == Popup::Adjust {
+                Command::Adjust
+            } else {
+                Command::Settings
+            };
+            if let Some(anchor) = l
+                .items
+                .iter()
+                .find(|(i, _)| self.items[*i].command == anchor_command)
+                .map(|(_, rect)| *rect)
+            {
+                l.form = Some(self.form_layout(popup, anchor, top - m.bottom_margin));
+            }
+        }
+        if let Some(popup) = self.popup.filter(|_| !self.form_open()) {
+            let anchor_command = match popup {
+                Popup::Pen => Command::Mode(Mode::Pen),
+                Popup::Eraser => Command::Mode(Mode::Eraser),
+                Popup::Adjust => Command::Adjust,
+                Popup::Settings => Command::Settings,
+                Popup::Countdown => Command::OpenCountdown,
+            };
+            if let Some(anchor) = l
+                .items
+                .iter()
+                .find(|(i, _)| self.items[*i].command == anchor_command)
+                .map(|(_, rect)| *rect)
+            {
+                let rows = self.popup_commands(popup);
+                let mh = rows.len() as f32 * m.popup_item_h + 2.0 * m.panel_pad;
+                let rect = Rect::new(
+                    anchor.x - m.panel_pad,
+                    top - m.bottom_margin - mh,
+                    m.popup_w * 1.35,
+                    mh,
+                );
+                let entries = rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, (cmd, label, icon))| {
+                        let r = Rect::new(
+                            rect.x + m.panel_pad,
+                            rect.y + m.panel_pad + n as f32 * m.popup_item_h,
+                            rect.w - 2.0 * m.panel_pad,
+                            m.popup_item_h,
+                        );
+                        (cmd, label, icon, r)
+                    })
+                    .collect();
+                l.popup = Some((rect, entries));
+            }
+        }
+        l
+    }
+
+    /// Draw everything above the video.
+    pub fn draw(&self, c: &mut dyn Canvas) {
+        let m = self.metrics;
+        let (w, _) = self.size;
+        let l = self.layout();
+
+        if !self.has_frame {
+            let r = self.video_rect();
+            c.text(
+                "正在查找展台设备...",
+                r,
+                m.placeholder_size,
+                theme::PLACEHOLDER_TEXT,
+            );
+        }
+
+        if let Some(side) = &l.side {
+            let sm = self.sidebar_metrics();
+            // Full-height flat grey surface with the original 10-DIP outside shadow.
+            for n in 0..10 {
+                let alpha = (10 - n) * 2;
+                c.fill_round_rect(
+                    Rect::new(
+                        side.rect.x - (n + 1) as f32 * sm.scale,
+                        0.0,
+                        sm.scale,
+                        side.rect.h,
+                    ),
+                    0.0,
+                    Color((alpha as u32) << 24),
+                );
+            }
+            c.fill_round_rect(side.rect, 0.0, theme::PANEL);
+            for &(tab, r) in &side.tabs {
+                let on = self.visible_panel_tab() == Some(tab);
+                if on {
+                    c.fill_round_rect(r, 0.0, theme::SIDEBAR_SELECTED);
+                } else if self.hover == Some(Hit::Tab(tab)) {
+                    c.fill_round_rect(r, 0.0, theme::HOVER);
+                }
+                c.polyline(&[(r.x, r.y), (r.right(), r.y)], theme::SEPARATOR, sm.scale);
+                c.polyline(
+                    &[(r.x, r.bottom()), (r.right(), r.bottom())],
+                    theme::SEPARATOR,
+                    sm.scale,
+                );
+                c.text(
+                    if tab == Tab::Photos {
+                        "相册"
+                    } else {
+                        "展台"
+                    },
+                    r,
+                    sm.font,
+                    if on {
+                        theme::CHECKED
+                    } else {
+                        theme::SIDEBAR_TAB
+                    },
+                );
+            }
+            if self.visible_panel_tab() == Some(Tab::Photos) && self.rows().is_empty() {
+                if let Some((_, import)) = side.rows.iter().find(|(hit, _)| *hit == Hit::Import) {
+                    let text_y = import.y - 153.0 * sm.scale;
+                    let x = side.rect.x + sm.margin;
+                    let font = sm.font;
+                    let line_h = 24.0 * sm.scale;
+                    let prefix_w = font * 6.6;
+                    c.text(
+                        "1、点击拍照（",
+                        Rect::new(x, text_y, prefix_w, line_h),
+                        font,
+                        theme::SIDEBAR_HINT,
+                    );
+                    let camera = Rect::new(x + prefix_w, text_y, 24.0 * sm.scale, line_h);
+                    Icon::Photo.draw(c, camera, Color(0x996B6D70), theme::PANEL, m.stroke);
+                    c.text(
+                        "）按钮记录图片",
+                        Rect::new(camera.right(), text_y, font * 7.0, line_h),
+                        font,
+                        theme::SIDEBAR_HINT,
+                    );
+                    c.text(
+                        "2、或从本地导入图片",
+                        Rect::new(x, text_y + line_h + 16.0 * sm.scale, font * 11.2, line_h),
+                        font,
+                        theme::SIDEBAR_HINT,
+                    );
+                    Icon::EmptyAlbumArrow.draw(
+                        c,
+                        Rect::new(
+                            side.rect.x + side.rect.w * 0.60,
+                            import.y - 91.0 * sm.scale,
+                            34.0 * sm.scale,
+                            83.0 * sm.scale,
+                        ),
+                        theme::SIDEBAR_HINT,
+                        theme::PANEL,
+                        m.stroke,
+                    );
+                }
+            }
+            if self.visible_panel_tab() == Some(Tab::Cameras) && self.cameras.is_empty() {
+                c.text("没有已连接的展台", side.body, sm.font, theme::SIDEBAR_HINT);
+            }
+            for &(hit, r) in &side.rows {
+                match hit {
+                    Hit::Item(_) => self.button(c, hit, r, Icon::Collapse, "收起", false, true),
+                    Hit::Import => {
+                        self.highlight(c, hit, r, false);
+                        dashed_rect(c, r, 4.0 * sm.scale, 2.0 * sm.scale, Color(0x1A000000));
+                        let size = 24.0 * sm.scale;
+                        Icon::Import.draw(
+                            c,
+                            Rect::new(
+                                r.x + (r.w - size) * 0.5,
+                                r.y + (r.h - size) * 0.5,
+                                size,
+                                size,
+                            ),
+                            theme::ICON,
+                            theme::PANEL,
+                            m.stroke,
+                        );
+                    }
+                    Hit::Photo(id) => {
+                        self.photo_row(
+                            c,
+                            id,
+                            r,
+                            "",
+                            self.selected_photo == Some(id),
+                            !self.compare || self.add_enabled,
+                        );
+                    }
+                    Hit::Camera(i) => self.row(
+                        c,
+                        hit,
+                        r,
+                        Icon::Photo,
+                        &self.cameras[i],
+                        self.current_camera == Some(i),
+                    ),
+                    Hit::Popup(command) => {
+                        let (icon, text, enabled) = match command {
+                            Command::Compare => {
+                                (Icon::Compare, "对比教学", !self.rows().is_empty())
+                            }
+                            Command::ExitCompare => (Icon::Compare, "退出对比", true),
+                            Command::ExportPhoto => {
+                                (Icon::Save, "保存", self.selected_photo.is_some())
+                            }
+                            Command::SendToWhiteboard => (Icon::Photo, "发送白板", true),
+                            Command::DeletePhoto(_) => (Icon::Eraser, "删除", true),
+                            Command::ReturnLive => (Icon::Move, "返回直播", true),
+                            Command::AddLive => (
+                                Icon::Photo,
+                                "加入直播",
+                                self.can_add_live && self.add_enabled,
+                            ),
+                            Command::RemoveCell => (Icon::Eraser, "移除当前格", true),
+                            Command::RestoreLayout => (Icon::Compare, "恢复布局", true),
+                            _ => continue,
+                        };
+                        self.sidebar_action(c, hit, r, icon, text, enabled, &sm);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Right bar last (4419 DisplayToolbar ZIndex 3 over SlidePanel ZIndex 1): it
+        // never moves, and its buttons stay visible while the sidebar opens behind it.
+        // 4419 DisplayToolbar (ZIndex 3) floats above the SlidePanel (ZIndex 1).
+        for (n, p) in l.panels.iter().enumerate() {
+            if Some(n) != l.right_panel {
+                panel(c, *p, &m);
+            }
+        }
+        for s in &l.separators {
+            c.polyline(&[(s.x, s.y), (s.x, s.bottom())], theme::SEPARATOR, 1.0);
+        }
+        self.draw_items(c, &l, false);
+
+        if let Some(bar) = l.right_panel.map(|n| l.panels[n]) {
+            panel(c, bar, &m);
+        }
+        for s in &l.right_separators {
+            c.polyline(&[(s.x, s.y), (s.x, s.bottom())], theme::SEPARATOR, 1.0);
+        }
+        self.draw_items(c, &l, true);
+
+        if let Some((rect, entries)) = &l.menu {
+            panel(c, *rect, &m);
+            for &(cmd, label, icon, r) in entries {
+                self.row(c, Hit::Entry(cmd), r, icon, label, false);
+            }
+        }
+
+        if let Some(form) = &l.form {
+            self.draw_form(c, form);
+        }
+
+        if let Some((rect, entries)) = &l.popup {
+            panel(c, *rect, &m);
+            for &(cmd, label, icon, r) in entries {
+                let active = matches!(cmd, Command::PenColor(color) if color == self.pen_color)
+                    || matches!(cmd, Command::PenWidth(width) if width == self.pen_width)
+                    || matches!(cmd, Command::SetRetention(days) if self.retention_enabled && days == self.retention_days)
+                    || (cmd == Command::ToggleFrameRate && self.prefer_high_frame_rate);
+                self.row(c, Hit::Popup(cmd), r, icon, label, active);
+                let swatch_size = m.icon * 0.28;
+                let cx = r.x + m.panel_pad * 3.0 + m.icon * 0.425;
+                let cy = r.y + r.h / 2.0;
+                match cmd {
+                    Command::PenColor(color) => {
+                        c.fill_ellipse(cx, cy, swatch_size, swatch_size, Color(color));
+                        c.stroke_ellipse(
+                            cx,
+                            cy,
+                            swatch_size,
+                            swatch_size,
+                            theme::ICON,
+                            m.stroke * 0.65,
+                        );
+                    }
+                    Command::PenWidth(width) => {
+                        let line_w = width as f32 * m.stroke / 2.0;
+                        c.polyline(
+                            &[
+                                (r.x + m.panel_pad * 2.0, cy),
+                                (r.x + m.panel_pad * 3.0 + m.icon * 0.85, cy),
+                            ],
+                            theme::ICON,
+                            line_w.max(1.0),
+                        );
+                    }
+                    _ => {}
+                }
+                if cmd == Command::Clear && self.clear_drag_progress > 0.0 {
+                    // Progress runs along the whole bottom edge of the box.
+                    let bar_h = m.radius;
+                    c.fill_round_rect(
+                        Rect::new(
+                            rect.x,
+                            rect.bottom() - bar_h,
+                            rect.w * self.clear_drag_progress,
+                            bar_h,
+                        ),
+                        bar_h / 2.0,
+                        theme::ACCENT,
+                    );
+                }
+            }
+        }
+
+        if let Some(t) = &self.toast {
+            let tw =
+                t.chars().count() as f32 * m.label_size * 1.25 + 4.0 * m.panel_pad + m.side_margin;
+            let th = m.tab_h;
+            let r = Rect::new((w - tw) / 2.0, l.toolbar_top - m.bottom_margin - th, tw, th);
+            c.fill_round_rect(r, th / 2.0, theme::TOAST_BG);
+            c.text(t, r, m.label_size * 1.15, theme::TOAST_TEXT);
+        }
+    }
+
+    /// Toolbar buttons of the left/centre groups, or of the right bar.
+    fn draw_items(&self, c: &mut dyn Canvas, l: &Layout, right: bool) {
+        let m = &self.metrics;
+        let opening = self.panel_opening();
+        let right_font = m.label_size * 1.15;
+        for &(i, r) in &l.items {
+            let item = &self.items[i];
+            if (item.group == Group::Right) != right {
+                continue;
+            }
+            let active = matches!(item.command, Command::Mode(md) if md == self.mode)
+                || (item.command == Command::Menu && self.menu_open)
+                || (item.command == Command::Compare && self.compare);
+            let (icon, label) = match item.command {
+                Command::TogglePanel if opening => (Icon::Collapse, "收起"),
+                Command::Compare if self.compare => (Icon::Compare, "退出对比"),
+                _ => (item.icon, item.label),
+            };
+            // 4419 shows the lamp only for presenters with one.
+            let enabled = item.enabled
+                && (item.command != Command::Light || self.camera_is_seewo)
+                && (item.command != Command::Compare || self.compare || !self.rows().is_empty())
+                && (item.command != Command::ExportPhoto || self.selected_photo.is_some());
+            if item.group == Group::Right && item.command != Command::TogglePanel {
+                self.horizontal_button(
+                    c,
+                    Hit::Item(i),
+                    r,
+                    icon,
+                    label,
+                    active,
+                    enabled,
+                    right_font,
+                );
+            } else {
+                self.button(c, Hit::Item(i), r, icon, label, active, enabled);
+            }
+        }
+    }
+
+    /// Whether the sidebar is open or opening. A transition's target wins over
+    /// `panel`, which stays set until a collapse finishes so content can slide out.
+    fn panel_opening(&self) -> bool {
+        self.panel_transition
+            .as_ref()
+            .map_or(self.panel.is_some(), |t| t.to > 0.5)
+    }
+
+    fn highlight(&self, c: &mut dyn Canvas, hit: Hit, r: Rect, active: bool) {
+        let radius = self.metrics.radius;
+        if active {
+            c.fill_round_rect(r, radius, theme::ACCENT_BG);
+        } else if self.pressed == Some(hit) {
+            c.fill_round_rect(r, radius, theme::PRESSED);
+        } else if self.hover == Some(hit) {
+            c.fill_round_rect(r, radius, theme::HOVER);
+        }
+    }
+
+    /// Toolbar button: icon above a small label.
+    #[allow(clippy::too_many_arguments)]
+    fn button(
+        &self,
+        c: &mut dyn Canvas,
+        hit: Hit,
+        r: Rect,
+        icon: Icon,
+        label: &str,
+        active: bool,
+        enabled: bool,
+    ) {
+        let m = &self.metrics;
+        self.highlight(c, hit, r, active);
+        let (icon_c, text_c) = match (enabled, active) {
+            (false, _) => (theme::DISABLED, theme::DISABLED),
+            (true, true) => (theme::CHECKED, theme::CHECKED),
+            (true, false) => (theme::ICON, theme::LABEL),
+        };
+        // 4419 LightPoweronConverter fills only the lamp glyph, not its label.
+        let lamp = matches!(hit, Hit::Item(i) if self.items.get(i).is_some_and(|it| it.command == Command::Light));
+        let icon_c = if lamp && enabled && !active && self.light_on {
+            theme::LIGHT_ON
+        } else {
+            icon_c
+        };
+        let top = r.y + r.h - m.label_h - m.icon;
+        let ir = Rect::new(r.x + (r.w - m.icon) / 2.0, top, m.icon, m.icon);
+        icon.draw(
+            c,
+            ir,
+            icon_c,
+            theme::PANEL.over(Color(0xFFFFFFFF)),
+            m.stroke,
+        );
+        c.text(
+            label,
+            Rect::new(r.x, top + m.icon, r.w, m.label_h),
+            m.label_size,
+            text_c,
+        );
+    }
+
+    /// Horizontal action button of the right bar (对比教学/保存).
+    #[allow(clippy::too_many_arguments)]
+    fn horizontal_button(
+        &self,
+        c: &mut dyn Canvas,
+        hit: Hit,
+        r: Rect,
+        icon: Icon,
+        label: &str,
+        active: bool,
+        enabled: bool,
+        font: f32,
+    ) {
+        let m = &self.metrics;
+        self.highlight(c, hit, r, active);
+        let color = if !enabled {
+            theme::DISABLED
+        } else if active {
+            theme::CHECKED
+        } else {
+            theme::ICON
+        };
+        let scale = m.icon / 32.0;
+        let icon_size = m.icon;
+        let gap = 3.0 * scale;
+        let text_width = label.chars().count() as f32 * font;
+        let content_width = icon_size + gap + text_width;
+        let content_x = r.x + (r.w - content_width) * 0.5;
+        icon.draw(
+            c,
+            Rect::new(
+                content_x,
+                r.y + (r.h - icon_size) * 0.5,
+                icon_size,
+                icon_size,
+            ),
+            color,
+            theme::PANEL,
+            m.stroke,
+        );
+        c.text(
+            label,
+            Rect::new(content_x + icon_size + gap, r.y, text_width, r.h),
+            font,
+            color,
+        );
+    }
+
+    /// Menu or list row: icon on the left, label after it.
+    fn row(&self, c: &mut dyn Canvas, hit: Hit, r: Rect, icon: Icon, label: &str, active: bool) {
+        self.row_state(c, hit, r, icon, label, active, true);
+    }
+
+    fn row_state(
+        &self,
+        c: &mut dyn Canvas,
+        hit: Hit,
+        r: Rect,
+        icon: Icon,
+        label: &str,
+        active: bool,
+        enabled: bool,
+    ) {
+        let m = &self.metrics;
+        self.highlight(c, hit, r, active);
+        let color = if !enabled {
+            theme::DISABLED
+        } else if active {
+            theme::CHECKED
+        } else {
+            theme::ICON
+        };
+        let s = m.icon * 0.85;
+        let ir = Rect::new(r.x + m.panel_pad * 3.0, r.y + (r.h - s) / 2.0, s, s);
+        icon.draw(c, ir, color, theme::PANEL.over(Color(0xFFFFFFFF)), m.stroke);
+        // Text box starts after the icon; the canvas centres text, so give it a box
+        // whose centre sits where a left-aligned label would.
+        let tx = ir.right() + m.panel_pad * 2.0;
+        let tw = (label.chars().count() as f32 * m.label_size * 1.2)
+            .min((r.right() - tx - m.panel_pad).max(0.0));
+        c.text(
+            label,
+            Rect::new(tx, r.y, tw, r.h),
+            m.label_size * 1.15,
+            color,
+        );
+    }
+
+    fn sidebar_action(
+        &self,
+        c: &mut dyn Canvas,
+        hit: Hit,
+        r: Rect,
+        icon: Icon,
+        label: &str,
+        enabled: bool,
+        sm: &SidebarMetrics,
+    ) {
+        if enabled {
+            self.highlight(c, hit, r, false);
+        }
+        let color = if enabled {
+            theme::ICON
+        } else {
+            theme::DISABLED
+        };
+        let compact = r.h < 40.0 * sm.scale;
+        if compact {
+            c.text(label, r, (sm.font * 0.85).max(10.0 * sm.scale), color);
+            return;
+        }
+        let size = self.metrics.icon;
+        let font = sm.font * 0.875;
+        let tw = label.chars().count() as f32 * font;
+        let gap = 3.0 * sm.scale;
+        let start = r.x + (r.w - size - gap - tw) * 0.5;
+        c.polyline(
+            &[
+                (r.x, r.y + 14.0 * sm.scale),
+                (r.x, r.bottom() - 14.0 * sm.scale),
+            ],
+            theme::SEPARATOR,
+            sm.scale,
+        );
+        icon.draw(
+            c,
+            Rect::new(start, r.y + (r.h - size) * 0.5, size, size),
+            color,
+            theme::PANEL,
+            self.metrics.stroke,
+        );
+        c.text(
+            label,
+            Rect::new(start + size + gap, r.y, tw, r.h),
+            font,
+            color,
+        );
+    }
+
+    fn photo_thumbnail_rect(&self, row: Rect) -> Rect {
+        let sm = self.sidebar_metrics();
+        Rect::new(
+            row.x + 6.0 * sm.scale + sm.index_w,
+            row.y + sm.gap,
+            sm.thumb_w,
+            sm.thumb_h,
+        )
+    }
+
+    fn photo_row(
+        &self,
+        c: &mut dyn Canvas,
+        id: u64,
+        r: Rect,
+        _label: &str,
+        active: bool,
+        enabled: bool,
+    ) {
+        let sm = self.sidebar_metrics();
+        let thumb = self.photo_thumbnail_rect(r);
+        let index = self
+            .rows()
+            .iter()
+            .position(|(photo, _)| *photo == id)
+            .unwrap_or(0)
+            + 1;
+        c.text(
+            &index.to_string(),
+            Rect::new(r.x + 6.0 * sm.scale, thumb.y, sm.index_w, thumb.h),
+            sm.font,
+            theme::SIDEBAR_TAB,
+        );
+        c.fill_round_rect(thumb, 0.0, Color(0xFF333333));
+        // The selected state is drawn over the bitmap by draw_thumbnail_overlays.
+        if !active && enabled && self.hover == Some(Hit::Photo(id)) {
+            c.stroke_round_rect(thumb, 0.0, theme::SIDEBAR_SELECTED, 2.0 * sm.scale);
+        }
+    }
+}
+
+const PHOTO_CONTEXT_PER_ROW: usize = 3;
+const LONG_PRESS: Duration = Duration::from_millis(500);
+const EMPHASIS_DURATION: Duration = Duration::from_secs(1);
+
+/// ImageBackToCameraVisual size per SlideManagerView tier, keyed by thumbnail
+/// height in DIPs: 116 (4K), 96 (FHD), 73 (1100 px), 73 x 0.8 (smaller).
+fn back_to_live_icon_size(thumb_h: f32) -> f32 {
+    match thumb_h {
+        h if h >= 240.0 => 116.0,
+        h if h >= 150.0 => 96.0,
+        h if h >= 130.0 => 73.0,
+        _ => 73.0 * 0.8,
+    }
+}
+
+/// Image.CameraBackTipsIcon redrawn as vectors on its 96 px grid: a round webcam
+/// body with a top dot, a gap ring around the lens and a lens hole, on a stand.
+fn draw_back_to_live_icon(c: &mut dyn Canvas, r: Rect) {
+    let s = r.w / 96.0;
+    let circle = |cx: f32, cy: f32, radius: f32| -> Vec<(f32, f32)> {
+        (0..48)
+            .map(|i| {
+                let a = i as f32 / 48.0 * std::f32::consts::TAU;
+                (
+                    r.x + (cx + radius * a.cos()) * s,
+                    r.y + (cy + radius * a.sin()) * s,
+                )
+            })
+            .collect()
+    };
+    // Even-odd fill: body, minus the dot, minus the ring, plus the lens, minus its hole.
+    c.fill_path(
+        &[
+            circle(48.0, 43.0, 29.0),
+            circle(48.0, 23.0, 4.0),
+            circle(48.0, 47.5, 14.0),
+            circle(48.0, 47.5, 10.0),
+            circle(48.0, 47.5, 5.0),
+        ],
+        theme::BACK_TO_LIVE_ICON,
+    );
+    let p = |x: f32, y: f32| (r.x + x * s, r.y + y * s);
+    c.fill_path(
+        &[
+            vec![p(33.0, 68.0), p(35.5, 69.5), p(35.5, 76.0), p(33.0, 76.0)],
+            vec![p(60.5, 69.5), p(63.0, 68.0), p(63.0, 76.0), p(60.5, 76.0)],
+            vec![
+                p(34.5, 76.0),
+                p(61.5, 76.0),
+                p(65.0, 79.5),
+                p(61.5, 83.0),
+                p(34.5, 83.0),
+                p(31.0, 79.5),
+            ],
+        ],
+        theme::BACK_TO_LIVE_ICON,
+    );
+}
+
+fn dashed_rect(c: &mut dyn Canvas, r: Rect, dash: f32, width: f32, color: Color) {
+    for &(a, b) in &[
+        ((r.x, r.y), (r.right(), r.y)),
+        ((r.right(), r.y), (r.right(), r.bottom())),
+        ((r.right(), r.bottom()), (r.x, r.bottom())),
+        ((r.x, r.bottom()), (r.x, r.y)),
+    ] {
+        let length = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+        let mut at = 0.0;
+        while at < length {
+            let end = (at + dash).min(length);
+            c.polyline(
+                &[
+                    (
+                        a.0 + (b.0 - a.0) * at / length,
+                        a.1 + (b.1 - a.1) * at / length,
+                    ),
+                    (
+                        a.0 + (b.0 - a.0) * end / length,
+                        a.1 + (b.1 - a.1) * end / length,
+                    ),
+                ],
+                color,
+                width,
+            );
+            at += dash * 3.0;
+        }
+    }
+}
+
+fn toggle_popup(current: Option<Popup>, next: Popup) -> Option<Popup> {
+    if current == Some(next) {
+        None
+    } else {
+        Some(next)
+    }
+}
+
+/// Toolbar groups use the original flat border (Tag=False hides its shadow).
+fn panel(c: &mut dyn Canvas, r: Rect, m: &Metrics) {
+    c.fill_round_rect(r, m.radius, theme::PANEL);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::Recorder;
+
+    fn model() -> Model {
+        let mut m = Model::new(Metrics::BASE);
+        m.resize(1280.0, 760.0);
+        m
+    }
+
+    fn center_of(m: &Model, id: &str) -> (f32, f32) {
+        let l = m.layout();
+        let (_, r) = l
+            .items
+            .iter()
+            .find(|(i, _)| m.items[*i].id == id)
+            .expect(id);
+        (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+
+    fn click(m: &mut Model, (x, y): (f32, f32)) -> Option<Command> {
+        m.pointer_down(x, y);
+        let result = m.pointer_up(x, y);
+        if let Some(transition) = m.panel_transition.as_mut() {
+            transition.started = Instant::now() - PANEL_TRANSITION_DURATION;
+            m.advance_panel_transition();
+        }
+        result
+    }
+
+    fn click_item(m: &mut Model, id: &str) -> Option<Command> {
+        let point = center_of(m, id);
+        click(m, point)
+    }
+
+    #[test]
+    fn default_order_matches_old_app() {
+        let m = model();
+        let center: Vec<_> = m
+            .items
+            .iter()
+            .filter(|i| i.group == Group::Center)
+            .map(|i| i.label)
+            .collect();
+        assert_eq!(
+            center,
+            [
+                "移动",
+                "批注",
+                "橡皮",
+                "撤销",
+                "拍照",
+                "倒计时",
+                "展台灯",
+                "画面调节",
+                "设置"
+            ]
+        );
+    }
+
+    #[test]
+    fn panels_do_not_overlap_and_fit() {
+        for w in [1280.0, 1920.0, 3840.0] {
+            let mut m = Model::new(Metrics::BASE);
+            m.resize(w, 1080.0);
+            let l = m.layout();
+            assert_eq!(l.panels.len(), 4);
+            for p in l.panels.windows(2) {
+                assert!(p[0].right() <= p[1].x, "{p:?} at width {w}");
+            }
+            assert!(l.panels.last().unwrap().right() <= w);
+        }
+    }
+
+    #[test]
+    fn collapsed_right_toolbar_has_expand_compare_and_save_actions() {
+        let mut m = model();
+        let right: Vec<_> = m
+            .items
+            .iter()
+            .filter(|item| item.group == Group::Right)
+            .map(|item| item.command)
+            .collect();
+        assert_eq!(
+            right,
+            [Command::TogglePanel, Command::Compare, Command::ExportPhoto]
+        );
+        assert_eq!(click_item(&mut m, "compare-teaching"), None);
+        assert_eq!(click_item(&mut m, "save-selected"), None);
+
+        m.photo_rows = vec![(42, "lesson.jpg".into())];
+        assert_eq!(
+            click_item(&mut m, "compare-teaching"),
+            Some(Command::Compare)
+        );
+        assert_eq!(
+            click_item(&mut m, "compare-teaching"),
+            Some(Command::ExitCompare)
+        );
+        m.selected_photo = Some(42);
+        assert_eq!(
+            click_item(&mut m, "save-selected"),
+            Some(Command::ExportPhoto)
+        );
+    }
+
+    #[test]
+    fn mode_buttons_are_exclusive() {
+        let mut m = model();
+        assert_eq!(click_item(&mut m, "pen"), None);
+        assert_eq!(m.mode, Mode::Pen);
+        click_item(&mut m, "eraser");
+        assert_eq!(m.mode, Mode::Eraser);
+    }
+
+    #[test]
+    fn host_commands_are_returned() {
+        let mut m = model();
+        assert_eq!(click_item(&mut m, "minimize"), Some(Command::Minimize));
+        assert_eq!(click_item(&mut m, "photo"), Some(Command::TakePhoto));
+    }
+
+    #[test]
+    fn release_outside_cancels_click() {
+        let mut m = model();
+        let (x, y) = center_of(&m, "minimize");
+        m.pointer_down(x, y);
+        assert_eq!(m.pointer_up(640.0, 100.0), None);
+    }
+
+    #[test]
+    fn menu_opens_and_exit_closes_it() {
+        let mut m = model();
+        click_item(&mut m, "menu");
+        assert!(m.menu_open);
+        let (_, entries) = m.layout().menu.unwrap();
+        let exit = entries.iter().find(|e| e.0 == Command::Exit).unwrap().3;
+        assert_eq!(
+            click(&mut m, (exit.x + 5.0, exit.y + 5.0)),
+            Some(Command::Exit)
+        );
+        assert!(!m.menu_open);
+    }
+
+    #[test]
+    fn press_outside_closes_menu() {
+        let mut m = model();
+        click_item(&mut m, "menu");
+        assert!(m.pointer_down(640.0, 100.0));
+        assert!(!m.menu_open);
+    }
+
+    #[test]
+    fn panel_toggles_and_switches_tabs() {
+        let mut m = model();
+        click_item(&mut m, "panel");
+        assert_eq!(m.panel, Some(Tab::Photos));
+        let cams = m.layout().side.unwrap().tabs[1].1;
+        click(&mut m, (cams.x + 5.0, cams.y + 5.0));
+        assert_eq!(m.panel, Some(Tab::Cameras));
+        click_item(&mut m, "panel");
+        assert_eq!(m.panel, None);
+    }
+
+    #[test]
+    fn sidebar_slides_over_a_board_and_toolbar_that_stay_put() {
+        let mut m = model();
+        let video = m.video_rect();
+        let toolbar = |m: &Model| -> Vec<(usize, Rect)> {
+            m.layout()
+                .items
+                .iter()
+                .filter(|(i, _)| m.items[*i].group != Group::Right)
+                .copied()
+                .collect()
+        };
+        let before = toolbar(&m);
+        let panel = center_of(&m, "panel");
+        m.pointer_down(panel.0, panel.1);
+        m.pointer_up(panel.0, panel.1);
+        assert!(m.panel_transition_active());
+        for fraction in [0.5, 1.0] {
+            seek_panel(&mut m, fraction);
+            assert_eq!(m.video_rect(), video);
+            assert_eq!(toolbar(&m), before);
+        }
+        assert_eq!(m.panel, Some(Tab::Photos));
+        assert!(!m.panel_transition_active());
+    }
+
+    #[test]
+    fn tools_with_options_select_first_then_open_on_second_click_or_hold() {
+        let mut m = model();
+        assert_eq!(m.mode, Mode::Move);
+        click_item(&mut m, "pen");
+        assert_eq!((m.mode, m.popup), (Mode::Pen, None));
+        click_item(&mut m, "pen");
+        assert_eq!(m.popup, Some(Popup::Pen));
+        click_item(&mut m, "pen");
+        assert_eq!(m.popup, None);
+        // Hold the eraser: it is selected and its menu opens without a release.
+        let eraser = center_of(&m, "eraser");
+        m.pointer_down(eraser.0, eraser.1);
+        assert!(!m.long_press_tick());
+        m.pressed_at = Some(Instant::now() - LONG_PRESS);
+        assert!(m.long_press_tick());
+        assert_eq!((m.mode, m.popup), (Mode::Eraser, Some(Popup::Eraser)));
+        assert!(!m.long_press_tick());
+        // Releasing after the hold leaves the menu open.
+        assert_eq!(m.pointer_up(eraser.0, eraser.1), None);
+        assert_eq!(m.popup, Some(Popup::Eraser));
+        // Holding a plain button does nothing special.
+        let undo = center_of(&m, "undo");
+        m.pointer_down(undo.0, undo.1);
+        m.pressed_at = Some(Instant::now() - LONG_PRESS);
+        assert!(!m.long_press_tick());
+    }
+
+    /// Move the running sidebar transition to `fraction` of its duration.
+    fn seek_panel(m: &mut Model, fraction: f32) {
+        let transition = m.panel_transition.as_mut().expect("transition");
+        transition.started = Instant::now() - PANEL_TRANSITION_DURATION.mul_f32(fraction);
+        m.advance_panel_transition();
+    }
+
+    fn press(m: &mut Model, (x, y): (f32, f32)) -> Option<Command> {
+        m.pointer_down(x, y);
+        m.pointer_up(x, y)
+    }
+
+    fn right_bar(m: &Model) -> Rect {
+        let l = m.layout();
+        l.panels[l.right_panel.unwrap()]
+    }
+
+    #[test]
+    fn rapid_panel_presses_reverse_the_running_transition() {
+        let mut m = model();
+        let toggle = center_of(&m, "panel");
+        press(&mut m, toggle);
+        seek_panel(&mut m, 0.4);
+        let opened_partly = m.panel_progress;
+        assert!(opened_partly > 0.0 && opened_partly < 1.0);
+
+        // Second press while opening: collapse from where it is.
+        let toggle = center_of(&m, "panel");
+        press(&mut m, toggle);
+        seek_panel(&mut m, 0.3);
+        assert!(m.panel_progress < opened_partly);
+        assert!(!m.panel_opening());
+
+        // Third press while collapsing used to repeat the collapse; it must re-open.
+        let collapsing_at = m.panel_progress;
+        let toggle = center_of(&m, "panel");
+        press(&mut m, toggle);
+        assert!(m.panel_opening());
+        seek_panel(&mut m, 0.5);
+        assert!(m.panel_progress > collapsing_at);
+        seek_panel(&mut m, 1.0);
+        assert_eq!(m.panel_progress, 1.0);
+        assert_eq!(m.panel, Some(Tab::Photos));
+        assert!(!m.panel_transition_active());
+    }
+
+    #[test]
+    fn right_bar_stays_fixed_and_visible_while_the_sidebar_opens() {
+        let mut m = model();
+        let item_rects = |m: &Model| -> Vec<Rect> {
+            m.layout()
+                .items
+                .iter()
+                .filter(|(i, _)| m.items[*i].group == Group::Right)
+                .map(|(_, r)| *r)
+                .collect()
+        };
+        let collapsed_bar = right_bar(&m);
+        let collapsed_items = item_rects(&m);
+        let toggle = center_of(&m, "panel");
+        press(&mut m, toggle);
+        for fraction in [0.1, 0.3, 0.5, 0.7, 0.9, 1.0] {
+            seek_panel(&mut m, fraction);
+            assert_eq!(right_bar(&m), collapsed_bar, "bar moved at {fraction}");
+            assert_eq!(
+                item_rects(&m),
+                collapsed_items,
+                "buttons moved at {fraction}"
+            );
+            let mut rec = Recorder::default();
+            m.draw(&mut rec);
+            for label in ["收起", "对比教学", "保存"] {
+                assert!(
+                    rec.ops
+                        .iter()
+                        .any(|o| o.starts_with(&format!("text {label}"))),
+                    "{label} missing at {fraction}"
+                );
+            }
+        }
+        // Open: the sidebar's tabs end above the bar, which forms its bottom row.
+        let side = m.layout().side.unwrap();
+        assert!(collapsed_bar.y >= side.tabs[0].1.bottom() - 0.01);
+        assert!(collapsed_bar.right() <= side.rect.right() + 0.01);
+    }
+
+    #[test]
+    fn right_bar_fits_inside_the_open_sidebar_at_every_size() {
+        for dpi in [96, 120, 144, 192] {
+            for (w, h) in [
+                (1024, 768),
+                (1280, 720),
+                (1920, 1080),
+                (2560, 1440),
+                (3840, 2160),
+            ] {
+                let mut m = Model::new(Metrics::for_window(dpi, w));
+                m.resize(w as f32, h as f32);
+                let toggle = center_of(&m, "panel");
+                click(&mut m, toggle);
+                let bar = right_bar(&m);
+                let side = m.layout().side.unwrap();
+                assert!(
+                    bar.x >= side.rect.x - 0.01 && bar.right() <= side.rect.right() + 0.01,
+                    "bar {bar:?} overhangs sidebar {:?} at {w}x{h} dpi {dpi}",
+                    side.rect
+                );
+                assert!(bar.y >= side.tabs[0].1.bottom() - 0.01);
+                // Labels still fit their buttons.
+                for (i, r) in m.layout().items {
+                    if m.items[i].group == Group::Right
+                        && m.items[i].command != Command::TogglePanel
+                    {
+                        let label = m.items[i].label.chars().count() as f32;
+                        let needed = m.metrics.icon + label * m.metrics.label_size * 1.15;
+                        assert!(
+                            r.w >= needed,
+                            "{} squeezed at {w}x{h} dpi {dpi}",
+                            m.items[i].label
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_bottom_row_routes_to_the_right_bar_items() {
+        let mut m = model();
+        click_item(&mut m, "panel");
+        // Only one 收起 button exists, inside the docked bar.
+        let toggles = m
+            .layout()
+            .items
+            .iter()
+            .filter(|(i, _)| m.items[*i].command == Command::TogglePanel)
+            .count();
+        assert_eq!(toggles, 1);
+        let save = center_of(&m, "save-selected");
+        assert!(m.layout().side.unwrap().rect.contains(save.0, save.1));
+        assert_eq!(m.hit_test(save.0, save.1), {
+            let index = m.items.iter().position(|i| i.id == "save-selected");
+            index.map(Hit::Item)
+        });
+        click_item(&mut m, "panel");
+        assert_eq!(m.panel, None);
+        assert_eq!(m.panel_progress, 0.0);
+    }
+
+    #[test]
+    fn import_row_returns_import() {
+        let mut m = model();
+        click_item(&mut m, "panel");
+        let (_, r) = *m
+            .layout()
+            .side
+            .unwrap()
+            .rows
+            .iter()
+            .find(|r| r.0 == Hit::Import)
+            .unwrap();
+        assert_eq!(click(&mut m, (r.x + 5.0, r.y + 5.0)), Some(Command::Import));
+    }
+
+    #[test]
+    fn countdown_popup_returns_selected_delay() {
+        let mut m = model();
+        click_item(&mut m, "countdown");
+        let (_, entries) = m.layout().popup.unwrap();
+        let delay = entries
+            .iter()
+            .find(|e| e.0 == Command::Countdown(10))
+            .unwrap()
+            .3;
+        assert_eq!(
+            click(&mut m, (delay.x + 5.0, delay.y + 5.0)),
+            Some(Command::Countdown(10))
+        );
+    }
+
+    #[test]
+    fn eraser_requires_long_swipe_and_returns_to_pen_after_clear() {
+        let mut m = model();
+        click_item(&mut m, "eraser");
+        click_item(&mut m, "eraser");
+        let (_, entries) = m.layout().popup.unwrap();
+        let clear = entries.iter().find(|e| e.0 == Command::Clear).unwrap().3;
+        m.pointer_down(clear.x + 5.0, clear.y + 10.0);
+        m.pointer_move(clear.x + 100.0, clear.y + 10.0);
+        assert_eq!(m.pointer_up(clear.x + 100.0, clear.y + 10.0), None);
+        assert_eq!(m.mode, Mode::Eraser);
+
+        m.pointer_down(clear.x + 5.0, clear.y + 10.0);
+        m.pointer_move(clear.right() - 5.0, clear.y + 10.0);
+        assert_eq!(
+            m.pointer_up(clear.right() - 5.0, clear.y + 10.0),
+            Some(Command::Clear)
+        );
+        assert_eq!(m.mode, Mode::Pen);
+    }
+
+    #[test]
+    fn gallery_selects_metadata_id_and_exposes_actions() {
+        let mut m = model();
+        m.photo_rows = vec![(42, "lesson.jpg".into())];
+        click_item(&mut m, "panel");
+        let (_, photo_row) = *m
+            .layout()
+            .side
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .find(|r| r.0 == Hit::Photo(42))
+            .unwrap();
+        assert_eq!(
+            click(&mut m, (photo_row.x + 6.0, photo_row.y + 6.0)),
+            Some(Command::Photo(42))
+        );
+        let commands: Vec<_> = m.layout().side.unwrap().rows.iter().map(|r| r.0).collect();
+        assert!(commands.contains(&Hit::Popup(Command::SendToWhiteboard)));
+        assert!(commands.contains(&Hit::Popup(Command::DeletePhoto(42))));
+    }
+
+    struct Timer;
+    impl Extension for Timer {
+        fn items(&self) -> Vec<Item> {
+            vec![Item::new(
+                "timer",
+                "计时",
+                Icon::About,
+                Command::Custom("timer"),
+                Group::Center,
+                100.0,
+            )]
+        }
+        fn on_command(&mut self, id: &'static str) -> Option<String> {
+            Some(format!("clicked {id}"))
+        }
+    }
+
+    #[test]
+    fn extension_items_are_placed_and_routed() {
+        let mut m = model();
+        m.register(Box::new(Timer));
+        let center: Vec<_> = m
+            .items
+            .iter()
+            .filter(|i| i.group == Group::Center)
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(center[6], "timer"); // after 倒计时 (92), before 展台灯 (121)
+        assert_eq!(click_item(&mut m, "timer"), None);
+        assert_eq!(m.toast.as_deref(), Some("clicked timer"));
+    }
+
+    #[test]
+    fn draw_stays_inside_window() {
+        let mut m = model();
+        m.cameras = vec!["SC06".into()];
+        click_item(&mut m, "panel");
+        click_item(&mut m, "menu");
+        m.show_toast("该功能暂未开放");
+        let mut rec = Recorder::default();
+        m.draw(&mut rec);
+        assert!(
+            rec.ops
+                .iter()
+                .any(|o| o.starts_with("text 正在查找展台设备"))
+        );
+        for &(x, y) in &rec.points {
+            assert!(
+                (-4.0..=1284.0).contains(&x) && (-4.0..=764.0).contains(&y),
+                "({x}, {y})"
+            );
+        }
+    }
+
+    #[test]
+    fn lamp_glyph_turns_orange_only_while_the_lamp_is_on() {
+        let lamp = format!("{:08x}", theme::LIGHT_ON.0);
+        let mut m = model();
+        m.cameras = vec!["SC06".into()];
+        m.camera_is_seewo = true;
+        let mut off = Recorder::default();
+        m.draw(&mut off);
+        assert!(!off.ops.iter().any(|o| o.ends_with(&lamp)));
+        m.light_on = true;
+        let mut on = Recorder::default();
+        m.draw(&mut on);
+        let orange: Vec<_> = on.ops.iter().filter(|o| o.ends_with(&lamp)).collect();
+        assert!(!orange.is_empty());
+        assert!(
+            orange.iter().all(|o| o.starts_with("fill_path")),
+            "{orange:?}"
+        );
+    }
+
+    #[test]
+    fn live_placeholder_follows_no_camera_promote() {
+        let r = Rect::new(0.0, 0.0, 1280.0, 700.0);
+        let mut m = model();
+        let mut rec = Recorder::default();
+        m.draw_live_placeholder(&mut rec, r);
+        let glyph = format!("{:08x}", theme::NO_CAMERA_GLYPH.0);
+        assert_eq!(rec.ops.iter().filter(|o| o.ends_with(&glyph)).count(), 2);
+        assert!(
+            rec.ops
+                .iter()
+                .any(|o| o.starts_with("text 正在查找展台设备..."))
+        );
+        assert!(!rec.ops.iter().any(|o| o.starts_with("text 查找不到")));
+        // The hint row is reserved from the start, so showing it moves nothing.
+        let before = rec.points.clone();
+        m.no_camera_hint = true;
+        let mut hinted = Recorder::default();
+        m.draw_live_placeholder(&mut hinted, r);
+        assert!(hinted.ops.iter().any(|o| o.starts_with("text 查找不到")));
+        assert_eq!(hinted.points[..before.len()], before[..]);
+        for &(x, y) in &hinted.points {
+            assert!(r.inflate(0.5).contains(x, y), "({x}, {y})");
+        }
+        // With an SC06 attached the cell shows the link status instead.
+        m.cameras = vec!["SC06".into()];
+        m.connection_status = "展台已断开，正在重连…".into();
+        let mut status = Recorder::default();
+        m.draw_live_placeholder(&mut status, r);
+        assert_eq!(status.ops.len(), 1);
+        assert!(status.ops[0].starts_with("text 展台已断开"));
+    }
+
+    fn photo_row(m: &Model, id: u64) -> Option<Rect> {
+        m.layout()
+            .side?
+            .rows
+            .iter()
+            .find(|r| r.0 == Hit::Photo(id))
+            .map(|r| r.1)
+    }
+
+    fn finish_panel(m: &mut Model) {
+        if m.panel_transition.is_some() {
+            seek_panel(m, 1.0);
+        }
+    }
+
+    fn many_photos(m: &mut Model, n: u64) {
+        m.photo_rows = (1..=n).map(|i| (i, format!("{i}.jpg"))).collect();
+    }
+
+    #[test]
+    fn clicking_the_shown_photo_again_returns_to_live() {
+        let mut m = model();
+        m.photo_rows = vec![(42, "lesson.jpg".into())];
+        click_item(&mut m, "panel");
+        let r = photo_row(&m, 42).unwrap();
+        let at = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        assert_eq!(click(&mut m, at), Some(Command::Photo(42)));
+        m.is_live = false;
+        assert_eq!(click(&mut m, at), Some(Command::ReturnLive));
+        assert_eq!(m.selected_photo, None);
+        assert_eq!(click(&mut m, at), Some(Command::Photo(42)));
+        // 4419 has no 返回直播 button; the thumbnail itself carries the hint.
+        let hits: Vec<_> = m.layout().side.unwrap().rows.iter().map(|r| r.0).collect();
+        assert!(!hits.contains(&Hit::Popup(Command::ReturnLive)));
+        let mut rec = Recorder::default();
+        m.draw_thumbnail_overlays(&mut rec);
+        assert!(
+            rec.ops
+                .iter()
+                .any(|o| o.starts_with("text 再次点击，返回直播"))
+        );
+        let thumb = m.photo_thumbnail_rect(photo_row(&m, 42).unwrap());
+        for &(x, y) in &rec.points {
+            assert!(
+                thumb.inflate(0.5).contains(x, y),
+                "({x}, {y}) outside {thumb:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_camera_page_alone_keeps_the_photo_and_a_camera_click_returns_to_live() {
+        let mut m = model();
+        m.photo_rows = vec![(42, "lesson.jpg".into())];
+        m.cameras = vec!["SC06".into()];
+        m.selected_photo = Some(42);
+        click_item(&mut m, "panel");
+        let tab = m.layout().side.unwrap().tabs[1].1;
+        assert_eq!(click(&mut m, (tab.x + 5.0, tab.y + 5.0)), None);
+        assert_eq!(m.selected_photo, Some(42));
+        let row = m.layout().side.unwrap().rows[0];
+        assert_eq!(row.0, Hit::Camera(0));
+        assert_eq!(
+            click(&mut m, (row.1.x + 5.0, row.1.y + 5.0)),
+            Some(Command::SelectCamera(0))
+        );
+        assert_eq!(m.selected_photo, None);
+    }
+
+    #[test]
+    fn taking_a_photo_off_live_opens_the_sidebar_at_the_shown_photo() {
+        let mut m = model();
+        many_photos(&mut m, 30);
+        m.selected_photo = Some(27);
+        m.is_live = false;
+        click_item(&mut m, "countdown");
+        finish_panel(&mut m);
+        assert_eq!(m.toast.as_deref(), Some("返回直播画面即可拍照"));
+        assert_eq!(m.popup, None);
+        assert_eq!(m.panel, Some(Tab::Photos));
+        assert!(photo_row(&m, 27).is_some());
+        // A sidebar already open on another page stays there.
+        let tab = m.layout().side.unwrap().tabs[1].1;
+        click(&mut m, (tab.x + 5.0, tab.y + 5.0));
+        m.remind_return_to_live();
+        assert_eq!(m.panel, Some(Tab::Cameras));
+        assert!(m.panel_transition.is_none());
+    }
+
+    #[test]
+    fn a_capture_opens_the_photo_page_scrolls_to_the_end_and_flashes() {
+        let mut m = model();
+        many_photos(&mut m, 30);
+        m.photo_captured(30);
+        assert!(m.emphasis_active());
+        finish_panel(&mut m);
+        assert_eq!(m.panel, Some(Tab::Photos));
+        assert!(photo_row(&m, 30).is_some());
+        assert!(photo_row(&m, 1).is_none());
+        let mut rec = Recorder::default();
+        m.draw_thumbnail_overlays(&mut rec);
+        assert!(rec.ops.iter().any(|o| o.starts_with("fill_rr")));
+        assert!(!rec.ops.iter().any(|o| o.starts_with("text")));
+        // Opacity rises 0.15 -> 1 in 1 s, falls back in the next, then stops.
+        let at = |m: &mut Model, s: f32| {
+            m.emphasis = Some((30, Instant::now() - Duration::from_secs_f32(s)));
+            m.emphasis_opacity(30)
+        };
+        assert!((at(&mut m, 0.0).unwrap() - 0.15).abs() < 0.01);
+        assert!((at(&mut m, 1.0).unwrap() - 1.0).abs() < 0.01);
+        assert!(at(&mut m, 1.5).unwrap() < 1.0);
+        assert_eq!(at(&mut m, 2.1), None);
+        assert!(!m.emphasis_active());
+        let mut rec = Recorder::default();
+        m.draw_thumbnail_overlays(&mut rec);
+        assert!(rec.ops.is_empty());
+    }
+
+    #[test]
+    fn back_to_live_icon_matches_the_4419_sizes() {
+        assert_eq!(back_to_live_icon_size(240.0), 116.0);
+        assert_eq!(back_to_live_icon_size(150.0), 96.0);
+        assert_eq!(back_to_live_icon_size(130.0), 73.0);
+        assert!((back_to_live_icon_size(104.0) - 58.4).abs() < 0.01);
+        let mut rec = Recorder::default();
+        let r = Rect::new(10.0, 20.0, 96.0, 96.0);
+        draw_back_to_live_icon(&mut rec, r);
+        for &(x, y) in &rec.points {
+            assert!(r.contains(x, y), "({x}, {y})");
+        }
+    }
+
+    fn form_control(m: &Model, hit: Hit) -> Rect {
+        m.layout()
+            .form
+            .expect("form")
+            .controls
+            .iter()
+            .find(|c| c.hit == hit)
+            .unwrap_or_else(|| panic!("{hit:?}"))
+            .rect
+    }
+
+    fn centre(r: Rect) -> (f32, f32) {
+        (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+
+    #[test]
+    fn picture_adjust_is_the_4419_form_and_stays_open_while_adjusting() {
+        let mut m = model();
+        m.camera_is_seewo = true;
+        click_item(&mut m, "adjust");
+        let labels: Vec<_> = m
+            .layout()
+            .form
+            .unwrap()
+            .labels
+            .iter()
+            .map(|l| l.1)
+            .collect();
+        assert_eq!(
+            labels,
+            ["旋转", "缩放", "亮度", "情景模式", "画面锁定", "画面镜像"]
+        );
+        let plus = form_control(&m, Hit::Popup(Command::ZoomIn));
+        assert_eq!(click(&mut m, centre(plus)), Some(Command::ZoomIn));
+        assert_eq!(m.popup, Some(Popup::Adjust));
+        // Radio groups: the checked choice ignores clicks, the other switches.
+        let off = form_control(&m, Hit::Popup(Command::SetMirror(false)));
+        assert_eq!(click(&mut m, centre(off)), None);
+        let on = form_control(&m, Hit::Popup(Command::SetMirror(true)));
+        assert_eq!(click(&mut m, centre(on)), Some(Command::SetMirror(true)));
+        assert!(m.mirrored);
+        let text = form_control(&m, Hit::Popup(Command::TextMode));
+        assert_eq!(click(&mut m, centre(text)), Some(Command::TextMode));
+        assert_eq!(m.picture, PictureKind::Text);
+        // On a photo the camera rows stay visible but do nothing.
+        m.is_live = false;
+        let auto = form_control(&m, Hit::Popup(Command::AutoBrightness));
+        assert_eq!(click(&mut m, centre(auto)), None);
+        assert_eq!(m.popup, Some(Popup::Adjust));
+        // Other cameras have no 情景模式.
+        m.camera_is_seewo = false;
+        let labels: Vec<_> = m
+            .layout()
+            .form
+            .unwrap()
+            .labels
+            .iter()
+            .map(|l| l.1)
+            .collect();
+        assert!(!labels.contains(&"情景模式"));
+        // A press outside closes the form.
+        assert!(m.pointer_down(20.0, 20.0));
+        assert_eq!(m.popup, None);
+    }
+
+    #[test]
+    fn settings_form_drop_downs_pick_and_close() {
+        let mut m = model();
+        m.cameras = vec!["SC06".into(), "USB Camera".into()];
+        m.current_camera = Some(0);
+        m.resolutions = vec![(1920, 1080), (1280, 720)];
+        m.current_resolution = Some((1920, 1080));
+        click_item(&mut m, "settings");
+        let labels: Vec<_> = m
+            .layout()
+            .form
+            .unwrap()
+            .labels
+            .iter()
+            .map(|l| l.1)
+            .collect();
+        assert_eq!(
+            labels,
+            ["信号源", "对焦", "帧率", "分辨率", "照片位置", "自动清理"]
+        );
+        let combo = form_control(&m, Hit::Combo(ComboId::Resolution));
+        assert_eq!(click(&mut m, centre(combo)), None);
+        let (list, entries) = m.layout().form.unwrap().dropdown.expect("list");
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].3 && !entries[1].3);
+        assert!(list.bottom() <= 760.0 && list.y >= 0.0);
+        let pick = entries[1].0;
+        assert_eq!(
+            click(&mut m, centre(pick)),
+            Some(Command::SetResolution(1280, 720))
+        );
+        assert!(m.layout().form.unwrap().dropdown.is_none());
+        assert_eq!(m.popup, Some(Popup::Settings));
+        // A second click on the box closes its list again.
+        let cams = form_control(&m, Hit::Combo(ComboId::Camera));
+        click(&mut m, centre(cams));
+        assert!(m.layout().form.unwrap().dropdown.is_some());
+        click(&mut m, centre(cams));
+        assert!(m.layout().form.unwrap().dropdown.is_none());
+        let retention = form_control(&m, Hit::Combo(ComboId::Retention));
+        click(&mut m, centre(retention));
+        let (_, entries) = m.layout().form.unwrap().dropdown.unwrap();
+        assert_eq!(
+            click(&mut m, centre(entries[0].0)),
+            Some(Command::RetentionOff)
+        );
+        assert!(!m.retention_enabled);
+    }
+
+    #[test]
+    fn forms_fit_the_window_at_every_size() {
+        for dpi in [96, 120, 144, 192] {
+            for (w, h) in [
+                (1024, 768),
+                (1280, 720),
+                (1920, 1080),
+                (2560, 1440),
+                (3840, 2160),
+            ] {
+                let s = dpi as f32 / 96.0;
+                let mut m = Model::new(Metrics::for_window(dpi, w));
+                m.resize(w as f32, h as f32);
+                m.camera_is_seewo = true;
+                for item in ["adjust", "settings"] {
+                    click_item(&mut m, item);
+                    let form = m.layout().form.expect(item);
+                    let r = form.rect;
+                    assert!(
+                        r.x >= 0.0 && r.right() <= w as f32,
+                        "{item} {dpi} {w}: {r:?}"
+                    );
+                    assert!(r.y >= 0.0, "{item} {dpi} {w}x{h}: {r:?}");
+                    assert!(
+                        r.bottom() <= m.layout().toolbar_top,
+                        "{item} overlaps toolbar"
+                    );
+                    for c in &form.controls {
+                        assert!(r.inflate(0.5).contains(c.rect.x, c.rect.y));
+                        assert!(r.inflate(0.5).contains(c.rect.right(), c.rect.bottom()));
+                    }
+                    for l in &form.labels {
+                        assert!(l.0.x >= r.x - 0.5, "{item} label {} at {dpi}/{w}", l.1);
+                    }
+                    let _ = s;
+                    click_item(&mut m, item);
+                }
+            }
+        }
+    }
+}

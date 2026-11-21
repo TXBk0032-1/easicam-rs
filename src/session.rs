@@ -1,0 +1,792 @@
+//! Serializable, platform-independent presenter session state.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const MIN_ZOOM: f32 = 0.1;
+pub const MAX_ZOOM: f32 = 16.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Source {
+    Live,
+    Photo(u64),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Stroke {
+    pub points: Vec<Point>,
+    pub color: u32,
+    pub width: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Area {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Area {
+    pub const FULL: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        w: 1.0,
+        h: 1.0,
+    };
+    pub const LEFT: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        w: 0.5,
+        h: 1.0,
+    };
+    pub const RIGHT: Self = Self {
+        x: 0.5,
+        y: 0.0,
+        w: 0.5,
+        h: 1.0,
+    };
+    pub const TOP_LEFT: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        w: 0.5,
+        h: 0.5,
+    };
+    pub const TOP_RIGHT: Self = Self {
+        x: 0.5,
+        y: 0.0,
+        w: 0.5,
+        h: 0.5,
+    };
+    pub const BOTTOM_LEFT: Self = Self {
+        x: 0.0,
+        y: 0.5,
+        w: 0.5,
+        h: 0.5,
+    };
+    pub const BOTTOM_RIGHT: Self = Self {
+        x: 0.5,
+        y: 0.5,
+        w: 0.5,
+        h: 0.5,
+    };
+
+    fn valid(self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.w.is_finite()
+            && self.h.is_finite()
+            && self.x >= 0.0
+            && self.y >= 0.0
+            && self.w > 0.0
+            && self.h > 0.0
+            && self.x + self.w <= 1.00001
+            && self.y + self.h <= 1.00001
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.x < other.x + other.w - 1e-5
+            && other.x < self.x + self.w - 1e-5
+            && self.y < other.y + other.h - 1e-5
+            && other.y < self.y + self.h - 1e-5
+    }
+
+    fn is_full(self) -> bool {
+        (self.x).abs() < 1e-5
+            && (self.y).abs() < 1e-5
+            && (self.w - 1.0).abs() < 1e-5
+            && (self.h - 1.0).abs() < 1e-5
+    }
+    fn is_half(self) -> bool {
+        (self.w - 0.5).abs() < 1e-5
+            && (self.h - 1.0).abs() < 1e-5
+            && (self.x < 1e-5 || (self.x - 0.5).abs() < 1e-5)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ViewTransform {
+    pub zoom: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+    pub quarter_turns: u8,
+    pub mirror: bool,
+}
+
+impl Default for ViewTransform {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            quarter_turns: 0,
+            mirror: false,
+        }
+    }
+}
+
+impl ViewTransform {
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = if zoom.is_finite() {
+            zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+        } else {
+            1.0
+        };
+    }
+
+    /// Maps source-image pixel coordinates to screen pixels, fitting the rotated image first.
+    pub fn image_to_screen(
+        &self,
+        image_width: f32,
+        image_height: f32,
+        screen_width: f32,
+        screen_height: f32,
+        p: Point,
+    ) -> Point {
+        let (iw, ih) = (image_width.max(1.0), image_height.max(1.0));
+        let (rw, rh) = if self.quarter_turns % 2 == 0 {
+            (iw, ih)
+        } else {
+            (ih, iw)
+        };
+        let scale =
+            (screen_width / rw).min(screen_height / rh) * self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let mut x = p.x - iw * 0.5;
+        let y = p.y - ih * 0.5;
+        if self.mirror {
+            x = -x;
+        }
+        let (x, y) = match self.quarter_turns % 4 {
+            1 => (ih * 0.5 - (y + ih * 0.5), x),
+            2 => (-x, -y),
+            3 => (y, -x),
+            _ => (x, y),
+        };
+        Point {
+            x: screen_width * 0.5 + self.pan_x + x * scale,
+            y: screen_height * 0.5 + self.pan_y + y * scale,
+        }
+    }
+
+    /// Inverse of [`image_to_screen`] for the same dimensions and transform.
+    pub fn screen_to_image(
+        &self,
+        image_width: f32,
+        image_height: f32,
+        screen_width: f32,
+        screen_height: f32,
+        p: Point,
+    ) -> Point {
+        let (iw, ih) = (image_width.max(1.0), image_height.max(1.0));
+        let (rw, rh) = if self.quarter_turns % 2 == 0 {
+            (iw, ih)
+        } else {
+            (ih, iw)
+        };
+        let scale =
+            (screen_width / rw).min(screen_height / rh) * self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let x = (p.x - screen_width * 0.5 - self.pan_x) / scale;
+        let y = (p.y - screen_height * 0.5 - self.pan_y) / scale;
+        let (mut ix, iy) = match self.quarter_turns % 4 {
+            1 => (y, -x),
+            2 => (-x, -y),
+            3 => (-y, x),
+            _ => (x, y),
+        };
+        if self.mirror {
+            ix = -ix;
+        }
+        Point {
+            x: ix + iw * 0.5,
+            y: iy + ih * 0.5,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Instance {
+    pub id: u64,
+    pub source: Source,
+    pub transform: ViewTransform,
+    pub strokes: Vec<Stroke>,
+    history: Vec<Vec<Stroke>>,
+    #[serde(skip)]
+    pending: Option<Stroke>,
+}
+
+impl Instance {
+    fn new(id: u64, source: Source) -> Self {
+        Self {
+            id,
+            source,
+            transform: ViewTransform::default(),
+            strokes: vec![],
+            history: vec![],
+            pending: None,
+        }
+    }
+    fn checkpoint(&mut self) {
+        if self.history.len() >= 64 {
+            self.history.remove(0);
+        }
+        self.history.push(self.strokes.clone());
+    }
+    pub fn pen_begin(&mut self, point: Point, color: u32, width: f32) {
+        self.pending = Some(Stroke {
+            points: vec![point],
+            color,
+            width: width.max(0.1),
+        });
+    }
+    pub fn pen_append(&mut self, point: Point) {
+        if let Some(s) = &mut self.pending {
+            s.points.push(point);
+        }
+    }
+    pub fn pen_end(&mut self) {
+        if let Some(s) = self.pending.take() {
+            self.checkpoint();
+            self.strokes.push(s);
+        }
+    }
+    pub fn cancel_stroke(&mut self) {
+        self.pending = None;
+    }
+    pub fn clear(&mut self) {
+        if !self.strokes.is_empty() {
+            self.checkpoint();
+            self.strokes.clear();
+        }
+    }
+    pub fn undo(&mut self) -> bool {
+        if let Some(previous) = self.history.pop() {
+            self.strokes = previous;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn can_undo(&self) -> bool {
+        !self.history.is_empty()
+    }
+
+    /// Removes every completed stroke whose segment comes within `radius` image units.
+    pub fn erase_at(&mut self, point: Point, radius: f32) -> usize {
+        let radius = radius.max(0.0);
+        let before = self.strokes.len();
+        let keep: Vec<_> = self
+            .strokes
+            .iter()
+            .filter(|s| !stroke_hit(s, point, radius))
+            .cloned()
+            .collect();
+        if keep.len() != before {
+            self.checkpoint();
+            self.strokes = keep;
+        }
+        before - self.strokes.len()
+    }
+
+    pub fn visible_strokes(&self) -> impl Iterator<Item = &Stroke> {
+        self.strokes.iter().chain(self.pending.iter())
+    }
+}
+
+fn stroke_hit(stroke: &Stroke, p: Point, radius: f32) -> bool {
+    let limit = radius + stroke.width.max(0.0) * 0.5;
+    if stroke.points.len() == 1 {
+        return distance(stroke.points[0], p) <= limit;
+    }
+    stroke.points.windows(2).any(|pair| {
+        let (a, b) = (pair[0], pair[1]);
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let denom = dx * dx + dy * dy;
+        let t = if denom == 0.0 {
+            0.0
+        } else {
+            (((p.x - a.x) * dx + (p.y - a.y) * dy) / denom).clamp(0.0, 1.0)
+        };
+        distance(
+            Point {
+                x: a.x + t * dx,
+                y: a.y + t * dy,
+            },
+            p,
+        ) <= limit
+    })
+}
+fn distance(a: Point, b: Point) -> f32 {
+    ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Cell {
+    pub instance: Instance,
+    pub area: Area,
+}
+impl Cell {
+    pub fn id(&self) -> u64 {
+        self.instance.id
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Session {
+    next_id: u64,
+    current_source: Source,
+    live: Instance,
+    photos: BTreeMap<u64, Instance>,
+    pub comparison_active: bool,
+    cells: Vec<Cell>,
+    active_cell: Option<u64>,
+    fullscreen: Option<(u64, Vec<(u64, Area)>)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionError {
+    Full,
+    DuplicateLive,
+    MissingCell,
+    InvalidArea,
+    CannotReflow,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Session {
+    pub fn new() -> Self {
+        Self {
+            next_id: 2,
+            current_source: Source::Live,
+            live: Instance::new(1, Source::Live),
+            photos: BTreeMap::new(),
+            comparison_active: false,
+            cells: vec![],
+            active_cell: None,
+            fullscreen: None,
+        }
+    }
+    fn id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+    fn ensure_photo(&mut self, id: u64) {
+        if !self.photos.contains_key(&id) {
+            let n = self.id();
+            self.photos.insert(id, Instance::new(n, Source::Photo(id)));
+        }
+    }
+    fn single_mut(&mut self) -> &mut Instance {
+        match self.current_source {
+            Source::Live => &mut self.live,
+            Source::Photo(id) => self
+                .photos
+                .get_mut(&id)
+                .expect("photo instance initialized"),
+        }
+    }
+    fn single(&self) -> &Instance {
+        match self.current_source {
+            Source::Live => &self.live,
+            Source::Photo(id) => self.photos.get(&id).expect("photo instance initialized"),
+        }
+    }
+    pub fn set_source(&mut self, source: Source) {
+        if let Source::Photo(id) = source {
+            self.ensure_photo(id);
+        }
+        self.current_source = source;
+        self.comparison_active = false;
+    }
+    pub fn current(&self) -> &Instance {
+        if self.comparison_active {
+            self.active_cell
+                .and_then(|id| self.cells.iter().find(|c| c.id() == id))
+                .map(|c| &c.instance)
+                .unwrap_or_else(|| self.single())
+        } else {
+            self.single()
+        }
+    }
+    pub fn current_mut(&mut self) -> &mut Instance {
+        if self.comparison_active {
+            if let Some(i) = self
+                .active_cell
+                .and_then(|id| self.cells.iter().position(|c| c.id() == id))
+            {
+                return &mut self.cells[i].instance;
+            }
+        }
+        self.single_mut()
+    }
+    pub fn add_comparison(&mut self, source: Source) -> Result<u64, SessionError> {
+        if self.cells.len() >= 4 {
+            return Err(SessionError::Full);
+        }
+        if source == Source::Live && self.cells.iter().any(|c| c.instance.source == Source::Live) {
+            return Err(SessionError::DuplicateLive);
+        }
+        self.exit_fullscreen();
+        if let Source::Photo(id) = source {
+            self.ensure_photo(id);
+        }
+        let id = self.id();
+        let area = if self.cells.is_empty() {
+            Area::LEFT
+        } else if self.cells.len() == 1 {
+            self.cells[0].area = Area::LEFT;
+            Area::RIGHT
+        } else if self.cells.len() == 2 {
+            self.cells[0].area = Area::TOP_LEFT;
+            self.cells[1].area = Area::TOP_RIGHT;
+            Area::BOTTOM_LEFT
+        } else {
+            let quarters = [
+                Area::TOP_LEFT,
+                Area::TOP_RIGHT,
+                Area::BOTTOM_LEFT,
+                Area::BOTTOM_RIGHT,
+            ];
+            if let Some(free) = quarters
+                .iter()
+                .find(|area| self.cells.iter().all(|c| !area.overlaps(c.area)))
+            {
+                *free
+            } else {
+                // A half-screen cell must shrink before four cells can fit.
+                for (cell, area) in self.cells.iter_mut().zip(quarters) {
+                    cell.area = area;
+                }
+                Area::BOTTOM_RIGHT
+            }
+        };
+        self.cells.push(Cell {
+            instance: Instance::new(id, source),
+            area,
+        });
+        self.active_cell = Some(id);
+        self.comparison_active = true;
+        Ok(id)
+    }
+    pub fn enter_compare(&mut self) {
+        if self.cells.is_empty() {
+            let source = self.current_source;
+            let _ = self.add_comparison(source);
+        }
+        self.comparison_active = !self.cells.is_empty();
+    }
+    pub fn exit_compare(&mut self) {
+        self.comparison_active = false;
+    }
+    pub fn select_cell(&mut self, id: u64) -> bool {
+        if self.cells.iter().any(|c| c.id() == id) {
+            self.active_cell = Some(id);
+            true
+        } else {
+            false
+        }
+    }
+    pub fn cells(&self) -> &[Cell] {
+        &self.cells
+    }
+    pub fn active_cell_id(&self) -> Option<u64> {
+        self.active_cell
+    }
+
+    pub fn fullscreen_cell_id(&self) -> Option<u64> {
+        self.fullscreen.as_ref().map(|(id, _)| *id)
+    }
+
+    pub fn forget_photo(&mut self, id: u64) {
+        if self.current_source == Source::Photo(id) {
+            self.current_source = Source::Live;
+        }
+        self.photos.remove(&id);
+        if self.fullscreen.as_ref().is_some_and(|(cell, _)| {
+            !self
+                .cells
+                .iter()
+                .any(|item| item.id() == *cell && item.instance.source != Source::Photo(id))
+        }) {
+            self.fullscreen = None;
+        }
+        self.cells
+            .retain(|cell| cell.instance.source != Source::Photo(id));
+        if self
+            .active_cell
+            .is_some_and(|active| !self.cells.iter().any(|cell| cell.id() == active))
+        {
+            self.active_cell = self.cells.first().map(Cell::id);
+        }
+        if self.cells.is_empty() {
+            self.comparison_active = false;
+            self.fullscreen = None;
+        }
+        if let Some((_, areas)) = &mut self.fullscreen {
+            areas.retain(|(cell, _)| self.cells.iter().any(|item| item.id() == *cell));
+        }
+    }
+    pub fn remove_cell(&mut self, id: u64) -> bool {
+        let Some(i) = self.cells.iter().position(|c| c.id() == id) else {
+            return false;
+        };
+        self.cells.remove(i);
+        if self.active_cell == Some(id) {
+            self.active_cell = self.cells.first().map(Cell::id)
+        }
+        if self.cells.is_empty() {
+            self.comparison_active = false
+        }
+        if let Some((full, areas)) = &mut self.fullscreen {
+            if *full == id {
+                self.fullscreen = None
+            } else {
+                areas.retain(|(cell_id, _)| *cell_id != id);
+            }
+        }
+        true
+    }
+    pub fn enter_fullscreen(&mut self, id: u64) -> Result<(), SessionError> {
+        if self.fullscreen.is_some() {
+            return Err(SessionError::InvalidArea);
+        }
+        let Some(i) = self.cells.iter().position(|c| c.id() == id) else {
+            return Err(SessionError::MissingCell);
+        };
+        let areas = self.cells.iter().map(|c| (c.id(), c.area)).collect();
+        self.cells[i].area = Area::FULL;
+        self.fullscreen = Some((id, areas));
+        self.active_cell = Some(id);
+        self.comparison_active = true;
+        Ok(())
+    }
+    pub fn exit_fullscreen(&mut self) -> bool {
+        let Some((id, areas)) = self.fullscreen.take() else {
+            return false;
+        };
+        for c in &mut self.cells {
+            if let Some((_, area)) = areas.iter().find(|(cell_id, _)| *cell_id == c.id()) {
+                c.area = *area;
+            }
+        }
+        self.active_cell = Some(id);
+        true
+    }
+    /// Applies a normalized drop target. Invalid or unplaceable targets leave all cells unchanged.
+    pub fn apply_drop(&mut self, id: u64, target: Area) -> Result<(), SessionError> {
+        if self.fullscreen.is_some() {
+            return Err(SessionError::InvalidArea);
+        }
+        if !target.valid() {
+            return Err(SessionError::InvalidArea);
+        }
+        let Some(src) = self.cells.iter().position(|c| c.id() == id) else {
+            return Err(SessionError::MissingCell);
+        };
+        if target.is_full() {
+            return self.enter_fullscreen(id);
+        }
+        let overlaps: Vec<usize> = self
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| *i != src && target.overlaps(c.area))
+            .map(|(i, _)| i)
+            .collect();
+        if overlaps.len() == 1 {
+            let old = self.cells[src].area;
+            let other_old = self.cells[overlaps[0]].area;
+            self.cells[src].area = other_old;
+            self.cells[overlaps[0]].area = old;
+            if self.cells.iter().enumerate().any(|(i, a)| {
+                self.cells
+                    .iter()
+                    .enumerate()
+                    .any(|(j, b)| i < j && a.area.overlaps(b.area))
+            }) {
+                self.cells[src].area = old;
+                self.cells[overlaps[0]].area = other_old;
+                return Err(SessionError::CannotReflow);
+            }
+            return Ok(());
+        }
+        if target.is_half() && overlaps.len() > 1 {
+            if self.cells.len() > 3 {
+                return Err(SessionError::CannotReflow);
+            }
+            let other = if target.x < 0.25 {
+                Area::RIGHT
+            } else {
+                Area::LEFT
+            };
+            let qs = if other.x < 0.25 {
+                [Area::TOP_LEFT, Area::BOTTOM_LEFT]
+            } else {
+                [Area::TOP_RIGHT, Area::BOTTOM_RIGHT]
+            };
+            let mut rest: Vec<usize> = (0..self.cells.len()).filter(|i| *i != src).collect();
+            rest.sort_by(|a, b| {
+                self.cells[*a]
+                    .area
+                    .y
+                    .total_cmp(&self.cells[*b].area.y)
+                    .then(self.cells[*a].area.x.total_cmp(&self.cells[*b].area.x))
+            });
+            if rest.len() > 2 {
+                return Err(SessionError::CannotReflow);
+            }
+            self.cells[src].area = target;
+            for (n, i) in rest.into_iter().enumerate() {
+                self.cells[i].area = qs[n]
+            }
+            if self.cells.iter().enumerate().any(|(i, a)| {
+                self.cells
+                    .iter()
+                    .enumerate()
+                    .any(|(j, b)| i < j && a.area.overlaps(b.area))
+            }) {
+                return Err(SessionError::CannotReflow);
+            }
+            return Ok(());
+        }
+        self.cells[src].area = target;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn stroke(i: &mut Instance, x: f32) {
+        i.pen_begin(Point { x, y: 0.0 }, 0xff00ff00, 2.0);
+        i.pen_append(Point {
+            x: x + 10.0,
+            y: 0.0,
+        });
+        i.pen_end();
+    }
+    #[test]
+    fn instances_keep_independent_ink_and_history() {
+        let mut s = Session::new();
+        s.set_source(Source::Photo(7));
+        stroke(s.current_mut(), 0.0);
+        let single = s.current().strokes.len();
+        let a = s.add_comparison(Source::Photo(7)).unwrap();
+        stroke(s.current_mut(), 20.0);
+        let b = s.add_comparison(Source::Photo(7)).unwrap();
+        stroke(s.current_mut(), 40.0);
+        assert_eq!(s.cells()[0].instance.strokes.len(), 1);
+        assert_eq!(s.cells()[1].instance.strokes.len(), 1);
+        s.select_cell(a);
+        assert!(s.current_mut().undo());
+        assert!(s.current().strokes.is_empty());
+        s.exit_compare();
+        assert_eq!(s.current().strokes.len(), single);
+        assert_ne!(a, b);
+    }
+    #[test]
+    fn swap_fullscreen_and_invalid_reflow_preserve_layout() {
+        let mut s = Session::new();
+        let a = s.add_comparison(Source::Photo(1)).unwrap();
+        let b = s.add_comparison(Source::Photo(2)).unwrap();
+        let original: Vec<_> = s.cells().iter().map(|c| c.area).collect();
+        s.apply_drop(a, Area::RIGHT).unwrap();
+        assert_eq!(s.cells()[0].area, Area::RIGHT);
+        assert_eq!(s.cells()[1].area, Area::LEFT);
+        s.enter_fullscreen(b).unwrap();
+        assert_eq!(s.cells()[1].area, Area::FULL);
+        s.exit_fullscreen();
+        assert_eq!(s.cells()[0].area, Area::RIGHT);
+        assert_eq!(s.cells()[1].area, Area::LEFT);
+        let before: Vec<_> = s.cells().iter().map(|c| c.area).collect();
+        assert_eq!(
+            s.apply_drop(999, Area::LEFT),
+            Err(SessionError::MissingCell)
+        );
+        assert_eq!(
+            s.apply_drop(
+                a,
+                Area {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 2.0,
+                    h: 1.0
+                }
+            ),
+            Err(SessionError::InvalidArea)
+        );
+        assert_eq!(s.cells().iter().map(|c| c.area).collect::<Vec<_>>(), before);
+        let _ = original;
+    }
+    #[test]
+    fn transform_round_trips_all_orientations() {
+        for turns in 0..4 {
+            for mirror in [false, true] {
+                let t = ViewTransform {
+                    zoom: 2.7,
+                    pan_x: 31.0,
+                    pan_y: -17.0,
+                    quarter_turns: turns,
+                    mirror,
+                };
+                let p = Point { x: 123.4, y: 87.6 };
+                let q = t.image_to_screen(640.0, 480.0, 1920.0, 1080.0, p);
+                let r = t.screen_to_image(640.0, 480.0, 1920.0, 1080.0, q);
+                assert!((r.x - p.x).abs() < 0.001 && (r.y - p.y).abs() < 0.001)
+            }
+        }
+    }
+    #[test]
+    fn clear_and_erase_are_undoable() {
+        let mut i = Instance::new(1, Source::Live);
+        stroke(&mut i, 0.0);
+        assert_eq!(i.erase_at(Point { x: 5.0, y: 0.0 }, 1.0), 1);
+        assert!(i.strokes.is_empty());
+        assert!(i.undo());
+        assert_eq!(i.strokes.len(), 1);
+        i.clear();
+        assert!(i.undo());
+        assert_eq!(i.strokes.len(), 1);
+    }
+
+    #[test]
+    fn adding_after_half_screen_reflow_and_fullscreen_keeps_cells_disjoint() {
+        let mut s = Session::new();
+        let a = s.add_comparison(Source::Photo(1)).unwrap();
+        let b = s.add_comparison(Source::Photo(2)).unwrap();
+        s.add_comparison(Source::Photo(3)).unwrap();
+        s.apply_drop(b, Area::LEFT).unwrap();
+        assert_eq!(s.cells()[1].area, Area::LEFT);
+        // Dropping into part of an occupied half swaps the complete areas.
+        s.apply_drop(a, Area::TOP_LEFT).unwrap();
+        assert_eq!(s.cells()[0].area, Area::LEFT);
+        assert_eq!(s.cells()[1].area, Area::TOP_RIGHT);
+        stroke(&mut s.cells[0].instance, 12.0);
+        s.enter_fullscreen(a).unwrap();
+        let before = s.clone();
+        assert_eq!(s.apply_drop(a, Area::RIGHT), Err(SessionError::InvalidArea));
+        assert_eq!(s, before);
+        s.add_comparison(Source::Photo(4)).unwrap();
+        assert_eq!(s.fullscreen_cell_id(), None);
+        assert_eq!(s.cells().len(), 4);
+        for (index, cell) in s.cells().iter().enumerate() {
+            assert!(
+                s.cells()[index + 1..]
+                    .iter()
+                    .all(|other| !cell.area.overlaps(other.area))
+            );
+        }
+        assert_eq!(s.cells()[0].instance.strokes.len(), 1);
+        assert_eq!(s.add_comparison(Source::Live), Err(SessionError::Full));
+    }
+}

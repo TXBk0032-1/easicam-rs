@@ -1,0 +1,54 @@
+//! Core logic for the resident presenter process.
+//!
+//! Platform-independent: the device lifecycle state machine ([`state`]), the main
+//! loop ([`resident`]), the control-pipe wire format ([`ipc`]) and the bounded frame
+//! buffer pool ([`pool`]).
+//!
+//! Windows-only: the named-pipe server (`pipe`) and the launcher watchdog
+//! (`watchdog`). Media Foundation capture (`mf`), the
+//! presenter window and renderer (`view`) and the platform layer tying them to the main
+//! loop (`platform`).
+
+pub mod camera;
+pub mod canvas;
+pub mod diagnostics;
+pub mod icons;
+pub mod ipc;
+pub mod layout;
+pub mod photo_gallery;
+pub mod pool;
+pub mod resident;
+pub mod session;
+pub mod state;
+pub mod storage;
+pub mod theme;
+pub mod ui;
+pub mod whiteboard;
+
+#[macro_export]
+macro_rules! diagnostic {
+    ($($argument:tt)*) => {{
+        let message = format!($($argument)*);
+        $crate::diagnostics::record(&message);
+        eprintln!("{message}");
+    }};
+}
+
+#[cfg(windows)]
+pub mod device_control;
+#[cfg(windows)]
+pub mod device_keys;
+#[cfg(windows)]
+pub mod dialogs;
+#[cfg(windows)]
+pub mod mf;
+#[cfg(windows)]
+pub mod pipe;
+#[cfg(windows)]
+pub mod platform;
+#[cfg(windows)]
+pub mod render_canvas;
+#[cfg(windows)]
+pub mod view;
+#[cfg(windows)]
+pub mod watchdog;

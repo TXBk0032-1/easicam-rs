@@ -1,0 +1,315 @@
+//! Presenter identification and capture-format choice (design doc §4.4).
+//!
+//! Pure functions over device strings and format lists, so they are tested without
+//! hardware. The platform layer feeds them what Media Foundation reports.
+
+/// Seewo USB vendor id (8183).
+pub const SEEWO_VID: u16 = 0x1FF7;
+
+/// Product ids of supported presenters. Only these are ever opened: the board's own
+/// camera (for example `Smart_Camera`, PID 0x0520) faces the students and must never be
+/// used as a fallback.
+pub const PRESENTER_PIDS: &[(u16, &str)] = &[(0x0F51, "SC06"), (0x0F8D, "SC06 (cost-reduced)")];
+
+/// Parse `vid_XXXX` and the following `pid_YYYY` from a device symbolic link or
+/// hardware id, case-insensitively.
+pub fn usb_ids(s: &str) -> Option<(u16, u16)> {
+    let l = s.to_ascii_lowercase();
+    let v = l.find("vid_")?;
+    let vid = u16::from_str_radix(l.get(v + 4..v + 8)?, 16).ok()?;
+    let p = v + l[v..].find("pid_")?;
+    let pid = u16::from_str_radix(l.get(p + 4..p + 8)?, 16).ok()?;
+    Some((vid, pid))
+}
+
+/// Model name if `link` belongs to a supported presenter.
+pub fn presenter_model(link: &str) -> Option<&'static str> {
+    let (vid, pid) = usb_ids(link)?;
+    if vid != SEEWO_VID {
+        return None;
+    }
+    PRESENTER_PIDS
+        .iter()
+        .find(|(p, _)| *p == pid)
+        .map(|(_, name)| *name)
+}
+
+/// Whether two device interface paths name the same interface. Media Foundation and
+/// `WM_DEVICECHANGE` report the same path in different letter case.
+pub fn same_link(a: &str, b: &str) -> bool {
+    !a.is_empty() && a.eq_ignore_ascii_case(b)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Subtype {
+    Mjpeg,
+    Yuy2,
+    Other,
+}
+
+/// One native format of the capture device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Format {
+    pub subtype: Subtype,
+    pub width: u32,
+    pub height: u32,
+    pub fps_num: u32,
+    pub fps_den: u32,
+}
+
+impl Format {
+    fn area(&self) -> u64 {
+        self.width as u64 * self.height as u64
+    }
+
+    /// Frame rate scaled by 1000, or 0 if the denominator is 0.
+    fn millifps(&self) -> u64 {
+        match self.fps_den {
+            0 => 0,
+            d => self.fps_num as u64 * 1000 / d as u64,
+        }
+    }
+}
+
+/// Lowest frame rate that counts as live preview (×1000).
+pub const MIN_PREVIEW_MILLIFPS: u64 = 24_000;
+
+/// Largest preview frame. Bigger formats are for photos and cost decode time.
+pub const MAX_PREVIEW_AREA: u64 = 1920 * 1080;
+
+/// Presenter resolutions in the order preferred by the original application.
+pub const RESERVED_RESOLUTIONS: &[(u32, u32)] = &[
+    (4208, 3120),
+    (3840, 2160),
+    (3264, 2448),
+    (2592, 1944),
+    (1920, 1080),
+];
+
+/// Index of the format to stream for preview.
+///
+/// MJPEG before YUY2. Within a subtype, only formats of at least 24 fps and at most
+/// 1080p qualify; the largest wins, then the faster. If nothing qualifies, the fastest
+/// MJPEG/YUY2 format is used. `None` if the device offers neither subtype.
+pub fn choose_format(formats: &[Format]) -> Option<usize> {
+    let rank = |f: &Format| (f.area(), f.millifps());
+    for sub in [Subtype::Mjpeg, Subtype::Yuy2] {
+        let best = formats
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                f.subtype == sub
+                    && f.millifps() >= MIN_PREVIEW_MILLIFPS
+                    && f.area() <= MAX_PREVIEW_AREA
+            })
+            .max_by_key(|(_, f)| rank(f));
+        if let Some((i, _)) = best {
+            return Some(i);
+        }
+    }
+    formats
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.subtype != Subtype::Other)
+        // Fastest; among equals prefer MJPEG, then the smaller frame.
+        .max_by_key(|(_, f)| {
+            (
+                f.millifps(),
+                f.subtype == Subtype::Mjpeg,
+                std::cmp::Reverse(f.area()),
+            )
+        })
+        .map(|(i, _)| i)
+}
+
+/// Choose a native camera format using persisted resolution and frame-rate preference.
+/// An unavailable remembered size falls back through the original reserved sizes.
+pub fn choose_format_with_settings(
+    formats: &[Format],
+    resolution: Option<(u32, u32)>,
+    prefer_high_frame_rate: bool,
+) -> Option<usize> {
+    let usable = |f: &&Format| f.subtype != Subtype::Other && f.width > 0 && f.height > 0;
+    let target = resolution
+        .filter(|&(w, h)| {
+            formats
+                .iter()
+                .any(|f| usable(&f) && (f.width, f.height) == (w, h))
+        })
+        .or_else(|| {
+            RESERVED_RESOLUTIONS.iter().copied().find(|&(w, h)| {
+                formats
+                    .iter()
+                    .any(|f| usable(&f) && (f.width, f.height) == (w, h))
+            })
+        });
+    if let Some((w, h)) = target {
+        return formats
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.subtype != Subtype::Other && f.width == w && f.height == h)
+            .max_by_key(|(_, f)| {
+                (
+                    f.subtype == Subtype::Mjpeg,
+                    if prefer_high_frame_rate {
+                        f.millifps()
+                    } else {
+                        0
+                    },
+                )
+            })
+            .map(|(i, _)| i);
+    }
+    if prefer_high_frame_rate {
+        formats
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| usable(f))
+            .max_by_key(|(_, f)| (f.millifps(), f.subtype == Subtype::Mjpeg, f.area()))
+            .map(|(i, _)| i)
+    } else {
+        choose_format(formats)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Subtype::*;
+
+    fn fmt(subtype: Subtype, width: u32, height: u32, fps: u32) -> Format {
+        Format {
+            subtype,
+            width,
+            height,
+            fps_num: fps,
+            fps_den: 1,
+        }
+    }
+
+    #[test]
+    fn parses_symbolic_link() {
+        let link = r"\\?\usb#vid_1ff7&pid_0f51&mi_00#7&3242af3c&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\global";
+        assert_eq!(usb_ids(link), Some((0x1FF7, 0x0F51)));
+        assert_eq!(presenter_model(link), Some("SC06"));
+    }
+
+    #[test]
+    fn parses_hardware_id() {
+        assert_eq!(
+            usb_ids(r"USB\VID_1FF7&PID_0F8D&MI_00\7&1"),
+            Some((0x1FF7, 0x0F8D))
+        );
+    }
+
+    #[test]
+    fn board_camera_is_never_a_presenter() {
+        // Seen on a real board next to an SC06: same vendor, different product.
+        assert_eq!(
+            presenter_model(r"\\?\usb#vid_1ff7&pid_0520&mi_00#7&23dbaa83&0&0000#{x}"),
+            None
+        );
+    }
+
+    #[test]
+    fn other_vendor_with_known_pid_is_rejected() {
+        assert_eq!(presenter_model(r"\\?\usb#vid_046d&pid_0f51#x"), None);
+    }
+
+    #[test]
+    fn malformed_ids_are_rejected() {
+        assert_eq!(usb_ids("no ids here"), None);
+        assert_eq!(usb_ids("vid_1ff"), None);
+        assert_eq!(usb_ids("vid_zzzz&pid_0f51"), None);
+        assert_eq!(usb_ids("vid_1ff7"), None);
+    }
+
+    #[test]
+    fn links_compare_ignoring_case() {
+        let mf = r"\\?\usb#vid_1ff7&pid_0f51&mi_00#7&3242af3c&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\global";
+        let dbt = r"\\?\USB#VID_1FF7&PID_0F51&MI_00#7&3242AF3C&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\GLOBAL";
+        assert!(same_link(mf, dbt));
+        assert!(!same_link(mf, &dbt.replace("0F51", "0520")));
+        assert!(!same_link("", ""));
+    }
+
+    #[test]
+    fn prefers_mjpeg_1080p30() {
+        let f = [
+            fmt(Yuy2, 1920, 1080, 30),
+            fmt(Mjpeg, 1280, 720, 30),
+            fmt(Mjpeg, 1920, 1080, 30),
+            fmt(Mjpeg, 3264, 2448, 15),
+        ];
+        assert_eq!(choose_format(&f), Some(2));
+    }
+
+    #[test]
+    fn same_size_prefers_higher_fps() {
+        let f = [fmt(Mjpeg, 1920, 1080, 25), fmt(Mjpeg, 1920, 1080, 30)];
+        assert_eq!(choose_format(&f), Some(1));
+    }
+
+    #[test]
+    fn falls_back_to_yuy2() {
+        let f = [
+            fmt(Other, 1920, 1080, 30),
+            fmt(Yuy2, 640, 480, 30),
+            fmt(Yuy2, 1920, 1080, 5),
+        ];
+        assert_eq!(choose_format(&f), Some(1));
+    }
+
+    #[test]
+    fn nothing_preview_grade_takes_fastest() {
+        let f = [
+            fmt(Yuy2, 1920, 1080, 5),
+            fmt(Mjpeg, 3264, 2448, 15),
+            fmt(Yuy2, 640, 480, 15),
+        ];
+        assert_eq!(choose_format(&f), Some(1));
+    }
+
+    #[test]
+    fn fractional_rate_counts() {
+        let ntsc = Format {
+            subtype: Mjpeg,
+            width: 1280,
+            height: 720,
+            fps_num: 30000,
+            fps_den: 1001,
+        };
+        assert_eq!(choose_format(&[ntsc]), Some(0));
+        let broken = Format { fps_den: 0, ..ntsc };
+        assert_eq!(choose_format(&[broken]), Some(0));
+    }
+
+    #[test]
+    fn no_usable_subtype() {
+        assert_eq!(choose_format(&[fmt(Other, 1920, 1080, 30)]), None);
+        assert_eq!(choose_format(&[]), None);
+    }
+
+    #[test]
+    fn settings_prefer_remembered_size_and_mjpeg() {
+        let f = [
+            fmt(Yuy2, 1920, 1080, 60),
+            fmt(Mjpeg, 1920, 1080, 30),
+            fmt(Mjpeg, 3840, 2160, 30),
+        ];
+        assert_eq!(
+            choose_format_with_settings(&f, Some((1920, 1080)), true),
+            Some(1)
+        );
+        assert_eq!(choose_format_with_settings(&f, None, true), Some(2));
+    }
+
+    #[test]
+    fn settings_fall_back_from_missing_resolution() {
+        let f = [fmt(Mjpeg, 1920, 1080, 30), fmt(Yuy2, 1280, 720, 60)];
+        assert_eq!(
+            choose_format_with_settings(&f, Some((640, 480)), true),
+            Some(0)
+        );
+    }
+}

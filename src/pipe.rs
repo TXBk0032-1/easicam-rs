@@ -1,0 +1,337 @@
+//! Control-pipe server (design doc §4.1, §4.3).
+//!
+//! The resident process listens on a byte-mode named pipe. Each client connection is
+//! served on its own thread, which decodes frames and forwards them to the main loop
+//! through a channel. Only [`Command::Ping`] waits for an answer: the main loop must
+//! reply, so a stalled UI thread makes the ping time out (§5 看门狗).
+//!
+//! The pipe is private to the current user (DACL grants access to the user's SID
+//! only) and to the current session (the session id is part of the name). A client
+//! that stays silent for [`IDLE_TIMEOUT`] is disconnected, so idle clients cannot
+//! hold every instance and lock the launcher out.
+
+use crate::ipc::{self, Command, Request};
+use std::fs::File;
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{FromRawHandle, IntoRawHandle};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::thread;
+use std::time::Duration;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
+};
+use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
+use windows_sys::Win32::System::IO::CancelSynchronousIo;
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_WAIT,
+};
+use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcessToken, OpenThread,
+    THREAD_TERMINATE,
+};
+
+/// Pipe name prefix; [`pipe_name`] appends the session id.
+pub const PIPE_PREFIX: &str = r"\\.\pipe\easicam-control-v1";
+
+/// How long a connection waits for the main loop to answer a ping. Longer than the
+/// launcher's ping timeout, so the server never gives up before the client does.
+pub const REPLY_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// A client that sends no complete frame for this long is disconnected.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+const MAX_INSTANCES: u32 = 4;
+const BUF_SIZE: u32 = 4096;
+
+/// Wait before retrying when a new instance cannot be created (all instances busy).
+const BUSY_RETRY: Duration = Duration::from_millis(50);
+
+/// NUL-terminated UTF-16 string for Win32 calls.
+pub fn wide(s: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// Production pipe name for the current session, e.g. `\\.\pipe\easicam-control-v1-2`.
+///
+/// Pipe names are machine-wide, so without the session id two users logged in at the
+/// same time would share (and fight over) one pipe.
+pub fn pipe_name() -> io::Result<String> {
+    let mut session = 0u32;
+    // SAFETY: `session` is a valid out-pointer.
+    if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(format!("{PIPE_PREFIX}-{session}"))
+}
+
+/// Security descriptor allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+// SAFETY: the descriptor is plain memory owned by this value and only read by Win32.
+unsafe impl Send for SecurityDescriptor {}
+
+impl Drop for SecurityDescriptor {
+    fn drop(&mut self) {
+        // SAFETY: allocated with LocalAlloc by the conversion function, freed once.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+/// String SID of the user running this process.
+fn current_user_sid() -> io::Result<String> {
+    // SAFETY: plain Win32 calls; the token handle and SID string are freed on every path.
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut len = 0u32;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
+        // u64 storage keeps the TOKEN_USER suitably aligned.
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len);
+        let err = io::Error::last_os_error();
+        CloseHandle(token);
+        if ok == 0 {
+            return Err(err);
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+
+        let mut s: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut s) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = (0..).take_while(|&i| *s.add(i) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(s, n));
+        LocalFree(s.cast());
+        Ok(sid)
+    }
+}
+
+/// DACL that allows only the current user: no access for other users, and none of the
+/// default read access for Everyone / Anonymous.
+fn current_user_only() -> io::Result<SecurityDescriptor> {
+    let sddl = wide(&format!("D:P(A;;GA;;;{})", current_user_sid()?));
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `sddl` is NUL-terminated; `sd` is a valid out-pointer.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(SecurityDescriptor(sd))
+}
+
+fn create_instance(name: &[u16], first: bool, sd: &SecurityDescriptor) -> io::Result<File> {
+    // FIRST_PIPE_INSTANCE makes creation fail if another resident process already
+    // owns the pipe, which gives single-instance behaviour without a separate mutex.
+    let mut open_mode = PIPE_ACCESS_DUPLEX;
+    if first {
+        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+    let mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    // SAFETY: `name` is NUL-terminated; `name`, `sa` and `sd` outlive the call.
+    let h = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            open_mode,
+            mode,
+            MAX_INSTANCES,
+            BUF_SIZE,
+            BUF_SIZE,
+            0,
+            &sa,
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `h` is a new handle that nothing else owns.
+    Ok(unsafe { File::from_raw_handle(h as _) })
+}
+
+/// A bound pipe: the first instance exists, so the name is taken and clients can connect.
+pub struct Listener {
+    name: Vec<u16>,
+    first: File,
+    sd: SecurityDescriptor,
+}
+
+/// Create the first instance of `name`. Fails if another server already owns the name.
+///
+/// Binding is separate from [`Listener::serve`] so the caller learns synchronously
+/// whether it is the only resident process.
+pub fn bind(name: &str) -> io::Result<Listener> {
+    let name = wide(name);
+    let sd = current_user_only()?;
+    let first = create_instance(&name, true, &sd)?;
+    Ok(Listener { name, first, sd })
+}
+
+impl Listener {
+    /// Accept connections forever and forward commands to `tx`.
+    ///
+    /// If a new instance cannot be created (usually because every instance is busy),
+    /// it retries after a short wait. One instance is always either listening or about
+    /// to be, so the server never stops while the process lives.
+    pub fn serve(self, tx: Sender<Request>) {
+        let mut next = Some(self.first);
+        loop {
+            let pipe = match next.take() {
+                Some(pipe) => pipe,
+                None => match create_instance(&self.name, false, &self.sd) {
+                    Ok(pipe) => pipe,
+                    Err(_) => {
+                        thread::sleep(BUSY_RETRY);
+                        continue;
+                    }
+                },
+            };
+            let h = pipe.into_raw_handle();
+            // SAFETY: `h` is a valid pipe instance handle we own.
+            let connected = unsafe { ConnectNamedPipe(h as HANDLE, std::ptr::null_mut()) };
+            // SAFETY: GetLastError has no preconditions; ownership of `h` moves back into a File.
+            let ok = connected != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+            let file = unsafe { File::from_raw_handle(h) };
+            if !ok {
+                continue;
+            }
+            let tx = tx.clone();
+            thread::spawn(move || handle_connection(file, tx));
+        }
+    }
+}
+
+/// Bind `name` and serve it. Returns only if binding fails.
+pub fn serve_on(name: &str, tx: Sender<Request>) -> io::Result<()> {
+    bind(name)?.serve(tx);
+    Ok(())
+}
+
+/// Handle to a thread, closed on drop.
+struct ThreadHandle(HANDLE);
+
+// SAFETY: a thread handle may be used from any thread.
+unsafe impl Send for ThreadHandle {}
+
+impl ThreadHandle {
+    /// Handle to the calling thread with the access CancelSynchronousIo needs.
+    fn current() -> Option<Self> {
+        // SAFETY: plain Win32 call.
+        let h = unsafe { OpenThread(THREAD_TERMINATE, 0, GetCurrentThreadId()) };
+        (!h.is_null()).then_some(Self(h))
+    }
+}
+
+impl Drop for ThreadHandle {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is owned by this value.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Serve one client until it disconnects, sends a malformed frame or goes idle.
+fn handle_connection(mut file: File, tx: Sender<Request>) {
+    let closing = Arc::new(AtomicBool::new(false));
+    let (activity, idle) = channel();
+    if let Some(me) = ThreadHandle::current() {
+        let closing = closing.clone();
+        thread::spawn(move || idle_watch(me, idle, &closing));
+    }
+
+    loop {
+        if closing.load(Ordering::SeqCst) {
+            return;
+        }
+        let cmd = match ipc::read_frame(&mut file) {
+            Ok(Some(Ok(cmd))) => cmd,
+            // Clean EOF, I/O error (including a cancelled read), or a bad frame.
+            _ => return,
+        };
+        let _ = activity.send(if cmd == Command::Release {
+            Duration::from_secs(6)
+        } else {
+            IDLE_TIMEOUT
+        });
+        let (reply_tx, reply_rx) = channel();
+        if tx
+            .send(Request {
+                cmd,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            // Main loop is gone; nothing left to serve.
+            return;
+        }
+        if matches!(cmd, Command::Ping | Command::Release) {
+            let timeout = if cmd == Command::Release {
+                std::time::Duration::from_secs(4)
+            } else {
+                REPLY_TIMEOUT
+            };
+            match reply_rx.recv_timeout(timeout) {
+                Ok(answer) => {
+                    if ipc::write_command(&mut file, answer).is_err() {
+                        return;
+                    }
+                }
+                // Main loop did not answer in time: close, the launcher will treat
+                // this as unresponsive.
+                Err(_) => return,
+            }
+            let _ = activity.send(IDLE_TIMEOUT);
+        }
+    }
+}
+
+/// Cancel the connection thread's blocking I/O once no frame has arrived for
+/// [`IDLE_TIMEOUT`]. Returns when the connection thread finishes.
+fn idle_watch(conn: ThreadHandle, activity: Receiver<Duration>, closing: &AtomicBool) {
+    let mut timeout = IDLE_TIMEOUT;
+    loop {
+        match activity.recv_timeout(timeout) {
+            Ok(next) => {
+                timeout = next;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => break,
+        }
+    }
+    closing.store(true, Ordering::SeqCst);
+    // The connection thread may be between the flag check and its next read, where a
+    // cancel finds nothing to cancel; repeat until it exits.
+    loop {
+        // SAFETY: `conn` is a valid thread handle with THREAD_TERMINATE access.
+        unsafe { CancelSynchronousIo(conn.0) };
+        if let Err(RecvTimeoutError::Disconnected) = activity.recv_timeout(BUSY_RETRY) {
+            return;
+        }
+    }
+}

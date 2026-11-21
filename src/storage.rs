@@ -1,0 +1,1075 @@
+//! Persistent settings, managed photos, and crash recovery data.
+//!
+//! The store is path based and contains no UI or worker threads. Callers can
+//! move its synchronous file operations to their own background executor.
+
+use chrono::{DateTime, Local, NaiveDate};
+use image::{DynamicImage, ImageFormat, RgbaImage};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_RECOVERY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_IMAGE_PIXELS: u64 = 100_000_000;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub photo_dir: PathBuf,
+    pub retention_days: Option<u32>,
+    pub resolution: Option<(u32, u32)>,
+    pub prefer_high_frame_rate: bool,
+    pub device_link: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            photo_dir: default_photo_dir(),
+            retention_days: Some(180),
+            resolution: None,
+            prefer_high_frame_rate: true,
+            device_link: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pixels {
+    /// Packed BGRA pixels, four bytes per pixel.
+    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedPhoto {
+    pub id: u64,
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    #[serde(with = "local_datetime")]
+    pub created: DateTime<Local>,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    root: Arc<PathBuf>,
+    state: Arc<Mutex<StoreState>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ManagedPhoto {
+    id: u64,
+    photo_root: PathBuf,
+    relative_path: PathBuf,
+    #[serde(with = "local_datetime")]
+    created: DateTime<Local>,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Registry {
+    photos: Vec<ManagedPhoto>,
+    last_cleanup_day: Option<String>,
+}
+
+struct StoreState {
+    settings: Settings,
+    registry: Registry,
+    recovery_available: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Recovery<T> {
+    #[serde(with = "local_datetime")]
+    pub activity: DateTime<Local>,
+    pub payload: T,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SessionMarker {
+    unclean: bool,
+}
+
+impl Store {
+    /// Reads startup preferences without changing the prior session marker.
+    pub fn read_settings() -> io::Result<Settings> {
+        let root = config_dir()?;
+        startup_settings(&root)
+    }
+
+    /// Opens the per-user store and marks this process session as unclean until
+    /// `finish_session` is called.
+    pub fn open() -> io::Result<Self> {
+        let root = config_dir()?;
+        let settings = startup_settings(&root)?;
+        Self::at(root, settings)
+    }
+
+    /// Creates a store at a caller-selected config directory, useful for tests
+    /// and portable deployments.
+    pub fn at(root: impl Into<PathBuf>, settings: Settings) -> io::Result<Self> {
+        let root = root.into();
+        validate_settings(&settings)?;
+        fs::create_dir_all(&root)?;
+        // A removable/unwritable photo directory must not prevent opening the
+        // window and choosing another location. Saving creates it on demand.
+        let registry =
+            read_json::<Registry>(&root.join("managed-photos.json"))?.unwrap_or_default();
+        let recovery_available = read_json::<SessionMarker>(&root.join("session.json"))?
+            .map(|marker| marker.unclean)
+            .unwrap_or(false);
+        let store = Self {
+            root: Arc::new(root),
+            state: Arc::new(Mutex::new(StoreState {
+                settings,
+                registry,
+                recovery_available,
+            })),
+        };
+        store.write_marker(true)?;
+        Ok(store)
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.state
+            .lock()
+            .expect("store lock poisoned")
+            .settings
+            .clone()
+    }
+
+    /// Validates and atomically persists editable settings.
+    pub fn save_settings(&self, settings: Settings) -> io::Result<()> {
+        validate_settings(&settings)?;
+        fs::create_dir_all(&settings.photo_dir)?;
+        let mut state = self.state.lock().map_err(lock_error)?;
+        write_json_atomic(&self.root.join("settings.json"), &settings)?;
+        state.settings = settings;
+        Ok(())
+    }
+
+    /// Encodes a complete BGRA frame as JPEG after applying the live-view
+    /// orientation. `quarter_turns` is clockwise modulo four.
+    pub fn save_photo(
+        &self,
+        pixels: Pixels,
+        quarter_turns: u8,
+        mirror: bool,
+    ) -> io::Result<SavedPhoto> {
+        let mut image = bgra_to_rgba(&pixels)?;
+        if mirror {
+            image = image::imageops::flip_horizontal(&image);
+        }
+        image = match quarter_turns % 4 {
+            1 => image::imageops::rotate90(&image),
+            2 => image::imageops::rotate180(&image),
+            3 => image::imageops::rotate270(&image),
+            _ => image,
+        };
+        let width = image.width();
+        let height = image.height();
+        let dyn_image = DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(image).to_rgb8());
+        let (id, photo_root, path, created) = self.new_photo_path("jpg")?;
+        let temp = temp_path(&path);
+        let result = (|| {
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            let mut writer = BufWriter::new(file);
+            dyn_image
+                .write_to(&mut writer, ImageFormat::Jpeg)
+                .map_err(image_error)?;
+            writer.flush()?;
+            drop(writer);
+            rename_new(&temp, &path)?;
+            self.register(id, &photo_root, &path, created, width, height)?;
+            Ok(SavedPhoto {
+                id,
+                path: path.clone(),
+                width,
+                height,
+                created,
+            })
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
+    }
+
+    /// Copies a supported image into the managed photo tree after validating
+    /// that it can be decoded. The user's source file is never registered.
+    pub fn import_photo(&self, source: &Path) -> io::Result<SavedPhoto> {
+        let decoded = decode_image(source)?;
+        let extension = source
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+            .filter(|ext| matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "bmp"))
+            .unwrap_or_else(|| "img".to_owned());
+        let (id, photo_root, path, created) = self.new_photo_path(&extension)?;
+        let width = decoded.width();
+        let height = decoded.height();
+        let temp = temp_path(&path);
+        let result = (|| {
+            let mut input = BufReader::new(File::open(source)?);
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            io::copy(&mut input, &mut output)?;
+            output.flush()?;
+            drop(output);
+            rename_new(&temp, &path)?;
+            self.register(id, &photo_root, &path, created, width, height)?;
+            Ok(SavedPhoto {
+                id,
+                path: path.clone(),
+                width,
+                height,
+                created,
+            })
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
+    }
+
+    pub fn list_photos(&self) -> Vec<SavedPhoto> {
+        let state = self.state.lock().expect("store lock poisoned");
+        let mut photos: Vec<_> = state
+            .registry
+            .photos
+            .iter()
+            .filter_map(|entry| {
+                let path = entry.photo_root.join(&entry.relative_path);
+                fs::metadata(&path)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|_| SavedPhoto {
+                        id: entry.id,
+                        path,
+                        width: entry.width,
+                        height: entry.height,
+                        created: entry.created,
+                    })
+            })
+            .collect();
+        photos.sort_by_key(|p| p.created);
+        photos
+    }
+
+    /// Removes only the exact registered, non-symlink photo belonging to this store.
+    pub fn delete_photo(&self, id: u64) -> io::Result<bool> {
+        let mut state = self.state.lock().map_err(lock_error)?;
+        let Some(index) = state
+            .registry
+            .photos
+            .iter()
+            .position(|entry| entry.id == id)
+        else {
+            return Ok(false);
+        };
+        let entry = state.registry.photos[index].clone();
+        if let Some(path) = validated_managed_path(&entry.photo_root, &entry.relative_path)? {
+            fs::remove_file(path)?;
+        }
+        state.registry.photos.remove(index);
+        persist_registry(&self.root, &state.registry)?;
+        Ok(true)
+    }
+
+    pub fn load_pixels(path: &Path) -> io::Result<Pixels> {
+        let image = decode_image(path)?;
+        Ok(image_to_pixels(image))
+    }
+
+    /// Decodes a bounded image and scales it to fit the requested thumbnail.
+    pub fn load_thumbnail(path: &Path, max_width: u32, max_height: u32) -> io::Result<Pixels> {
+        if max_width == 0 || max_height == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty thumbnail bounds",
+            ));
+        }
+        let image = decode_image(path)?.thumbnail(max_width, max_height);
+        Ok(image_to_pixels(image))
+    }
+
+    pub fn save_recovery<T: Serialize>(&self, payload: &T) -> io::Result<()> {
+        let record = Recovery {
+            activity: Local::now(),
+            payload,
+        };
+        let mut state = self.state.lock().map_err(lock_error)?;
+        write_json_atomic(&self.root.join("recovery.json"), &record)?;
+        self.write_marker(true)?;
+        state.recovery_available = true;
+        Ok(())
+    }
+
+    /// Recovery is offered only after an unclean prior process and on the same
+    /// local calendar day as its latest activity.
+    pub fn load_recovery<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
+        Ok(self.load_recovery_record()?.map(|record| record.payload))
+    }
+
+    /// Loads recovery contents and the local time of their latest activity.
+    pub fn load_recovery_record<T: DeserializeOwned>(&self) -> io::Result<Option<Recovery<T>>> {
+        if !self.state.lock().map_err(lock_error)?.recovery_available {
+            return Ok(None);
+        }
+        let Some(record) = read_json::<Recovery<T>>(&self.root.join("recovery.json"))? else {
+            return Ok(None);
+        };
+        if record.activity.date_naive() != Local::now().date_naive() {
+            let _ = fs::remove_file(self.root.join("recovery.json"));
+            return Ok(None);
+        }
+        Ok(Some(record))
+    }
+
+    /// Ends the session, performs at most one safe retention cleanup per day,
+    /// and removes recovery data without touching retained photos.
+    pub fn finish_session(&self) -> io::Result<()> {
+        // Record normal shutdown before optional maintenance, so a failed
+        // photo cleanup cannot offer an already-closed session for recovery.
+        let mut state = self.state.lock().map_err(lock_error)?;
+        self.write_marker(false)?;
+        {
+            state.recovery_available = false;
+            let today = Local::now().date_naive();
+            let today_key = today.format("%Y-%m-%d").to_string();
+            if state.registry.last_cleanup_day.as_deref() != Some(today_key.as_str()) {
+                let retention_days = state.settings.retention_days;
+                cleanup_expired(&mut state.registry, retention_days, today)?;
+                let previous_cleanup_day = state.registry.last_cleanup_day.replace(today_key);
+                if let Err(error) = persist_registry(&self.root, &state.registry) {
+                    state.registry.last_cleanup_day = previous_cleanup_day;
+                    return Err(error);
+                }
+            }
+        }
+        let recovery = self.root.join("recovery.json");
+        if recovery.exists() {
+            fs::remove_file(recovery)?;
+        }
+        Ok(())
+    }
+
+    fn write_marker(&self, unclean: bool) -> io::Result<()> {
+        write_json_atomic(&self.root.join("session.json"), &SessionMarker { unclean })
+    }
+
+    fn new_photo_path(
+        &self,
+        extension: &str,
+    ) -> io::Result<(u64, PathBuf, PathBuf, DateTime<Local>)> {
+        let settings = self.settings();
+        let created = Local::now();
+        let dir = settings
+            .photo_dir
+            .join(created.format("%Y-%m-%d").to_string());
+        fs::create_dir_all(&dir)?;
+        for _ in 0..16 {
+            let id = unique_id();
+            let path = dir.join(format!("{id}.{extension}"));
+            if !path.exists() {
+                return Ok((id, settings.photo_dir, path, created));
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate a unique photo name",
+        ))
+    }
+
+    fn register(
+        &self,
+        id: u64,
+        photo_root: &Path,
+        path: &Path,
+        created: DateTime<Local>,
+        width: u32,
+        height: u32,
+    ) -> io::Result<()> {
+        let mut state = self.state.lock().map_err(lock_error)?;
+        let relative_path = path
+            .strip_prefix(photo_root)
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "photo escaped storage directory",
+                )
+            })?
+            .to_owned();
+        state.registry.photos.push(ManagedPhoto {
+            id,
+            photo_root: photo_root.to_owned(),
+            relative_path,
+            created,
+            width,
+            height,
+        });
+        if let Err(err) = persist_registry(&self.root, &state.registry) {
+            state.registry.photos.pop();
+            let _ = fs::remove_file(path);
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+fn default_photo_dir() -> PathBuf {
+    let d_root = PathBuf::from(r"D:\");
+    if d_root.is_dir() && fixed_d_drive_available() {
+        return d_root.join("展台照片");
+    }
+    user_pictures_dir().join("展台照片")
+}
+
+fn validate_settings(settings: &Settings) -> io::Result<()> {
+    if !settings.photo_dir.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "photo directory must be an absolute path",
+        ));
+    }
+    if let Some((width, height)) = settings.resolution {
+        if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "resolution is outside the supported bounds",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn fixed_d_drive_available() -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    let drive: Vec<u16> = Path::new(r"D:\")
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    unsafe { GetDriveTypeW(drive.as_ptr()) == 3 }
+}
+
+#[cfg(not(windows))]
+fn fixed_d_drive_available() -> bool {
+    false
+}
+
+fn user_pictures_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Pictures")
+}
+
+fn config_dir() -> io::Result<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(path) = std::env::var_os("APPDATA") {
+        candidates.push(PathBuf::from(path).join("easicam"));
+    } else if let Some(profile) = std::env::var_os("USERPROFILE") {
+        candidates.push(PathBuf::from(profile).join("AppData/Roaming/easicam"));
+    }
+    if let Some(path) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(path).join("easicam"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("easicam-data"));
+        }
+    }
+    select_config_dir(&candidates)
+}
+
+/// Old installations may have a protected roaming directory. Use a writable
+/// per-user location, then the portable directory, without requiring elevation.
+fn select_config_dir(candidates: &[PathBuf]) -> io::Result<PathBuf> {
+    let mut failures = Vec::new();
+    for (index, root) in candidates.iter().enumerate() {
+        match writable_directory(root) {
+            Ok(()) => {
+                for prior in &candidates[..index] {
+                    migrate_readable_config(prior, root)?;
+                }
+                return Ok(root.clone());
+            }
+            Err(error) => failures.push(format!("{}：{error}", root.display())),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("没有可写的配置目录（{}）", failures.join("；")),
+    ))
+}
+
+fn writable_directory(root: &Path) -> io::Result<()> {
+    fs::create_dir_all(root)?;
+    let probe = root.join(format!(".write-check-{}.tmp", unique_id()));
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)?;
+    drop(file);
+    fs::remove_file(probe)
+}
+
+fn migrate_readable_config(from: &Path, to: &Path) -> io::Result<()> {
+    for name in [
+        "settings.json",
+        "managed-photos.json",
+        "session.json",
+        "recovery.json",
+    ] {
+        let target = to.join(name);
+        if target.exists() {
+            continue;
+        }
+        let bytes = match fs::read(from.join(name)) {
+            Ok(bytes) => bytes,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let temp = temp_path(&target);
+        fs::write(&temp, bytes)?;
+        if let Err(error) = rename_new(&temp, &target) {
+            let _ = fs::remove_file(temp);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn startup_settings(root: &Path) -> io::Result<Settings> {
+    if let Some(settings) = read_json::<Settings>(&root.join("settings.json"))? {
+        return Ok(settings);
+    }
+    let mut settings = Settings::default();
+    // A fixed D: drive is not necessarily writable by a normal user.
+    // Only choose a default photo location after checking actual write access.
+    for path in [
+        settings.photo_dir.clone(),
+        user_pictures_dir().join("展台照片"),
+        root.join("photos"),
+    ] {
+        if writable_directory(&path).is_ok() {
+            settings.photo_dir = path;
+            break;
+        }
+    }
+    Ok(settings)
+}
+
+fn bgra_to_rgba(pixels: &Pixels) -> io::Result<RgbaImage> {
+    let expected = pixels.width as usize * pixels.height as usize * 4;
+    if pixels.width == 0
+        || pixels.height == 0
+        || expected != pixels.data.len()
+        || pixels.width as u64 * pixels.height as u64 > MAX_IMAGE_PIXELS
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid BGRA frame dimensions",
+        ));
+    }
+    let mut rgba = Vec::with_capacity(expected);
+    for px in pixels.data.chunks_exact(4) {
+        rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    RgbaImage::from_raw(pixels.width, pixels.height, rgba)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid BGRA frame"))
+}
+
+fn image_to_pixels(image: DynamicImage) -> Pixels {
+    let rgba = image.to_rgba8();
+    let mut data = Vec::with_capacity(rgba.as_raw().len());
+    for px in rgba.as_raw().chunks_exact(4) {
+        data.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    Pixels {
+        data,
+        width: rgba.width(),
+        height: rgba.height(),
+    }
+}
+fn decode_image(path: &Path) -> io::Result<DynamicImage> {
+    let reader = image::ImageReader::open(path)
+        .map_err(image_error)?
+        .with_guessed_format()
+        .map_err(image_error)?;
+    let (width, height) = reader.into_dimensions().map_err(image_error)?;
+    if width == 0 || height == 0 || width as u64 * height as u64 > MAX_IMAGE_PIXELS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "image dimensions exceed storage limit",
+        ));
+    }
+    image::open(path).map_err(image_error)
+}
+
+fn cleanup_expired(
+    registry: &mut Registry,
+    retention: Option<u32>,
+    today: NaiveDate,
+) -> io::Result<()> {
+    let Some(days) = retention else {
+        return Ok(());
+    };
+    let cutoff = today - chrono::Duration::days(days as i64);
+    let photos = std::mem::take(&mut registry.photos);
+    let mut keep = Vec::with_capacity(photos.len());
+    let mut entries = photos.into_iter();
+    while let Some(entry) = entries.next() {
+        if entry.created.date_naive() < cutoff {
+            let path = match validated_managed_path(&entry.photo_root, &entry.relative_path) {
+                Ok(path) => path,
+                Err(error) => {
+                    keep.push(entry);
+                    keep.extend(entries);
+                    registry.photos = keep;
+                    return Err(error);
+                }
+            };
+            if let Some(path) = path {
+                match fs::remove_file(path) {
+                    Ok(()) => continue,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        keep.push(entry);
+                        keep.extend(entries);
+                        registry.photos = keep;
+                        return Err(err);
+                    }
+                }
+            } else {
+                continue;
+            }
+        }
+        keep.push(entry);
+    }
+    registry.photos = keep;
+    Ok(())
+}
+
+mod local_datetime {
+    use chrono::{DateTime, Local};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &DateTime<Local>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&value.to_rfc3339())
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<DateTime<Local>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        DateTime::parse_from_rfc3339(&value)
+            .map(|value| value.with_timezone(&Local))
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+fn validated_managed_path(root: &Path, relative: &Path) -> io::Result<Option<PathBuf>> {
+    let mut parts = relative.components();
+    let Some(std::path::Component::Normal(day)) = parts.next() else {
+        return Ok(None);
+    };
+    let Some(std::path::Component::Normal(file)) = parts.next() else {
+        return Ok(None);
+    };
+    if parts.next().is_some() || !day.to_string_lossy().as_ref().contains('-') {
+        return Ok(None);
+    }
+    let dir = root.join(day);
+    let path = dir.join(file);
+    if path_has_link_component(root)? {
+        return Ok(None);
+    }
+    let dir_meta = match fs::symlink_metadata(&dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let file_meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if is_link_or_reparse(&dir_meta)
+        || is_link_or_reparse(&file_meta)
+        || !dir_meta.is_dir()
+        || !file_meta.is_file()
+    {
+        return Ok(None);
+    }
+    let date = NaiveDate::parse_from_str(&day.to_string_lossy(), "%Y-%m-%d");
+    if date.is_err() {
+        return Ok(None);
+    }
+    Ok(Some(path))
+}
+
+fn path_has_link_component(path: &Path) -> io::Result<bool> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if is_link_or_reparse(&metadata) => return Ok(true),
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(windows)]
+fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0
+}
+
+#[cfg(not(windows))]
+fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
+fn persist_registry(root: &Path, registry: &Registry) -> io::Result<()> {
+    write_json_atomic(&root.join("managed-photos.json"), registry)
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("读取 {}：{e}", path.display()),
+            ));
+        }
+    };
+    if file.metadata()?.len() > MAX_RECOVERY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "storage JSON exceeds size limit",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let temp = temp_path(path);
+    let result = (|| {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer(&mut writer, value)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        writer.flush()?;
+        drop(writer);
+        atomic_replace(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result.map_err(|error: io::Error| {
+        io::Error::new(error.kind(), format!("写入 {}：{error}", path.display()))
+    })
+}
+
+fn temp_path(path: &Path) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!(".{name}.{}.tmp", unique_id()))
+}
+
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    if to.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "photo already exists",
+        ));
+    }
+    fs::rename(from, to)
+}
+
+#[cfg(windows)]
+fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)
+}
+
+fn unique_id() -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    now ^ (std::process::id() as u64).rotate_left(21)
+}
+
+fn image_error(err: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, err.to_string())
+}
+
+fn lock_error<T>(_: std::sync::PoisonError<T>) -> io::Error {
+    io::Error::new(io::ErrorKind::Other, "storage state lock poisoned")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_store() -> (Store, PathBuf) {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("easicam-storage-{unique}"));
+        let settings = Settings {
+            photo_dir: root.join("photos"),
+            ..Settings::default()
+        };
+        let store = Store::at(root.join("config"), settings)
+            .unwrap_or_else(|e| panic!("create test store at {}: {e}", root.display()));
+        (store, root)
+    }
+
+    #[test]
+    fn startup_uses_writable_fallback_when_primary_is_unusable() {
+        let (_, root) = temp_store();
+        let blocked = root.join("blocked-config");
+        fs::write(&blocked, b"not a directory").unwrap();
+        let fallback = root.join("local-config");
+        assert_eq!(
+            select_config_dir(&[blocked, fallback.clone()]).unwrap(),
+            fallback
+        );
+        let store = Store::at(
+            &fallback,
+            Settings {
+                photo_dir: root.join("photos"),
+                ..Settings::default()
+            },
+        )
+        .unwrap();
+        store.finish_session().unwrap();
+        assert_eq!(
+            fs::read_dir(&fallback)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".write-check"))
+                .count(),
+            0
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn config_fallback_preserves_photos_and_existing_destination_settings() {
+        let (old, root) = temp_store();
+        let source = root.join("original.png");
+        RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]))
+            .save(&source)
+            .unwrap();
+        let photo = old.import_photo(&source).unwrap();
+        old.save_settings(old.settings()).unwrap();
+        old.finish_session().unwrap();
+        let fallback = root.join("fallback-config");
+        fs::create_dir_all(&fallback).unwrap();
+        migrate_readable_config(&root.join("config"), &fallback).unwrap();
+        let reopened = Store::at(&fallback, startup_settings(&fallback).unwrap()).unwrap();
+        assert_eq!(reopened.list_photos(), vec![photo]);
+        let mut settings = reopened.settings();
+        settings.retention_days = None;
+        reopened.save_settings(settings).unwrap();
+        migrate_readable_config(&root.join("config"), &fallback).unwrap();
+        assert_eq!(startup_settings(&fallback).unwrap().retention_days, None);
+        assert!(root.join("config/settings.json").is_file());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pending_photo_keeps_its_original_directory_after_settings_change() {
+        let (store, root) = temp_store();
+        let (id, photo_root, path, created) = store.new_photo_path("jpg").unwrap();
+        let mut settings = store.settings();
+        settings.photo_dir = root.join("changed-photos");
+        store.save_settings(settings).unwrap();
+        fs::write(&path, b"photo").unwrap();
+        store
+            .register(id, &photo_root, &path, created, 1, 1)
+            .unwrap();
+        assert_eq!(store.list_photos()[0].path, path);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn clean_marker_prevents_stale_recovery_after_reopening() {
+        let (store, root) = temp_store();
+        store.save_recovery(&vec![1u8]).unwrap();
+        let record = store.load_recovery_record::<Vec<u8>>().unwrap().unwrap();
+        assert_eq!(record.payload, vec![1]);
+        assert_eq!(record.activity.date_naive(), Local::now().date_naive());
+        // Model a recovery file that could not be removed during clean exit.
+        store.write_marker(false).unwrap();
+        let reopened = Store::at(root.join("config"), store.settings()).unwrap();
+        assert!(reopened.load_recovery::<Vec<u8>>().unwrap().is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn thumbnail_fits_bounds_and_keeps_bgra_channels() {
+        let (store, root) = temp_store();
+        let source = root.join("thumbnail.png");
+        RgbaImage::from_pixel(20, 10, image::Rgba([10, 20, 30, 255]))
+            .save(&source)
+            .unwrap();
+        let thumb = Store::load_thumbnail(&source, 4, 4).unwrap();
+        assert_eq!((thumb.width, thumb.height), (4, 2));
+        assert_eq!(&thumb.data[..4], &[30, 20, 10, 255]);
+        drop(store);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn save_rotates_and_mirrors_complete_frame() {
+        let (store, root) = temp_store();
+        let frame = Pixels {
+            width: 2,
+            height: 1,
+            data: vec![0, 0, 255, 255, 0, 255, 0, 255],
+        };
+        let photo = store.save_photo(frame, 1, true).unwrap();
+        let pixels = Store::load_pixels(&photo.path).unwrap();
+        assert_eq!((pixels.width, pixels.height), (1, 2));
+        let top = &pixels.data[..4];
+        let bottom = &pixels.data[4..8];
+        assert!(
+            top[1] > 200 && top[2] < 40,
+            "top pixel should be green: {top:?}"
+        );
+        assert!(
+            bottom[2] > 200 && bottom[1] < 40,
+            "bottom pixel should be red: {bottom:?}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn import_is_a_managed_copy_and_recovery_is_same_day_only() {
+        let (store, root) = temp_store();
+        let source = root.join("source.png");
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(2, 3, image::Rgba([1, 2, 3, 255])))
+            .save(&source)
+            .unwrap();
+        let imported = store.import_photo(&source).unwrap();
+        assert!(source.exists());
+        assert_eq!(Store::load_pixels(&imported.path).unwrap().width, 2);
+        let original_dir = imported.path.parent().unwrap().parent().unwrap().to_owned();
+        let mut changed = store.settings();
+        changed.photo_dir = root.join("other-photos");
+        store.save_settings(changed).unwrap();
+        assert_eq!(store.list_photos()[0].path, imported.path);
+        assert_eq!(
+            imported.path.parent().unwrap().parent().unwrap(),
+            original_dir
+        );
+        store.save_recovery(&vec![1u8, 2, 3]).unwrap();
+        store.write_marker(true).unwrap();
+        assert_eq!(
+            store.load_recovery::<Vec<u8>>().unwrap(),
+            Some(vec![1, 2, 3])
+        );
+        store.finish_session().unwrap();
+        assert!(imported.path.exists());
+        assert_eq!(store.load_recovery::<Vec<u8>>().unwrap(), None);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn retention_only_deletes_registered_old_photos() {
+        let (store, root) = temp_store();
+        fs::create_dir_all(&store.settings().photo_dir).unwrap();
+        let settings = store.settings();
+        let unrelated = settings.photo_dir.join("unrelated.txt");
+        fs::write(&unrelated, b"keep").unwrap();
+        let mut registry = Registry::default();
+        let old_day = (Local::now().date_naive() - chrono::Duration::days(181))
+            .format("%Y-%m-%d")
+            .to_string();
+        let relative = PathBuf::from(old_day).join("old.jpg");
+        let old_path = settings.photo_dir.join(&relative);
+        fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+        fs::write(&old_path, b"managed").unwrap();
+        registry.photos.push(ManagedPhoto {
+            id: 1,
+            photo_root: settings.photo_dir.clone(),
+            relative_path: relative,
+            created: Local::now() - chrono::Duration::days(181),
+            width: 1,
+            height: 1,
+        });
+        cleanup_expired(&mut registry, Some(180), Local::now().date_naive()).unwrap();
+        assert!(!old_path.exists());
+        assert!(unrelated.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+}

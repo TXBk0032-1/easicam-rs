@@ -1,0 +1,11 @@
+# Build output
+/target/
+
+# Local scratch: field-test packages, crash dumps, symbols, decompiled 4419
+# references and test temp folders. Not source; kept out of version control.
+/work/
+
+# Debug symbols and binaries anywhere else
+*.pdb
+*.exe
+*.dmp

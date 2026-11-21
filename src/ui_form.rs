@@ -1,0 +1,596 @@
+//! 画面调节 and 设置 as the 4419 forms (ImageMenu / SystemSettingMenu): white
+//! panels of labelled rows with segmented buttons, steppers and drop-downs, all
+//! acting at once and staying open while the teacher adjusts.
+
+use super::*;
+use crate::canvas::Align;
+
+/// Drop-down lists of the settings form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComboId {
+    Camera,
+    Resolution,
+    Retention,
+}
+
+/// Glyphs drawn inside form buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Glyph {
+    RotateLeft,
+    RotateRight,
+    Minus,
+    Plus,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Content {
+    Text(String),
+    Glyph(Glyph),
+}
+
+pub(super) struct Control {
+    pub rect: Rect,
+    pub hit: Hit,
+    pub content: Content,
+    pub checked: bool,
+    pub enabled: bool,
+    /// Drop-down box: text on the left and a chevron.
+    pub combo: bool,
+}
+
+/// A drop-down row: its rect, command, text and whether it is the current value.
+pub(super) type Entry = (Rect, Command, String, bool);
+
+pub(super) struct Form {
+    pub rect: Rect,
+    pub title: Option<Rect>,
+    pub separator: Option<Rect>,
+    pub labels: Vec<(Rect, &'static str, bool)>,
+    pub controls: Vec<Control>,
+    /// Open drop-down: its box and entries.
+    pub dropdown: Option<(Rect, Vec<Entry>)>,
+    pub scale: f32,
+}
+
+/// One control of a row before layout, in DIPs.
+struct Spec {
+    w: f32,
+    /// Space before this control: 0 inside a segmented group, 4 between groups.
+    gap: f32,
+    hit: Hit,
+    content: Content,
+    checked: bool,
+    combo: bool,
+}
+
+struct Row {
+    label: &'static str,
+    enabled: bool,
+    controls: Vec<Spec>,
+}
+
+fn button(w: f32, gap: f32, cmd: Command, content: Content, checked: bool) -> Spec {
+    Spec {
+        w,
+        gap,
+        hit: Hit::Popup(cmd),
+        content,
+        checked,
+        combo: false,
+    }
+}
+
+fn text(s: &str) -> Content {
+    Content::Text(s.to_string())
+}
+
+fn combo(id: ComboId, value: String) -> Spec {
+    Spec {
+        w: 144.0,
+        gap: 0.0,
+        hit: Hit::Combo(id),
+        content: Content::Text(value),
+        checked: false,
+        combo: true,
+    }
+}
+
+/// Two radio buttons (72 wide each) for an on/off style choice.
+fn pair(a: (&str, Command, bool), b: (&str, Command, bool)) -> Vec<Spec> {
+    vec![
+        button(72.0, 0.0, a.1, text(a.0), a.2),
+        button(72.0, 0.0, b.1, text(b.0), b.2),
+    ]
+}
+
+fn resolution_text((w, h): (u32, u32)) -> String {
+    format!("{w} × {h}")
+}
+
+fn retention_text(enabled: bool, days: u16) -> String {
+    if enabled {
+        format!("保留 {days} 天")
+    } else {
+        "不自动清理".into()
+    }
+}
+
+const FORM_WIDTH: f32 = 276.0;
+const ROW_H: f32 = 32.0;
+const LABEL_FONT: f32 = 16.0;
+const CONTROL_FONT: f32 = 12.0;
+const LABEL_GAP: f32 = 20.0;
+const ENTRY_H: f32 = 32.0;
+
+impl Model {
+    pub(super) fn form_open(&self) -> bool {
+        matches!(self.popup, Some(Popup::Adjust | Popup::Settings))
+    }
+
+    fn adjust_rows(&self) -> Vec<Row> {
+        use Command as C;
+        let live = self.is_live && !self.compare;
+        let mut rows = vec![
+            Row {
+                label: "旋转",
+                enabled: true,
+                controls: vec![
+                    button(
+                        70.0,
+                        0.0,
+                        C::RotateLeft,
+                        Content::Glyph(Glyph::RotateLeft),
+                        false,
+                    ),
+                    button(
+                        70.0,
+                        4.0,
+                        C::RotateRight,
+                        Content::Glyph(Glyph::RotateRight),
+                        false,
+                    ),
+                ],
+            },
+            Row {
+                label: "缩放",
+                enabled: true,
+                controls: vec![
+                    button(70.0, 0.0, C::Fit, text("自适应"), false),
+                    button(35.0, 4.0, C::ZoomOut, Content::Glyph(Glyph::Minus), false),
+                    button(35.0, 0.0, C::ZoomIn, Content::Glyph(Glyph::Plus), false),
+                ],
+            },
+            Row {
+                label: "亮度",
+                enabled: live,
+                controls: vec![
+                    button(
+                        70.0,
+                        0.0,
+                        C::AutoBrightness,
+                        text("自动"),
+                        self.auto_brightness,
+                    ),
+                    button(
+                        35.0,
+                        4.0,
+                        C::BrightnessDown,
+                        Content::Glyph(Glyph::Minus),
+                        false,
+                    ),
+                    button(
+                        35.0,
+                        0.0,
+                        C::BrightnessUp,
+                        Content::Glyph(Glyph::Plus),
+                        false,
+                    ),
+                ],
+            },
+        ];
+        // CameraToCameraModeVisibilityConverter: only presenters have the modes.
+        if self.camera_is_seewo {
+            rows.push(Row {
+                label: "情景模式",
+                enabled: live,
+                controls: vec![
+                    button(
+                        48.0,
+                        0.0,
+                        C::ImageMode,
+                        text("图像"),
+                        self.picture == PictureKind::Image,
+                    ),
+                    button(
+                        48.0,
+                        0.0,
+                        C::TextMode,
+                        text("文本"),
+                        self.picture == PictureKind::Text,
+                    ),
+                    button(
+                        48.0,
+                        0.0,
+                        C::DynamicMode,
+                        text("动态"),
+                        self.picture == PictureKind::Dynamic,
+                    ),
+                ],
+            });
+        }
+        rows.push(Row {
+            label: "画面锁定",
+            enabled: live,
+            controls: pair(
+                ("启用", C::SetFreeze(true), self.frozen),
+                ("不启用", C::SetFreeze(false), !self.frozen),
+            ),
+        });
+        rows.push(Row {
+            label: "画面镜像",
+            enabled: true,
+            controls: pair(
+                ("启用", C::SetMirror(true), self.mirrored),
+                ("不启用", C::SetMirror(false), !self.mirrored),
+            ),
+        });
+        rows
+    }
+
+    fn settings_rows(&self) -> Vec<Row> {
+        use Command as C;
+        let camera = self
+            .current_camera
+            .and_then(|i| self.cameras.get(i))
+            .cloned()
+            .unwrap_or_else(|| "未检测到设备".into());
+        let resolution = self
+            .current_resolution
+            .map(resolution_text)
+            .unwrap_or_else(|| "未检测到设备".into());
+        let open = self.current_camera.is_some() && self.is_live;
+        vec![
+            Row {
+                label: "信号源",
+                enabled: !self.cameras.is_empty(),
+                controls: vec![combo(ComboId::Camera, camera)],
+            },
+            Row {
+                label: "对焦",
+                enabled: open,
+                controls: pair(
+                    ("锁定", C::FocusLock, !self.focus_auto),
+                    ("自动", C::FocusAuto, self.focus_auto),
+                ),
+            },
+            Row {
+                label: "帧率",
+                enabled: open,
+                controls: pair(
+                    (
+                        "低",
+                        C::SetHighFrameRate(false),
+                        !self.prefer_high_frame_rate,
+                    ),
+                    ("高", C::SetHighFrameRate(true), self.prefer_high_frame_rate),
+                ),
+            },
+            Row {
+                label: "分辨率",
+                enabled: open && !self.resolutions.is_empty(),
+                controls: vec![combo(ComboId::Resolution, resolution)],
+            },
+            // Not in 4419's menu: the rewrite's own photo storage settings.
+            Row {
+                label: "照片位置",
+                enabled: true,
+                controls: vec![
+                    button(70.0, 0.0, C::OpenPhotoFolder, text("打开"), false),
+                    button(70.0, 4.0, C::ChangePhotoFolder, text("更改"), false),
+                ],
+            },
+            Row {
+                label: "自动清理",
+                enabled: true,
+                controls: vec![combo(
+                    ComboId::Retention,
+                    retention_text(self.retention_enabled, self.retention_days),
+                )],
+            },
+        ]
+    }
+
+    fn combo_entries(&self, id: ComboId) -> Vec<(Command, String, bool)> {
+        match id {
+            ComboId::Camera => self
+                .cameras
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    (
+                        Command::SelectCamera(i),
+                        name.clone(),
+                        self.current_camera == Some(i),
+                    )
+                })
+                .collect(),
+            ComboId::Resolution => self
+                .resolutions
+                .iter()
+                .map(|&size| {
+                    (
+                        Command::SetResolution(size.0, size.1),
+                        resolution_text(size),
+                        self.current_resolution == Some(size),
+                    )
+                })
+                .collect(),
+            ComboId::Retention => {
+                let mut entries = vec![(
+                    Command::RetentionOff,
+                    retention_text(false, 0),
+                    !self.retention_enabled,
+                )];
+                entries.extend([30, 90, 180, 365].map(|days| {
+                    (
+                        Command::SetRetention(days),
+                        retention_text(true, days),
+                        self.retention_enabled && self.retention_days == days,
+                    )
+                }));
+                entries
+            }
+        }
+    }
+
+    /// The form for `popup`, opening above `anchor` (the toolbar button).
+    pub(super) fn form_layout(&self, popup: Popup, anchor: Rect, bottom: f32) -> Form {
+        let (window_w, window_h) = self.size;
+        let dpi = self.metrics.radius / Metrics::BASE.radius;
+        let settings = popup == Popup::Settings;
+        let rows = if settings {
+            self.settings_rows()
+        } else {
+            self.adjust_rows()
+        };
+        // ImageMenu rows: Margin 0 11 inside a 20 px grid margin. SystemSettingMenu:
+        // a 42 px title row, a separator, then rows with Margin 0 10.
+        let (row_gap, top_pad, header) = if settings {
+            (20.0, 10.0, 42.0)
+        } else {
+            (22.0, 9.0, 0.0)
+        };
+        let units_h = header + 2.0 * top_pad + rows.len() as f32 * (ROW_H + row_gap);
+        // ThisControl grows on UHD windows; its Viewbox also shrinks the whole form
+        // uniformly when the window has no room for it.
+        let margin = self.metrics.side_margin;
+        let k = (dpi * if window_w / dpi >= 3000.0 { 1.25 } else { 1.0 })
+            .min((bottom - margin) / units_h)
+            .min((window_w - 2.0 * margin) / FORM_WIDTH)
+            .max(0.1);
+        let w = FORM_WIDTH * k;
+        let h = units_h * k;
+        let x = (anchor.x + anchor.w / 2.0 - w / 2.0).clamp(
+            self.metrics.side_margin,
+            (window_w - w - self.metrics.side_margin).max(0.0),
+        );
+        let rect = Rect::new(x, (bottom - h).max(0.0), w, h);
+
+        let label_w = |label: &str| label.chars().count() as f32 * LABEL_FONT;
+        let row_w = |row: &Row| {
+            label_w(row.label) + LABEL_GAP + row.controls.iter().map(|c| c.w + c.gap).sum::<f32>()
+        };
+        let grid_w = rows.iter().map(row_w).fold(0.0, f32::max) * k;
+        let grid_right = rect.x + (w + grid_w) / 2.0;
+
+        let mut form = Form {
+            rect,
+            title: settings
+                .then(|| Rect::new(rect.x + 18.0 * k, rect.y, 2.0 * LABEL_FONT * k, 42.0 * k)),
+            separator: settings.then(|| Rect::new(rect.x, rect.y + 42.0 * k, w, 0.0)),
+            labels: Vec::new(),
+            controls: Vec::new(),
+            dropdown: None,
+            scale: k,
+        };
+        let mut y = rect.y + (header + top_pad + row_gap / 2.0) * k;
+        for row in rows {
+            let controls_w: f32 = row.controls.iter().map(|c| c.w + c.gap).sum::<f32>() * k;
+            let mut cx = grid_right - controls_w;
+            let lw = label_w(row.label) * k;
+            form.labels.push((
+                Rect::new(cx - LABEL_GAP * k - lw, y, lw, ROW_H * k),
+                row.label,
+                row.enabled,
+            ));
+            for spec in row.controls {
+                cx += spec.gap * k;
+                let r = Rect::new(cx, y, spec.w * k, ROW_H * k);
+                cx += spec.w * k;
+                if let (Hit::Combo(id), true) = (spec.hit, row.enabled)
+                    && self.combo_open == Some(id)
+                {
+                    let entries = self.combo_entries(id);
+                    let list_h = entries.len() as f32 * ENTRY_H * k;
+                    // Below the box when it fits, otherwise above it.
+                    let below = r.bottom() + 2.0 * k;
+                    let top = if below + list_h <= window_h {
+                        below
+                    } else {
+                        (r.y - 2.0 * k - list_h).max(0.0)
+                    };
+                    let list = Rect::new(r.x, top, r.w, list_h);
+                    let rows = entries
+                        .into_iter()
+                        .enumerate()
+                        .map(|(n, (cmd, label, selected))| {
+                            let er = Rect::new(r.x, top + n as f32 * ENTRY_H * k, r.w, ENTRY_H * k);
+                            (er, cmd, label, selected)
+                        })
+                        .collect();
+                    form.dropdown = Some((list, rows));
+                }
+                form.controls.push(Control {
+                    rect: r,
+                    hit: spec.hit,
+                    content: spec.content,
+                    checked: spec.checked,
+                    enabled: row.enabled,
+                    combo: spec.combo,
+                });
+            }
+            y += (ROW_H + row_gap) * k;
+        }
+        form
+    }
+
+    pub(super) fn form_hit(form: &Form, x: f32, y: f32) -> Option<Hit> {
+        if let Some((list, entries)) = &form.dropdown {
+            if let Some((_, cmd, ..)) = entries.iter().find(|e| e.0.contains(x, y)) {
+                return Some(Hit::Popup(*cmd));
+            }
+            if list.contains(x, y) {
+                return Some(Hit::Absorb);
+            }
+        }
+        if let Some(control) = form.controls.iter().find(|c| c.rect.contains(x, y)) {
+            // A checked radio button ignores clicks (IsHitTestVisible = !IsChecked).
+            return Some(if control.enabled && !(control.checked && !control.combo) {
+                control.hit
+            } else {
+                Hit::Absorb
+            });
+        }
+        form.rect.contains(x, y).then_some(Hit::Absorb)
+    }
+
+    pub(super) fn draw_form(&self, c: &mut dyn Canvas, form: &Form) {
+        let k = form.scale;
+        let r = form.rect;
+        c.fill_round_rect(r.inflate(k), 6.0 * k, Color(0x1F000000));
+        c.fill_round_rect(r, 5.0 * k, theme::FORM_BG);
+        if let Some(t) = form.title {
+            c.text_in("设置", t, LABEL_FONT * k, theme::LABEL, Align::Left);
+        }
+        if let Some(s) = form.separator {
+            c.polyline(&[(s.x, s.y), (s.right(), s.y)], theme::FORM_SEPARATOR, k);
+        }
+        for &(lr, label, enabled) in &form.labels {
+            let color = if enabled {
+                theme::LABEL
+            } else {
+                faded(theme::LABEL)
+            };
+            c.text_in(label, lr, LABEL_FONT * k, color, Align::Right);
+        }
+        for control in &form.controls {
+            self.draw_control(c, control, k);
+        }
+        if let Some((list, entries)) = &form.dropdown {
+            c.fill_round_rect(list.inflate(k), 3.0 * k, theme::FORM_BORDER);
+            c.fill_round_rect(*list, 2.0 * k, theme::FORM_BG);
+            for (er, cmd, label, selected) in entries {
+                if self.hover == Some(Hit::Popup(*cmd)) {
+                    c.fill_round_rect(*er, 0.0, theme::FORM_HOVER);
+                }
+                let color = if *selected {
+                    theme::ACCENT
+                } else {
+                    theme::LABEL
+                };
+                let tr = Rect::new(er.x + 10.0 * k, er.y, er.w - 20.0 * k, er.h);
+                c.text_in(label, tr, CONTROL_FONT * k, color, Align::Left);
+            }
+        }
+    }
+
+    fn draw_control(&self, c: &mut dyn Canvas, control: &Control, k: f32) {
+        let r = control.rect;
+        let (bg, border, fg) = if control.checked && !control.combo {
+            (theme::ACCENT, theme::ACCENT, theme::CHECKED)
+        } else if !control.enabled {
+            (
+                theme::FORM_DISABLED,
+                theme::FORM_BORDER,
+                faded(theme::LABEL),
+            )
+        } else if self.pressed == Some(control.hit) {
+            (theme::FORM_PRESSED, theme::FORM_BORDER, theme::LABEL)
+        } else if self.hover == Some(control.hit) {
+            (theme::FORM_HOVER, theme::FORM_BORDER, theme::LABEL)
+        } else {
+            (theme::FORM_BG, theme::FORM_BORDER, theme::LABEL)
+        };
+        c.fill_round_rect(r, 2.0 * k, border);
+        c.fill_round_rect(r.inflate(-k), 1.5 * k, bg);
+        match &control.content {
+            Content::Text(s) if control.combo => {
+                let tr = Rect::new(r.x + 8.0 * k, r.y, r.w - 32.0 * k, r.h);
+                c.text_in(s, tr, CONTROL_FONT * k, fg, Align::Left);
+                let size = 16.0 * k;
+                Icon::ChevronDown.draw(
+                    c,
+                    Rect::new(
+                        r.right() - 8.0 * k - size,
+                        r.y + (r.h - size) / 2.0,
+                        size,
+                        size,
+                    ),
+                    fg,
+                    bg,
+                    k,
+                );
+            }
+            Content::Text(s) => c.text(s, r, CONTROL_FONT * k, fg),
+            Content::Glyph(g) => draw_glyph(c, *g, r, fg, k),
+        }
+    }
+}
+
+fn faded(c: Color) -> Color {
+    Color(((c.a() as u32) / 2) << 24 | (c.0 & 0xFF_FFFF))
+}
+
+/// Image.Adjust.* drawn as strokes: rotate arrows, minus and plus.
+fn draw_glyph(c: &mut dyn Canvas, glyph: Glyph, r: Rect, color: Color, k: f32) {
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let stroke = 1.6 * k;
+    match glyph {
+        Glyph::Minus | Glyph::Plus => {
+            let half = 6.0 * k;
+            c.polyline(&[(cx - half, cy), (cx + half, cy)], color, stroke);
+            if glyph == Glyph::Plus {
+                c.polyline(&[(cx, cy - half), (cx, cy + half)], color, stroke);
+            }
+        }
+        Glyph::RotateLeft | Glyph::RotateRight => {
+            // A 270° arc open at the top, arrowhead at the open end.
+            let radius = 7.0 * k;
+            let dir = if glyph == Glyph::RotateLeft {
+                1.0
+            } else {
+                -1.0
+            };
+            let start = -std::f32::consts::FRAC_PI_2 + dir * 0.45;
+            let sweep = dir * 1.6 * std::f32::consts::PI;
+            let pts: Vec<_> = (0..=24)
+                .map(|i| {
+                    let a = start + sweep * i as f32 / 24.0;
+                    (cx + radius * a.cos(), cy + radius * a.sin())
+                })
+                .collect();
+            c.polyline(&pts, color, stroke);
+            let (ex, ey) = pts[0];
+            let head = 4.0 * k;
+            c.polyline(
+                &[
+                    (ex - dir * head, ey - head * 0.9),
+                    (ex, ey),
+                    (ex - dir * head * 1.1, ey + head * 0.6),
+                ],
+                color,
+                stroke,
+            );
+        }
+    }
+}
