@@ -64,6 +64,14 @@ const WM_APP_KEYS: u32 = WM_APP + 7;
 const UI_TIMER: usize = 1;
 const TOAST_TIMER: usize = 2;
 const PANEL_TIMER: usize = 3;
+/// One repaint after a predicted pen tip goes stale, so an overshoot never stays.
+const TIP_TIMER: usize = 4;
+/// Pen prediction: one 60 Hz frame ahead, from the speed over the last 40 ms,
+/// at most 48 DIP, and none once the pen has not moved for 30 ms.
+const PREDICT_AHEAD: Duration = Duration::from_millis(16);
+const PREDICT_WINDOW: Duration = Duration::from_millis(40);
+const PREDICT_STALE: Duration = Duration::from_millis(30);
+const PREDICT_MAX: f32 = 48.0;
 
 /// Interface class of Media Foundation video capture devices.
 const KSCATEGORY_VIDEO_CAMERA: GUID = GUID::from_u128(0xe5323777_f976_4f5b_9b55_b94699c46e44);
@@ -345,6 +353,9 @@ struct Ui {
     contacts: BTreeMap<u32, Contact>,
     drag: Option<(u64, Area, bool)>,
     pinch: Option<(f32, f32, Point)>,
+    /// Recent window positions of the pen stroke being drawn, for predicting
+    /// where its tip is by the time the frame shows.
+    tip_samples: std::collections::VecDeque<(Instant, Point)>,
     /// A camera frame arrived since the last render and must be uploaded.
     upload: bool,
     dirty: bool,
@@ -454,6 +465,7 @@ fn ui_main(
             contacts: BTreeMap::new(),
             drag: None,
             pinch: None,
+            tip_samples: std::collections::VecDeque::new(),
             upload: false,
             dirty: false,
             last_snapshot: Instant::now(),
@@ -765,6 +777,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         ui.invalidate(hwnd);
                     } else if wp.0 == PANEL_TIMER {
                         ui.panel_animation_tick(hwnd);
+                    } else if wp.0 == TIP_TIMER {
+                        let _ = KillTimer(Some(hwnd), TIP_TIMER);
+                        ui.invalidate(hwnd);
                     } else {
                         ui.tick(hwnd);
                     }
@@ -1740,11 +1755,15 @@ impl Ui {
         } else if self.contacts.len() == 1 {
             let (q, scale) = self.current_image_point(p);
             match self.model.mode {
-                Mode::Pen => self.session.current_mut().pen_begin(
-                    q,
-                    self.model.pen_color,
-                    self.model.pen_stroke_px() / scale,
-                ),
+                Mode::Pen => {
+                    self.tip_samples.clear();
+                    self.note_tip(p);
+                    self.session.current_mut().pen_begin(
+                        q,
+                        self.model.pen_color,
+                        self.model.pen_stroke_px() / scale,
+                    )
+                }
                 Mode::Eraser => {
                     self.session.current_mut().erase_at(q, 18.0 / scale);
                 }
@@ -1798,7 +1817,10 @@ impl Ui {
             } else {
                 let (q, scale) = self.current_image_point(p);
                 match self.model.mode {
-                    Mode::Pen => self.session.current_mut().pen_append(q),
+                    Mode::Pen => {
+                        self.note_tip(p);
+                        self.session.current_mut().pen_append(q);
+                    }
                     Mode::Eraser => {
                         self.session.current_mut().erase_at(q, 18.0 / scale);
                     }
@@ -1827,6 +1849,7 @@ impl Ui {
         } else if self.pinch.is_none() {
             self.session.current_mut().pen_end();
         }
+        self.tip_samples.clear();
         self.animate(hwnd);
         if self.contacts.len() < 2 {
             self.pinch = None;
@@ -1870,6 +1893,17 @@ impl Ui {
         if !self.visible {
             return;
         }
+        let tip = self.predicted_tip();
+        if tip.is_some() {
+            unsafe {
+                SetTimer(
+                    Some(hwnd),
+                    TIP_TIMER,
+                    PREDICT_STALE.as_millis() as u32 + 5,
+                    None,
+                );
+            }
+        }
         let Renderer::D2d(r) = &mut self.renderer else {
             self.invalidate(hwnd);
             return;
@@ -1885,6 +1919,7 @@ impl Ui {
                 self.drag,
                 self.contacts.values().next().map(|contact| contact.point),
                 self.countdown,
+                tip,
             )
         } {
             crate::diagnostic!("render failed: {e}");
@@ -1895,6 +1930,22 @@ impl Ui {
     fn wait_frame(&mut self) {
         if let (true, Renderer::D2d(r)) = (self.visible, &mut self.renderer) {
             r.wait_ready();
+        }
+    }
+    /// Where the pen tip will be about one frame from now, by its recent speed.
+    fn predicted_tip(&self) -> Option<Point> {
+        let max = PREDICT_MAX * self.model.metrics.radius / crate::theme::Metrics::BASE.radius;
+        predict_tip(&self.tip_samples, Instant::now(), max)
+    }
+    fn note_tip(&mut self, p: Point) {
+        let now = Instant::now();
+        self.tip_samples.push_back((now, p));
+        while self
+            .tip_samples
+            .front()
+            .is_some_and(|(t, _)| now.duration_since(*t) > PREDICT_WINDOW * 2)
+        {
+            self.tip_samples.pop_front();
         }
     }
     fn paint(&mut self, hwnd: HWND, hdc: HDC) {
@@ -2213,6 +2264,7 @@ impl D2d {
         drag: Option<(u64, Area, bool)>,
         drag_point: Option<Point>,
         countdown: Option<(Instant, u8)>,
+        tip: Option<Point>,
     ) -> Result<()> {
         unsafe {
             if let Some(f) = live {
@@ -2285,7 +2337,8 @@ impl D2d {
                         write: &self.write,
                         formats: &mut self.formats,
                     };
-                    draw_ink(&mut c, i, r, *w as f32, *h as f32);
+                    let tip = tip.filter(|_| i.id == session.current().id);
+                    draw_ink(&mut c, i, r, *w as f32, *h as f32, tip);
                 } else {
                     let mut c = D2dCanvas {
                         ctx: &self.ctx,
@@ -2524,7 +2577,9 @@ fn pump_input(hwnd: HWND) {
     }
 }
 
-fn draw_ink(c: &mut dyn Canvas, i: &Instance, r: Rect, w: f32, h: f32) {
+/// Strokes of one picture. `tip` extends the stroke being drawn to where the
+/// pen is predicted to be (window coordinates); it is never stored.
+fn draw_ink(c: &mut dyn Canvas, i: &Instance, r: Rect, w: f32, h: f32, tip: Option<Point>) {
     let t = &i.transform;
     let (rw, rh) = if t.quarter_turns % 2 == 0 {
         (w, h)
@@ -2532,8 +2587,9 @@ fn draw_ink(c: &mut dyn Canvas, i: &Instance, r: Rect, w: f32, h: f32) {
         (h, w)
     };
     let scale = (r.w / rw).min(r.h / rh) * t.zoom;
-    for s in i.visible_strokes() {
-        let p: Vec<_> = s
+    let last = i.visible_strokes().count().saturating_sub(1);
+    for (n, s) in i.visible_strokes().enumerate() {
+        let mut p: Vec<_> = s
             .points
             .iter()
             .map(|p| {
@@ -2541,6 +2597,9 @@ fn draw_ink(c: &mut dyn Canvas, i: &Instance, r: Rect, w: f32, h: f32) {
                 (q.x + r.x, q.y + r.y)
             })
             .collect::<Vec<_>>();
+        if let (true, true, Some(t)) = (n == last, i.drawing(), tip) {
+            p.push((t.x, t.y));
+        }
         c.stroke_path(
             &crate::canvas::smooth(&p, 3.0),
             Color(s.color),
@@ -2689,12 +2748,77 @@ unsafe fn gdi_region(hdc: HDC, frame: Option<&Frame>, i: &Instance, r: Rect, mod
                     eDy: 0.0,
                 },
             );
-            draw_ink(&mut GdiCanvas(hdc), i, r, f.width as f32, f.height as f32);
+            draw_ink(
+                &mut GdiCanvas(hdc),
+                i,
+                r,
+                f.width as f32,
+                f.height as f32,
+                None,
+            );
         } else if i.source == Source::Live {
             model.draw_live_placeholder(&mut GdiCanvas(hdc), r);
         } else {
             GdiCanvas(hdc).text("正在读取照片…", r, 20.0, Color(0xFFAAAAAA));
         }
         let _ = RestoreDC(hdc, save);
+    }
+}
+
+/// Where a pen moving like `samples` (oldest first) will be one frame after
+/// `now`: its speed over the last [`PREDICT_WINDOW`] carried [`PREDICT_AHEAD`]
+/// further, at most `max` pixels. None once the pen has stopped.
+fn predict_tip(
+    samples: &std::collections::VecDeque<(Instant, Point)>,
+    now: Instant,
+    max: f32,
+) -> Option<Point> {
+    let &(t1, p1) = samples.back()?;
+    if now.saturating_duration_since(t1) > PREDICT_STALE {
+        return None;
+    }
+    let &(t0, p0) = samples
+        .iter()
+        .find(|(t, _)| t1.duration_since(*t) <= PREDICT_WINDOW)?;
+    let dt = t1.duration_since(t0).as_secs_f32();
+    if dt < 0.008 {
+        return None;
+    }
+    let ahead = PREDICT_AHEAD.as_secs_f32() / dt;
+    let (dx, dy) = ((p1.x - p0.x) * ahead, (p1.y - p0.y) * ahead);
+    let len = (dx * dx + dy * dy).sqrt();
+    let k = if len > max { max / len } else { 1.0 };
+    Some(Point {
+        x: p1.x + dx * k,
+        y: p1.y + dy * k,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn samples(start: Instant, pts: &[(u64, f32)]) -> std::collections::VecDeque<(Instant, Point)> {
+        pts.iter()
+            .map(|&(ms, x)| (start + Duration::from_millis(ms), Point { x, y: 10.0 }))
+            .collect()
+    }
+
+    #[test]
+    fn prediction_runs_one_frame_ahead_and_stops_with_the_pen() {
+        let t = Instant::now();
+        // 1 px/ms to the right, last sample at 40 ms.
+        let s = samples(t, &[(0, 0.0), (20, 20.0), (40, 40.0)]);
+        let now = t + Duration::from_millis(41);
+        let p = predict_tip(&s, now, 100.0).unwrap();
+        assert!((p.x - 56.0).abs() < 0.5 && p.y == 10.0, "{p:?}");
+        // Capped.
+        assert!((predict_tip(&s, now, 5.0).unwrap().x - 45.0).abs() < 0.01);
+        // The pen stopped 31 ms ago: nothing ahead.
+        assert!(predict_tip(&s, t + Duration::from_millis(71), 100.0).is_none());
+        // Samples older than the window do not count; too short a span predicts nothing.
+        let s = samples(t, &[(0, 0.0), (100, 0.0), (104, 4.0)]);
+        assert!(predict_tip(&s, t + Duration::from_millis(105), 100.0).is_none());
+        assert!(predict_tip(&std::collections::VecDeque::new(), t, 100.0).is_none());
     }
 }

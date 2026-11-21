@@ -293,6 +293,10 @@ impl Instance {
         before - self.strokes.len()
     }
 
+    /// A stroke is being drawn; it is the last of [`Self::visible_strokes`].
+    pub fn drawing(&self) -> bool {
+        self.pending.is_some()
+    }
     pub fn visible_strokes(&self) -> impl Iterator<Item = &Stroke> {
         self.strokes.iter().chain(self.pending.iter())
     }
