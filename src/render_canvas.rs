@@ -41,8 +41,8 @@ impl D2dCanvas<'_> {
     }
 }
 
-impl Canvas for D2dCanvas<'_> {
-    fn fill_path(&mut self, contours: &[Vec<(f32, f32)>], color: Color) {
+impl D2dCanvas<'_> {
+    fn fill_contours(&mut self, contours: &[Vec<(f32, f32)>], color: Color, mode: D2D1_FILL_MODE) {
         let Some(brush) = self.brush(color) else {
             return;
         };
@@ -57,7 +57,7 @@ impl Canvas for D2dCanvas<'_> {
             let Ok(sink) = geometry.Open() else {
                 return;
             };
-            sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+            sink.SetFillMode(mode);
             for contour in contours.iter().filter(|contour| contour.len() >= 3) {
                 sink.BeginFigure(
                     Vector2 {
@@ -77,6 +77,15 @@ impl Canvas for D2dCanvas<'_> {
                 self.ctx.FillGeometry(&geometry, &brush, None);
             }
         }
+    }
+}
+
+impl Canvas for D2dCanvas<'_> {
+    fn fill_path(&mut self, contours: &[Vec<(f32, f32)>], color: Color) {
+        self.fill_contours(contours, color, D2D1_FILL_MODE_ALTERNATE);
+    }
+    fn fill_union(&mut self, contours: &[Vec<(f32, f32)>], color: Color) {
+        self.fill_contours(contours, color, D2D1_FILL_MODE_WINDING);
     }
     fn fill_round_rect(&mut self, r: Rect, radius: f32, c: Color) {
         if let Some(b) = self.brush(c) {
@@ -316,10 +325,10 @@ impl GdiCanvas {
         }
     }
 }
-impl Canvas for GdiCanvas {
-    fn fill_path(&mut self, contours: &[Vec<(f32, f32)>], color: Color) {
+impl GdiCanvas {
+    fn fill_contours(&mut self, contours: &[Vec<(f32, f32)>], color: Color, mode: CREATE_POLYGON_RGN_MODE) {
         self.shape(color, None, |hdc| unsafe {
-            let previous = SetPolyFillMode(hdc, ALTERNATE);
+            let previous = SetPolyFillMode(hdc, mode);
             if BeginPath(hdc).as_bool() {
                 for contour in contours.iter().filter(|contour| contour.len() >= 3) {
                     let _ = MoveToEx(
@@ -338,6 +347,15 @@ impl Canvas for GdiCanvas {
             }
             SetPolyFillMode(hdc, CREATE_POLYGON_RGN_MODE(previous));
         });
+    }
+}
+
+impl Canvas for GdiCanvas {
+    fn fill_path(&mut self, contours: &[Vec<(f32, f32)>], color: Color) {
+        self.fill_contours(contours, color, ALTERNATE);
+    }
+    fn fill_union(&mut self, contours: &[Vec<(f32, f32)>], color: Color) {
+        self.fill_contours(contours, color, WINDING);
     }
     fn fill_round_rect(&mut self, r: Rect, rad: f32, c: Color) {
         self.shape(c, None, |h| unsafe {

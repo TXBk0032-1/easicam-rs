@@ -88,6 +88,11 @@ pub trait Canvas {
     fn stroke_path(&mut self, pts: &[(f32, f32)], color: Color, width: f32) {
         self.polyline(pts, color, width);
     }
+    /// Closed contours filled as one shape by the nonzero rule, so where they
+    /// overlap is covered once: the outline of ink (see [`stroke_outline`]).
+    fn fill_union(&mut self, contours: &[Vec<(f32, f32)>], color: Color) {
+        self.fill_path(contours, color);
+    }
     /// Draw what follows at `opacity` (0..=1), composited as one layer, until the
     /// matching [`Self::pop_opacity`]. Targets without layers draw it opaque.
     fn push_opacity(&mut self, opacity: f32) {
@@ -98,16 +103,23 @@ pub trait Canvas {
 
 type Pt = (f32, f32);
 
-/// The uniform Catmull-Rom span from `p1` (t = 0) to `p2` (t = 1).
-fn catmull_rom(p0: Pt, p1: Pt, p2: Pt, p3: Pt, t: f32) -> Pt {
+/// The uniform Catmull-Rom span from `p1` (t = 0) to `p2` (t = 1), for every
+/// value of the points.
+fn catmull_rom<const N: usize>(
+    p0: [f32; N],
+    p1: [f32; N],
+    p2: [f32; N],
+    p3: [f32; N],
+    t: f32,
+) -> [f32; N] {
     let (t2, t3) = (t * t, t * t * t);
-    let f = |a: f32, b: f32, c: f32, d: f32| {
+    std::array::from_fn(|i| {
+        let (a, b, c, d) = (p0[i], p1[i], p2[i], p3[i]);
         0.5 * (2.0 * b
             + (c - a) * t
             + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
             + (3.0 * b - a - 3.0 * c + d) * t3)
-    };
-    (f(p0.0, p1.0, p2.0, p3.0), f(p0.1, p1.1, p2.1, p3.1))
+    })
 }
 
 /// A smooth curve through `pts` (uniform Catmull-Rom) as a polyline that stays
@@ -117,14 +129,31 @@ fn catmull_rom(p0: Pt, p1: Pt, p2: Pt, p3: Pt, t: f32) -> Pt {
 /// renderer pays for every point with a round join; samples closer than the
 /// tolerance to the one before are dropped for the same reason.
 pub fn smooth(pts: &[Pt], tolerance: f32) -> Vec<Pt> {
+    let pts: Vec<[f32; 2]> = pts.iter().map(|&(x, y)| [x, y]).collect();
+    smooth_n(&pts, tolerance)
+        .into_iter()
+        .map(|[x, y]| (x, y))
+        .collect()
+}
+
+/// [`smooth`] for points that carry a third value, such as the radius of ink
+/// whose width changes; the value is interpolated along the curve.
+pub fn smooth_with(pts: &[(f32, f32, f32)], tolerance: f32) -> Vec<(f32, f32, f32)> {
+    let pts: Vec<[f32; 3]> = pts.iter().map(|&(x, y, v)| [x, y, v]).collect();
+    smooth_n(&pts, tolerance)
+        .into_iter()
+        .map(|[x, y, v]| (x, y, v))
+        .collect()
+}
+
+/// [`smooth`] over points whose first two values are the position.
+fn smooth_n<const N: usize>(pts: &[[f32; N]], tolerance: f32) -> Vec<[f32; N]> {
     let tol = tolerance.max(0.01);
-    let mut kept: Vec<Pt> = Vec::with_capacity(pts.len());
-    for &p in pts {
-        if kept
-            .last()
-            .is_none_or(|q| (p.0 - q.0).powi(2) + (p.1 - q.1).powi(2) >= tol * tol)
-        {
-            kept.push(p);
+    let gap = |a: &[f32; N], b: &[f32; N]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2);
+    let mut kept: Vec<[f32; N]> = Vec::with_capacity(pts.len());
+    for p in pts {
+        if kept.last().is_none_or(|q| gap(p, q) >= tol * tol) {
+            kept.push(*p);
         }
     }
     // The stroke still ends at its last sample.
@@ -142,17 +171,19 @@ pub fn smooth(pts: &[Pt], tolerance: f32) -> Vec<Pt> {
     }
     let n = kept.len();
     // Past either end the curve continues straight on.
-    let at = |i: isize| -> Pt {
+    let ahead = |a: [f32; N], b: [f32; N]| -> [f32; N] { std::array::from_fn(|i| 2.0 * a[i] - b[i]) };
+    let at = |i: isize| -> [f32; N] {
         if i < 0 {
-            (2.0 * kept[0].0 - kept[1].0, 2.0 * kept[0].1 - kept[1].1)
+            ahead(kept[0], kept[1])
         } else if i as usize >= n {
-            let (a, b) = (kept[n - 1], kept[n - 2]);
-            (2.0 * a.0 - b.0, 2.0 * a.1 - b.1)
+            ahead(kept[n - 1], kept[n - 2])
         } else {
             kept[i as usize]
         }
     };
-    let bend = |a: Pt, b: Pt, c: Pt| (a.0 - 2.0 * b.0 + c.0).powi(2) + (a.1 - 2.0 * b.1 + c.1).powi(2);
+    let bend = |a: [f32; N], b: [f32; N], c: [f32; N]| {
+        (a[0] - 2.0 * b[0] + c[0]).powi(2) + (a[1] - 2.0 * b[1] + c[1]).powi(2)
+    };
     let mut out = Vec::with_capacity(n * 2);
     out.push(kept[0]);
     for i in 0..n - 1 {
@@ -164,8 +195,8 @@ pub fn smooth(pts: &[Pt], tolerance: f32) -> Vec<Pt> {
         );
         // The span as a cubic Bezier; by Wang's formula this many chords stay
         // within the tolerance of it.
-        let b1 = (p1.0 + (p2.0 - p0.0) / 6.0, p1.1 + (p2.1 - p0.1) / 6.0);
-        let b2 = (p2.0 - (p3.0 - p1.0) / 6.0, p2.1 - (p3.1 - p1.1) / 6.0);
+        let b1: [f32; N] = std::array::from_fn(|k| p1[k] + (p2[k] - p0[k]) / 6.0);
+        let b2: [f32; N] = std::array::from_fn(|k| p2[k] - (p3[k] - p1[k]) / 6.0);
         let m = bend(p1, b1, b2).max(bend(b1, b2, p2)).sqrt();
         let chords = ((0.75 * m / tol).sqrt().ceil() as usize).clamp(1, 32);
         for k in 1..chords {
@@ -174,6 +205,120 @@ pub fn smooth(pts: &[Pt], tolerance: f32) -> Vec<Pt> {
         out.push(p2);
     }
     out
+}
+
+/// Turns sharper than this (the cosine of 50 degrees) split an outline, so
+/// each piece's sides stay apart; round ends fill the corner.
+const SHARP_TURN: f32 = 0.643;
+
+/// The outline of ink whose width changes along it, from points with their
+/// radius: one closed contour per stretch between sharp turns, each with round
+/// ends, all turning the same way so that [`Canvas::fill_union`] fills their
+/// union. Arcs keep within `tolerance` pixels of round.
+pub fn stroke_outline(pts: &[(f32, f32, f32)], tolerance: f32) -> Vec<Vec<Pt>> {
+    let tol = tolerance.max(0.01);
+    let mut p: Vec<(f32, f32, f32)> = Vec::with_capacity(pts.len());
+    for &(x, y, r) in pts {
+        let r = r.max(0.1);
+        match p.last_mut() {
+            // A repeated point has no direction; keep the wider of the two.
+            Some(last) if (x - last.0).hypot(y - last.1) < 1e-3 => last.2 = last.2.max(r),
+            _ => p.push((x, y, r)),
+        }
+    }
+    if p.len() < 2 {
+        return p
+            .first()
+            .map(|&(x, y, r)| {
+                let mut c = Vec::new();
+                arc(&mut c, (x, y), r, (0.0, 1.0), (-1.0, 0.0), tol);
+                arc(&mut c, (x, y), r, (0.0, -1.0), (1.0, 0.0), tol);
+                c.pop();
+                vec![c]
+            })
+            .unwrap_or_default();
+    }
+    let dir: Vec<Pt> = p
+        .windows(2)
+        .map(|w| {
+            let (dx, dy) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
+            let len = dx.hypot(dy);
+            (dx / len, dy / len)
+        })
+        .collect();
+    let mut out = Vec::new();
+    let mut start = 0;
+    for i in 1..p.len() {
+        let last = i == p.len() - 1;
+        if last || dir[i - 1].0 * dir[i].0 + dir[i - 1].1 * dir[i].1 < SHARP_TURN {
+            out.push(outline_piece(&p[start..=i], &dir[start..i], tol));
+            start = i;
+        }
+    }
+    out
+}
+
+/// One stretch of [`stroke_outline`]: `dir` holds its segments' directions.
+fn outline_piece(p: &[(f32, f32, f32)], dir: &[Pt], tol: f32) -> Vec<Pt> {
+    let n = p.len();
+    // The offset direction at each point, lengthened at bends (all gentler
+    // than SHARP_TURN) so both sides keep the width.
+    let normal = |i: usize| -> Pt {
+        let (d, k) = if i == 0 {
+            (dir[0], 1.0)
+        } else if i == n - 1 {
+            (dir[n - 2], 1.0)
+        } else {
+            let (sx, sy) = (dir[i - 1].0 + dir[i].0, dir[i - 1].1 + dir[i].1);
+            let len = sx.hypot(sy);
+            let m = (sx / len, sy / len);
+            (m, 1.0 / (m.0 * dir[i].0 + m.1 * dir[i].1).max(0.8))
+        };
+        (-d.1 * k, d.0 * k)
+    };
+    let side = |i: usize, sign: f32| {
+        let (nx, ny) = normal(i);
+        let (x, y, r) = p[i];
+        (x + sign * nx * r, y + sign * ny * r)
+    };
+    let mut c = Vec::with_capacity(2 * n + 16);
+    let (first, end) = (dir[0], dir[n - 2]);
+    // Round start from the right side behind the first point to the left.
+    arc(
+        &mut c,
+        (p[0].0, p[0].1),
+        p[0].2,
+        (first.1, -first.0),
+        (-first.0, -first.1),
+        tol,
+    );
+    c.extend((1..n - 1).map(|i| side(i, 1.0)));
+    // Round end from the left side ahead of the last point to the right.
+    arc(
+        &mut c,
+        (p[n - 1].0, p[n - 1].1),
+        p[n - 1].2,
+        (-end.1, end.0),
+        end,
+        tol,
+    );
+    c.extend((1..n - 1).rev().map(|i| side(i, -1.0)));
+    c
+}
+
+/// Half a circle around `c` from `c + r * from` through `c + r * mid`, both
+/// unit vectors at right angles, to the opposite side.
+fn arc(out: &mut Vec<Pt>, c: Pt, r: f32, from: Pt, mid: Pt, tol: f32) {
+    let step = 2.0 * (1.0 - (tol / r).min(1.0)).acos();
+    let steps = ((std::f32::consts::PI / step.max(1e-3)).ceil() as usize).clamp(2, 32);
+    for k in 0..=steps {
+        let t = std::f32::consts::PI * k as f32 / steps as f32;
+        let (cos, sin) = (t.cos(), t.sin());
+        out.push((
+            c.0 + r * (from.0 * cos + mid.0 * sin),
+            c.1 + r * (from.1 * cos + mid.1 * sin),
+        ));
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +368,11 @@ impl Canvas for Recorder {
         self.ops.push(format!("text {s} {:08x}", color.0));
         self.points.extend([(r.x, r.y), (r.right(), r.bottom())]);
     }
+    fn fill_union(&mut self, contours: &[Vec<(f32, f32)>], color: Color) {
+        self.ops
+            .push(format!("fill_union {} {:08x}", contours.len(), color.0));
+        self.points.extend(contours.iter().flatten().copied());
+    }
     fn push_opacity(&mut self, opacity: f32) {
         self.ops.push(format!("push_opacity {opacity:.2}"));
     }
@@ -270,8 +420,10 @@ mod tests {
         for i in 0..pts.len() - 1 {
             let p0 = if i == 0 { ext(pts[0], pts[1]) } else { pts[i - 1] };
             let p3 = if i + 2 < pts.len() { pts[i + 2] } else { ext(pts[3], pts[2]) };
+            let a = |p: Pt| [p.0, p.1];
             for k in 0..=200 {
-                let c = catmull_rom(p0, pts[i], pts[i + 1], p3, k as f32 / 200.0);
+                let [x, y] = catmull_rom(a(p0), a(pts[i]), a(pts[i + 1]), a(p3), k as f32 / 200.0);
+                let c = (x, y);
                 let off = out
                     .windows(2)
                     .map(|w| segment_distance(c, w[0], w[1]))
@@ -308,6 +460,93 @@ mod tests {
             [(0.0, 0.0), (5.0, 0.0), (10.1, 0.0)]
         );
         assert_eq!(smooth(&dense[..3], 0.25), [(0.0, 0.0), (0.1, 0.0)]);
+    }
+
+    /// Winding number of `contours` around `p`.
+    fn winding(contours: &[Vec<Pt>], p: Pt) -> i32 {
+        let mut w = 0;
+        for c in contours {
+            for i in 0..c.len() {
+                let (a, b) = (c[i], c[(i + 1) % c.len()]);
+                let cross = (b.0 - a.0) * (p.1 - a.1) - (p.0 - a.0) * (b.1 - a.1);
+                if a.1 <= p.1 && b.1 > p.1 && cross > 0.0 {
+                    w += 1;
+                } else if a.1 > p.1 && b.1 <= p.1 && cross < 0.0 {
+                    w -= 1;
+                }
+            }
+        }
+        w
+    }
+
+    /// Distance from `p` to the stroke the outline stands for: within the
+    /// radius of some point between two samples.
+    fn inside_stroke(pts: &[(f32, f32, f32)], p: Pt) -> f32 {
+        pts.windows(2)
+            .map(|w| {
+                let (a, b) = (w[0], w[1]);
+                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                let len = dx * dx + dy * dy;
+                let t = if len == 0.0 {
+                    0.0
+                } else {
+                    (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len).clamp(0.0, 1.0)
+                };
+                let r = a.2 + (b.2 - a.2) * t;
+                (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy) - r
+            })
+            .fold(f32::MAX, f32::min)
+    }
+
+    #[test]
+    fn outline_covers_the_stroke_and_nothing_else() {
+        // A pressure stroke that thickens, turns gently, then doubles back.
+        let pts = [
+            (10.0, 50.0, 2.0),
+            (40.0, 52.0, 4.0),
+            (70.0, 60.0, 6.0),
+            (95.0, 75.0, 7.0),
+            (60.0, 80.0, 5.0),
+            (30.0, 85.0, 3.0),
+        ];
+        let outline = stroke_outline(&pts, 0.1);
+        assert_eq!(outline.len(), 2, "split at the sharp turn");
+        let mut turn = 0;
+        for y in 0..60 {
+            for x in 0..60 {
+                let p = (x as f32 * 2.0, 30.0 + y as f32 * 1.2);
+                let off = inside_stroke(&pts, p);
+                let w = winding(&outline, p);
+                // Clearly inside is covered, clearly outside is not.
+                if off < -0.6 {
+                    assert!(w != 0, "hole at {p:?}");
+                } else if off > 0.6 {
+                    assert!(w == 0, "spill at {p:?}");
+                }
+                // Every piece turns the same way, so overlaps never cancel.
+                if w != 0 {
+                    turn = if turn == 0 { w.signum() } else { turn };
+                    assert_eq!(w.signum(), turn, "{w} at {p:?}");
+                }
+            }
+        }
+        // A lone point is a disc; nothing gives nothing.
+        let dot = stroke_outline(&[(5.0, 5.0, 3.0), (5.0, 5.0, 2.0)], 0.1);
+        assert_eq!(dot.len(), 1);
+        assert!(winding(&dot, (5.0, 7.5)) != 0 && winding(&dot, (5.0, 8.5)) == 0);
+        assert!(stroke_outline(&[], 0.1).is_empty());
+    }
+
+    #[test]
+    fn smoothing_carries_the_third_value_along() {
+        let pts = [(0.0, 0.0, 1.0), (50.0, 0.0, 3.0), (50.0, 50.0, 5.0)];
+        let out = smooth_with(&pts, 0.25);
+        assert_eq!(out.first(), Some(&pts[0]));
+        assert_eq!(out.last(), Some(&pts[2]));
+        assert!(out.contains(&pts[1]));
+        // In between, the value moves between its neighbours' values.
+        assert!(out.iter().all(|p| (0.5..=5.5).contains(&p.2)));
+        assert!(out.len() > pts.len());
     }
 
     #[test]
