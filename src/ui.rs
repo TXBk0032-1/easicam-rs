@@ -542,6 +542,10 @@ impl Model {
         let Some(Hit::Item(i)) = self.pressed else {
             return false;
         };
+        // Only while the pointer is still on the button it pressed.
+        if self.hover != self.pressed {
+            return false;
+        }
         let (mode, popup) = match self.items[i].command {
             Command::Mode(Mode::Pen) => (Mode::Pen, Popup::Pen),
             Command::Mode(Mode::Eraser) => (Mode::Eraser, Popup::Eraser),
@@ -876,6 +880,8 @@ impl Model {
         self.clear_drag_start = (hit == Some(Hit::Popup(Command::Clear))).then_some(x);
         self.clear_drag_progress = 0.0;
         self.pressed = hit;
+        // Touch has no hover before the press; the press point is the hover.
+        self.hover = hit.filter(|h| *h != Hit::Absorb);
         self.pressed_at = Some(Instant::now());
         self.long_pressed = false;
         if hit.is_none() && (self.menu_open || self.popup.is_some()) {
