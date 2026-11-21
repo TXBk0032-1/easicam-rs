@@ -72,6 +72,9 @@ const TIP_TIMER: usize = 4;
 const PREDICT_AHEAD_MS: f64 = 12.0;
 const PREDICT_STALE: Duration = Duration::from_millis(12);
 const PREDICT_MAX: f32 = 12.0;
+/// How far smoothed ink may stray from its true curve, in pixels; Direct2D
+/// flattens curves to the same tolerance.
+const INK_TOLERANCE: f32 = 0.25;
 
 /// Interface class of Media Foundation video capture devices.
 const KSCATEGORY_VIDEO_CAMERA: GUID = GUID::from_u128(0xe5323777_f976_4f5b_9b55_b94699c46e44);
@@ -2614,7 +2617,7 @@ fn draw_ink(c: &mut dyn Canvas, i: &Instance, r: Rect, w: f32, h: f32, tip: Opti
             p.push((t.x, t.y));
         }
         c.stroke_path(
-            &crate::canvas::smooth(&p, 3.0),
+            &crate::canvas::smooth(&p, INK_TOLERANCE),
             Color(s.color),
             s.width * scale,
         );

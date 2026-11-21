@@ -96,33 +96,82 @@ pub trait Canvas {
     fn pop_opacity(&mut self) {}
 }
 
-/// A smooth curve through `pts` (uniform Catmull-Rom), as a polyline with a
-/// point about every `step` pixels. Ink samples arrive at the input rate, so a
+type Pt = (f32, f32);
+
+/// The uniform Catmull-Rom span from `p1` (t = 0) to `p2` (t = 1).
+fn catmull_rom(p0: Pt, p1: Pt, p2: Pt, p3: Pt, t: f32) -> Pt {
+    let (t2, t3) = (t * t, t * t * t);
+    let f = |a: f32, b: f32, c: f32, d: f32| {
+        0.5 * (2.0 * b
+            + (c - a) * t
+            + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
+            + (3.0 * b - a - 3.0 * c + d) * t3)
+    };
+    (f(p0.0, p1.0, p2.0, p3.0), f(p0.1, p1.1, p2.1, p3.1))
+}
+
+/// A smooth curve through `pts` (uniform Catmull-Rom) as a polyline that stays
+/// within `tolerance` pixels of it. Ink samples arrive at the input rate, so a
 /// fast stroke has long straight gaps that this rounds off like InkCanvas does.
-pub fn smooth(pts: &[(f32, f32)], step: f32) -> Vec<(f32, f32)> {
-    if pts.len() < 3 {
-        return pts.to_vec();
-    }
-    let step = step.max(0.5);
-    let mut out = Vec::with_capacity(pts.len() * 4);
-    out.push(pts[0]);
-    for i in 0..pts.len() - 1 {
-        let p0 = pts[i.saturating_sub(1)];
-        let (p1, p2) = (pts[i], pts[i + 1]);
-        let p3 = pts[(i + 2).min(pts.len() - 1)];
-        let len = ((p2.0 - p1.0).powi(2) + (p2.1 - p1.1).powi(2)).sqrt();
-        let n = ((len / step).ceil() as usize).clamp(1, 32);
-        for k in 1..=n {
-            let t = k as f32 / n as f32;
-            let (t2, t3) = (t * t, t * t * t);
-            let f = |a: f32, b: f32, c: f32, d: f32| {
-                0.5 * (2.0 * b
-                    + (c - a) * t
-                    + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
-                    + (3.0 * b - a - 3.0 * c + d) * t3)
-            };
-            out.push((f(p0.0, p1.0, p2.0, p3.0), f(p0.1, p1.1, p2.1, p3.1)));
+/// Bends get as many points as they need and straight runs none, because the
+/// renderer pays for every point with a round join; samples closer than the
+/// tolerance to the one before are dropped for the same reason.
+pub fn smooth(pts: &[Pt], tolerance: f32) -> Vec<Pt> {
+    let tol = tolerance.max(0.01);
+    let mut kept: Vec<Pt> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        if kept
+            .last()
+            .is_none_or(|q| (p.0 - q.0).powi(2) + (p.1 - q.1).powi(2) >= tol * tol)
+        {
+            kept.push(p);
         }
+    }
+    // The stroke still ends at its last sample.
+    if let (Some(&end), Some(&last)) = (pts.last(), kept.last())
+        && last != end
+    {
+        if kept.len() > 1 {
+            *kept.last_mut().expect("not empty") = end;
+        } else {
+            kept.push(end);
+        }
+    }
+    if kept.len() < 3 {
+        return kept;
+    }
+    let n = kept.len();
+    // Past either end the curve continues straight on.
+    let at = |i: isize| -> Pt {
+        if i < 0 {
+            (2.0 * kept[0].0 - kept[1].0, 2.0 * kept[0].1 - kept[1].1)
+        } else if i as usize >= n {
+            let (a, b) = (kept[n - 1], kept[n - 2]);
+            (2.0 * a.0 - b.0, 2.0 * a.1 - b.1)
+        } else {
+            kept[i as usize]
+        }
+    };
+    let bend = |a: Pt, b: Pt, c: Pt| (a.0 - 2.0 * b.0 + c.0).powi(2) + (a.1 - 2.0 * b.1 + c.1).powi(2);
+    let mut out = Vec::with_capacity(n * 2);
+    out.push(kept[0]);
+    for i in 0..n - 1 {
+        let (p0, p1, p2, p3) = (
+            at(i as isize - 1),
+            kept[i],
+            kept[i + 1],
+            at(i as isize + 2),
+        );
+        // The span as a cubic Bezier; by Wang's formula this many chords stay
+        // within the tolerance of it.
+        let b1 = (p1.0 + (p2.0 - p0.0) / 6.0, p1.1 + (p2.1 - p0.1) / 6.0);
+        let b2 = (p2.0 - (p3.0 - p1.0) / 6.0, p2.1 - (p3.1 - p1.1) / 6.0);
+        let m = bend(p1, b1, b2).max(bend(b1, b2, p2)).sqrt();
+        let chords = ((0.75 * m / tol).sqrt().ceil() as usize).clamp(1, 32);
+        for k in 1..chords {
+            out.push(catmull_rom(p0, p1, p2, p3, k as f32 / chords as f32));
+        }
+        out.push(p2);
     }
     out
 }
@@ -193,28 +242,72 @@ mod tests {
         assert_eq!(Color(0x80FFFFFF).over(Color(0xFF000000)), Color(0xFF808080));
     }
 
+    fn segment_distance(p: Pt, a: Pt, b: Pt) -> f32 {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = dx * dx + dy * dy;
+        let t = if len == 0.0 {
+            0.0
+        } else {
+            (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len).clamp(0.0, 1.0)
+        };
+        (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
+    }
+
     #[test]
-    fn smooth_passes_through_samples_and_fills_gaps() {
+    fn smooth_passes_through_samples_within_tolerance() {
         let pts = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)];
-        let out = smooth(&pts, 4.0);
+        let out = smooth(&pts, 0.25);
         // Every sample is still on the curve, in order.
         let mut from = 0;
         for p in pts {
-            let at = out[from..]
+            from += out[from..]
                 .iter()
-                .position(|q| (q.0 - p.0).abs() < 1e-3 && (q.1 - p.1).abs() < 1e-3)
+                .position(|q| *q == p)
                 .expect("sample kept");
-            from += at;
         }
-        // No gap is longer than about the step, and corners are rounded off.
-        let longest = out
-            .windows(2)
-            .map(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt())
-            .fold(0.0, f32::max);
-        assert!(longest < 6.0, "{longest}");
+        // The polyline keeps to the curve it stands for, whose corners round off.
+        let ext = |a: Pt, b: Pt| (2.0 * a.0 - b.0, 2.0 * a.1 - b.1);
+        for i in 0..pts.len() - 1 {
+            let p0 = if i == 0 { ext(pts[0], pts[1]) } else { pts[i - 1] };
+            let p3 = if i + 2 < pts.len() { pts[i + 2] } else { ext(pts[3], pts[2]) };
+            for k in 0..=200 {
+                let c = catmull_rom(p0, pts[i], pts[i + 1], p3, k as f32 / 200.0);
+                let off = out
+                    .windows(2)
+                    .map(|w| segment_distance(c, w[0], w[1]))
+                    .fold(f32::MAX, f32::min);
+                assert!(off <= 0.26, "{off} at span {i}");
+            }
+        }
         assert!(out.iter().any(|p| p.0 > 100.5), "the corner bulges out");
+        assert!(out.len() < 80, "{}", out.len());
         // Too few points to curve: unchanged.
-        assert_eq!(smooth(&pts[..2], 4.0), pts[..2].to_vec());
+        assert_eq!(smooth(&pts[..2], 0.25), pts[..2].to_vec());
+    }
+
+    #[test]
+    fn smooth_leaves_straight_runs_alone_and_merges_close_samples() {
+        let line: Vec<Pt> = (0..20).map(|k| (k as f32 * 6.0, k as f32 * 3.0)).collect();
+        let out = smooth(&line, 0.25);
+        assert_eq!(out.len(), line.len());
+        for (a, b) in out.iter().zip(&line) {
+            assert!((a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3);
+        }
+        // Repeats and jitter below the tolerance go; the last sample stays.
+        let dense = [
+            (0.0, 0.0),
+            (0.0, 0.0),
+            (0.1, 0.0),
+            (5.0, 0.0),
+            (5.1, 0.05),
+            (10.0, 0.0),
+            (10.1, 0.0),
+        ];
+        assert_eq!(
+            smooth(&dense, 0.25),
+            [(0.0, 0.0), (5.0, 0.0), (10.1, 0.0)]
+        );
+        assert_eq!(smooth(&dense[..3], 0.25), [(0.0, 0.0), (0.1, 0.0)]);
     }
 
     #[test]
