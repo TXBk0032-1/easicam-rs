@@ -83,6 +83,12 @@ pub trait Canvas {
         let _ = align;
         self.text(s, r, size, color);
     }
+    /// Draw what follows at `opacity` (0..=1), composited as one layer, until the
+    /// matching [`Self::pop_opacity`]. Targets without layers draw it opaque.
+    fn push_opacity(&mut self, opacity: f32) {
+        let _ = opacity;
+    }
+    fn pop_opacity(&mut self) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +137,12 @@ impl Canvas for Recorder {
     fn text(&mut self, s: &str, r: Rect, _size: f32, color: Color) {
         self.ops.push(format!("text {s} {:08x}", color.0));
         self.points.extend([(r.x, r.y), (r.right(), r.bottom())]);
+    }
+    fn push_opacity(&mut self, opacity: f32) {
+        self.ops.push(format!("push_opacity {opacity:.2}"));
+    }
+    fn pop_opacity(&mut self) {
+        self.ops.push("pop_opacity".into());
     }
 }
 

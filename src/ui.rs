@@ -28,6 +28,8 @@ mod palette;
 use palette::Palette;
 
 const PANEL_TRANSITION_DURATION: Duration = Duration::from_millis(220);
+/// WPF Popup PopupAnimation="Fade": opacity 0 -> 1 over 150 ms on open.
+const POPUP_FADE: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -373,6 +375,8 @@ pub struct Model {
     palette_pos: Option<(f32, f32)>,
     /// Pointer offset inside the 色板 while its title row is dragged.
     palette_drag: Option<(f32, f32)>,
+    /// When the menu or popup now showing opened, for its fade-in.
+    overlay_opened: Option<Instant>,
     toast: Option<String>,
     size: (f32, f32),
     clear_drag_start: Option<f32>,
@@ -435,6 +439,7 @@ impl Model {
             pen_width: palette::PEN_WIDTHS[0],
             palette_pos: None,
             palette_drag: None,
+            overlay_opened: None,
             is_live: true,
             fullscreen: false,
             add_enabled: true,
@@ -589,10 +594,25 @@ impl Model {
     /// closed 色板 forgets where it was dragged (WPF re-places a reopened popup).
     fn note_overlay(&mut self, before: (bool, Option<Popup>)) {
         let (menu, popup) = self.overlay_key();
+        if (menu && !before.0) || (popup.is_some() && popup != before.1) {
+            self.overlay_opened = Some(Instant::now());
+        }
         if popup != Some(Popup::Pen) {
             self.palette_pos = None;
             self.palette_drag = None;
         }
+    }
+
+    /// Whether a menu or popup is still fading in.
+    pub fn popup_fade_active(&self) -> bool {
+        self.overlay_opened
+            .is_some_and(|at| at.elapsed() < POPUP_FADE)
+    }
+
+    fn popup_opacity(&self) -> f32 {
+        self.overlay_opened.map_or(1.0, |at| {
+            (at.elapsed().as_secs_f32() / POPUP_FADE.as_secs_f32()).min(1.0)
+        })
     }
 
     /// Pen stroke width in window pixels.
@@ -1814,6 +1834,14 @@ impl Model {
         let (w, _) = self.size;
         let l = self.layout();
 
+        // ContentPopup / ColorPopup fade in, drawn as one layer.
+        let opacity = self.popup_opacity();
+        let fading = opacity < 1.0
+            && (l.menu.is_some() || l.form.is_some() || l.popup.is_some() || l.palette.is_some());
+        if fading {
+            c.push_opacity(opacity);
+        }
+
         if let Some((rect, entries)) = &l.menu {
             panel(c, *rect, &m);
             for &(cmd, label, icon, r) in entries {
@@ -1850,6 +1878,9 @@ impl Model {
                     );
                 }
             }
+        }
+        if fading {
+            c.pop_opacity();
         }
 
         if let Some(t) = &self.toast {
@@ -3278,4 +3309,46 @@ mod tests {
         assert_eq!(m.layout().palette.unwrap().rect, p.rect);
     }
 
+    #[test]
+    fn opened_popups_fade_in() {
+        let mut m = model();
+        assert!(!m.popup_fade_active());
+        click_item(&mut m, "menu");
+        assert!(m.popup_fade_active());
+        let mut rec = Recorder::default();
+        m.draw_top(&mut rec);
+        let push = rec.ops.iter().position(|o| o.starts_with("push_opacity"));
+        let pop = rec.ops.iter().position(|o| o == "pop_opacity");
+        assert!(
+            push.is_some_and(|a| pop.is_some_and(|b| a < b)),
+            "{:?}",
+            rec.ops
+        );
+        // Half way through the fade the layer is half opaque.
+        m.overlay_opened = Some(Instant::now() - POPUP_FADE / 2);
+        assert!((m.popup_opacity() - 0.5).abs() < 0.1);
+        // Done: drawn directly.
+        m.overlay_opened = Some(Instant::now() - POPUP_FADE);
+        assert!(!m.popup_fade_active());
+        let mut rec = Recorder::default();
+        m.draw_top(&mut rec);
+        assert!(!rec.ops.iter().any(|o| o.contains("opacity")));
+        // Closing does not fade; opening another popup fades again.
+        click_item(&mut m, "menu");
+        assert!(!m.menu_open);
+        click_item(&mut m, "settings");
+        assert!(m.popup_fade_active());
+        // Choices inside an open form do not restart it.
+        m.overlay_opened = Some(Instant::now() - POPUP_FADE);
+        let form = m.layout().form.unwrap();
+        click(&mut m, (form.rect.x + 2.0, form.rect.y + 2.0));
+        assert!(!m.popup_fade_active());
+        // A long press that opens the 色板 fades it in too.
+        let mut m = model();
+        let pen = center_of(&m, "pen");
+        m.pointer_down(pen.0, pen.1);
+        m.pressed_at = Some(Instant::now() - LONG_PRESS);
+        assert!(m.long_press_tick());
+        assert!(m.popup_fade_active());
+    }
 }

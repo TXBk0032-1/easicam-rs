@@ -202,6 +202,26 @@ impl Canvas for D2dCanvas<'_> {
             }
         }
     }
+    fn push_opacity(&mut self, opacity: f32) {
+        let params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: D2D_RECT_F {
+                left: -f32::MAX,
+                top: -f32::MAX,
+                right: f32::MAX,
+                bottom: f32::MAX,
+            },
+            geometricMask: std::mem::ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: windows_numerics::Matrix3x2::identity(),
+            opacity: opacity.clamp(0.0, 1.0),
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        unsafe { self.ctx.PushLayer(&params, None::<&ID2D1Layer>) }
+    }
+    fn pop_opacity(&mut self) {
+        unsafe { self.ctx.PopLayer() }
+    }
 }
 
 pub struct GdiCanvas(pub HDC);

@@ -1175,6 +1175,7 @@ impl Ui {
         // Modal Win32 dialogs can consume a posted completion while Ui is borrowed.
         self.work_results(hwnd);
         if self.model.long_press_tick() {
+            self.animate(hwnd);
             self.invalidate(hwnd);
         }
         let light_on = self.shared.light.is_on();
@@ -1224,9 +1225,13 @@ impl Ui {
             }
         }
     }
-    /// Run the 16 ms animation timer while the sidebar moves or a thumbnail flashes.
+    /// Run the 16 ms animation timer while the sidebar moves, a thumbnail flashes
+    /// or a popup fades in.
     fn animate(&mut self, hwnd: HWND) {
-        if self.model.panel_transition_active() || self.model.emphasis_active() {
+        if self.model.panel_transition_active()
+            || self.model.emphasis_active()
+            || self.model.popup_fade_active()
+        {
             unsafe {
                 SetTimer(Some(hwnd), PANEL_TIMER, 16, None);
             }
@@ -1238,7 +1243,7 @@ impl Ui {
             self.ensure_images();
         }
         let flashing = self.model.emphasis_active();
-        if !self.model.panel_transition_active() && !flashing {
+        if !self.model.panel_transition_active() && !flashing && !self.model.popup_fade_active() {
             unsafe {
                 let _ = KillTimer(Some(hwnd), PANEL_TIMER);
             }
