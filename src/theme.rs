@@ -17,6 +17,8 @@ pub const LABEL: Color = Color(0xFF666666);
 pub const DISABLED: Color = Color(0x4C2B2D33);
 pub const ACCENT: Color = Color(0xFF0096E0);
 pub const ACCENT_BG: Color = ACCENT;
+/// Swipe-to-clear progress behind the eraser popup's content.
+pub const CLEAR_PROGRESS: Color = Color(0x660096E0);
 pub const CHECKED: Color = Color(0xFFFFFFFF);
 pub const BADGE: Color = Color(0xFFD96547);
 /// ToolBar.LightOnBrush: the lamp glyph while the lamp is on.

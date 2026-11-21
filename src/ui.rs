@@ -1859,24 +1859,19 @@ impl Model {
 
         if let Some((rect, entries)) = &l.popup {
             panel(c, *rect, &m);
+            let clearing = entries.iter().any(|e| e.0 == Command::Clear);
+            if clearing && self.clear_drag_progress > 0.0 {
+                // The swipe fills the whole box from the left, under its content.
+                c.fill_round_rect(
+                    Rect::new(rect.x, rect.y, rect.w * self.clear_drag_progress, rect.h),
+                    m.radius,
+                    theme::CLEAR_PROGRESS,
+                );
+            }
             for &(cmd, label, icon, r) in entries {
                 let active = matches!(cmd, Command::SetRetention(days) if self.retention_enabled && days == self.retention_days)
                     || (cmd == Command::ToggleFrameRate && self.prefer_high_frame_rate);
                 self.row(c, Hit::Popup(cmd), r, icon, label, active);
-                if cmd == Command::Clear && self.clear_drag_progress > 0.0 {
-                    // Progress runs along the whole bottom edge of the box.
-                    let bar_h = m.radius;
-                    c.fill_round_rect(
-                        Rect::new(
-                            rect.x,
-                            rect.bottom() - bar_h,
-                            rect.w * self.clear_drag_progress,
-                            bar_h,
-                        ),
-                        bar_h / 2.0,
-                        theme::ACCENT,
-                    );
-                }
             }
         }
         if fading {
@@ -3307,6 +3302,33 @@ mod tests {
         click_item(&mut m, "pen");
         click_item(&mut m, "pen");
         assert_eq!(m.layout().palette.unwrap().rect, p.rect);
+    }
+
+    #[test]
+    fn clear_swipe_fills_the_whole_eraser_box() {
+        let mut m = model();
+        click_item(&mut m, "eraser");
+        click_item(&mut m, "eraser");
+        let (rect, entries) = m.layout().popup.expect("eraser popup");
+        let row = entries[0].3;
+        let (x, y) = (row.x + 4.0, row.y + row.h / 2.0);
+        m.pointer_down(x, y);
+        m.pointer_move(x + rect.w * 0.4, y);
+        let mut rec = Recorder::default();
+        m.draw_top(&mut rec);
+        let fill = format!(
+            "fill_rr {:?} {:08x}",
+            Rect::new(rect.x, rect.y, rect.w * m.clear_drag_progress, rect.h),
+            theme::CLEAR_PROGRESS.0
+        );
+        let at = rec
+            .ops
+            .iter()
+            .position(|o| *o == fill)
+            .expect("progress fill");
+        // Under the row's text.
+        let text = rec.ops.iter().position(|o| o.starts_with("text 滑动清除"));
+        assert!(text.is_some_and(|t| t > at), "{:?}", rec.ops);
     }
 
     #[test]
