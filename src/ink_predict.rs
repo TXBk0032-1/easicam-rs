@@ -1,0 +1,248 @@
+//! Pen tip prediction: a short extension of the stroke being drawn, so the
+//! frame that reaches the screen a frame or two later shows the tip about where
+//! the pen is by then. Never stored with the ink.
+//!
+//! Follows Chromium's `ui/base/prediction` KalmanPredictor: one constant-
+//! acceleration Kalman filter per axis (state position, velocity, acceleration),
+//! trusted after four samples and reset after a gap of more than 20 ms. Time is
+//! the device's own sample time in milliseconds, never the arrival time: mouse
+//! and pointer history deliver several samples at once.
+
+/// One axis: state (position, velocity, acceleration) in px, px/ms, px/ms².
+#[derive(Clone, Debug)]
+struct Axis {
+    x: [f64; 3],
+    p: [[f64; 3]; 3],
+}
+
+/// KalmanFilter kSigmaProcess / kSigmaMeasurement.
+const SIGMA_PROCESS: f64 = 0.01;
+const SIGMA_MEASUREMENT: f64 = 1.0;
+
+impl Axis {
+    fn new(z: f64) -> Self {
+        Self {
+            x: [z, 0.0, 0.0],
+            p: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        }
+    }
+
+    fn update(&mut self, z: f64, dt: f64) {
+        // Predict: x = F x, P = F P Fᵀ + Q, Q = σ q qᵀ with q = (dt²/2, dt, 1).
+        let f = [[1.0, dt, 0.5 * dt * dt], [0.0, 1.0, dt], [0.0, 0.0, 1.0]];
+        let q = [0.5 * dt * dt, dt, 1.0];
+        let mut x = [0.0; 3];
+        for (i, xi) in x.iter_mut().enumerate() {
+            *xi = (0..3).map(|k| f[i][k] * self.x[k]).sum();
+        }
+        let mut fp = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                fp[i][j] = (0..3).map(|k| f[i][k] * self.p[k][j]).sum();
+            }
+        }
+        let mut p = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                p[i][j] =
+                    (0..3).map(|k| fp[i][k] * f[j][k]).sum::<f64>() + SIGMA_PROCESS * q[i] * q[j];
+            }
+        }
+        // Update with the measured position (H = (1, 0, 0)).
+        let s = p[0][0] + SIGMA_MEASUREMENT;
+        let k = [p[0][0] / s, p[1][0] / s, p[2][0] / s];
+        let y = z - x[0];
+        for i in 0..3 {
+            x[i] += k[i] * y;
+        }
+        let row0 = p[0];
+        for i in 0..3 {
+            for j in 0..3 {
+                p[i][j] -= k[i] * row0[j];
+            }
+        }
+        self.x = x;
+        self.p = p;
+    }
+}
+
+/// Samples before the filter is trusted (KalmanPredictor kStableIterNum).
+const STABLE: u32 = 4;
+/// A longer gap starts a new trajectory (InputPredictor kMaxTimeDelta).
+const MAX_GAP_MS: f64 = 20.0;
+
+#[derive(Clone, Debug, Default)]
+pub struct Predictor {
+    axes: Option<(Axis, Axis)>,
+    last: Option<(f64, f32, f32)>,
+    samples: u32,
+}
+
+impl Predictor {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// A sample at device time `t_ms`. Out-of-order or repeated times are
+    /// dropped; a long gap restarts the filter.
+    pub fn push(&mut self, t_ms: f64, x: f32, y: f32) {
+        if let Some((t, ..)) = self.last {
+            let dt = t_ms - t;
+            // A long gap, or a clock that wrapped: start a new trajectory.
+            if !(-MAX_GAP_MS..=MAX_GAP_MS).contains(&dt) {
+                self.reset();
+            } else if dt <= 0.0 {
+                return;
+            }
+        }
+        match (&mut self.axes, self.last) {
+            (Some((ax, ay)), Some((t, ..))) => {
+                let dt = t_ms - t;
+                ax.update(x as f64, dt);
+                ay.update(y as f64, dt);
+            }
+            _ => self.axes = Some((Axis::new(x as f64), Axis::new(y as f64))),
+        }
+        self.last = Some((t_ms, x, y));
+        self.samples += 1;
+    }
+
+    /// Where the tip will be `ahead_ms` after the last sample, at most `max_px`
+    /// from it. None until the filter is stable.
+    pub fn predict(&self, ahead_ms: f64, max_px: f32) -> Option<(f32, f32)> {
+        let ((ax, ay), (_, lx, ly)) = (self.axes.as_ref()?, self.last?);
+        if self.samples < STABLE {
+            return None;
+        }
+        let step = |a: &Axis| a.x[1] * ahead_ms + 0.5 * a.x[2] * ahead_ms * ahead_ms;
+        let (dx, dy) = (step(ax) as f32, step(ay) as f32);
+        let len = (dx * dx + dy * dy).sqrt();
+        if !len.is_finite() {
+            return None;
+        }
+        let k = if len > max_px { max_px / len } else { 1.0 };
+        Some((lx + dx * k, ly + dy * k))
+    }
+
+    /// Device time of the last sample.
+    pub fn last_time(&self) -> Option<f64> {
+        self.last.map(|(t, ..)| t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic noise in [-a, a].
+    struct Noise(u64, f32);
+    impl Noise {
+        fn next(&mut self) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as f32 / (1u64 << 31) as f32 * 2.0 - 1.0) * self.1
+        }
+    }
+
+    type Path = fn(f64) -> (f32, f32);
+
+    /// Mean distance from the drawn tip to the true pen position `ahead` ms
+    /// later: with no prediction, and with prediction capped at `max`.
+    fn evaluate(path: Path, rate_ms: f64, ahead: f64, max: f32) -> (f32, f32) {
+        let mut p = Predictor::default();
+        let mut noise = Noise(7, 0.4);
+        let (mut base, mut pred, mut n) = (0.0, 0.0, 0);
+        let mut t = 0.0;
+        while t < 600.0 {
+            let (x, y) = path(t);
+            let (mx, my) = (x + noise.next(), y + noise.next());
+            p.push(t, mx, my);
+            let (fx, fy) = path(t + ahead);
+            if let Some((px, py)) = p.predict(ahead, max) {
+                base += ((fx - mx).powi(2) + (fy - my).powi(2)).sqrt();
+                pred += ((fx - px).powi(2) + (fy - py).powi(2)).sqrt();
+                n += 1;
+            }
+            t += rate_ms;
+        }
+        (base / n as f32, pred / n as f32)
+    }
+
+    // 2000 px/s ≈ a quick teacher's stroke on a 1080p board.
+    fn line(t: f64) -> (f32, f32) {
+        ((t * 2.0) as f32, 300.0)
+    }
+    fn circle(t: f64) -> (f32, f32) {
+        let a = t * 2.0 / 120.0;
+        (
+            (500.0 + 120.0 * a.cos()) as f32,
+            (500.0 + 120.0 * a.sin()) as f32,
+        )
+    }
+    fn zigzag(t: f64) -> (f32, f32) {
+        // Sharp turns every 100 ms.
+        let leg = (t / 100.0).floor();
+        let f = t / 100.0 - leg;
+        let y = if leg as i64 % 2 == 0 { f } else { 1.0 - f } * 200.0;
+        ((t * 1.0) as f32, y as f32)
+    }
+    fn stop(t: f64) -> (f32, f32) {
+        ((t.min(300.0) * 2.0) as f32, 300.0)
+    }
+
+    #[test]
+    fn prediction_brings_the_tip_closer_on_curves_and_lines() {
+        for (name, path) in [
+            ("line", line as Path),
+            ("circle", circle),
+            ("zigzag", zigzag),
+        ] {
+            for rate in [8.0, 4.0] {
+                let (base, pred) = evaluate(path, rate, 16.0, 24.0);
+                assert!(pred < base, "{name} @{rate} ms: {pred} vs {base}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_cap_and_a_stopped_pen_bound_the_overshoot() {
+        let mut p = Predictor::default();
+        for i in 0..20 {
+            p.push(i as f64 * 8.0, i as f32 * 16.0, 0.0);
+        }
+        let (x, _) = p.predict(16.0, 5.0).unwrap();
+        assert!((x - (19.0 * 16.0 + 5.0)).abs() < 0.01, "{x}");
+        // A long pause starts over: nothing to predict from one sample.
+        p.push(400.0, 0.0, 0.0);
+        assert!(p.predict(16.0, 5.0).is_none());
+        // Repeated time stamps are ignored.
+        let before = p.last_time();
+        p.push(400.0, 9.0, 9.0);
+        assert_eq!(p.last_time(), before);
+    }
+
+    /// Table for tuning: cargo test --release --lib ink_predict -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn tuning_table() {
+        for (name, path) in [
+            ("line", line as Path),
+            ("circle", circle),
+            ("zigzag", zigzag),
+            ("stop", stop),
+        ] {
+            for rate in [8.0, 4.0] {
+                for ahead in [8.0, 12.0, 16.0, 24.0] {
+                    for max in [5.0, 12.0, 24.0, 48.0] {
+                        let (base, pred) = evaluate(path, rate, ahead, max);
+                        println!(
+                            "{name:7} rate {rate:>2} ms ahead {ahead:>2} ms max {max:>2}: no prediction {base:6.1} px, predicted {pred:6.1} px"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

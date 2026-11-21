@@ -13,6 +13,7 @@ pub mod camera;
 pub mod canvas;
 pub mod diagnostics;
 pub mod icons;
+pub mod ink_predict;
 pub mod ipc;
 pub mod layout;
 pub mod photo_gallery;

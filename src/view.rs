@@ -45,6 +45,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GMMP_USE_DISPLAY_POINTS, GetMouseMovePointsEx, MOUSEMOVEPOINT, ReleaseCapture, SetCapture,
@@ -66,12 +67,11 @@ const TOAST_TIMER: usize = 2;
 const PANEL_TIMER: usize = 3;
 /// One repaint after a predicted pen tip goes stale, so an overshoot never stays.
 const TIP_TIMER: usize = 4;
-/// Pen prediction: one 60 Hz frame ahead, from the speed over the last 40 ms,
-/// at most 48 DIP, and none once the pen has not moved for 30 ms.
-const PREDICT_AHEAD: Duration = Duration::from_millis(16);
-const PREDICT_WINDOW: Duration = Duration::from_millis(40);
-const PREDICT_STALE: Duration = Duration::from_millis(30);
-const PREDICT_MAX: f32 = 48.0;
+/// Pen prediction (see `ink_predict`): 12 ms past the last sample, at most
+/// 12 DIP, and none once no sample has come for 12 ms (the pen stopped).
+const PREDICT_AHEAD_MS: f64 = 12.0;
+const PREDICT_STALE: Duration = Duration::from_millis(12);
+const PREDICT_MAX: f32 = 12.0;
 
 /// Interface class of Media Foundation video capture devices.
 const KSCATEGORY_VIDEO_CAMERA: GUID = GUID::from_u128(0xe5323777_f976_4f5b_9b55_b94699c46e44);
@@ -355,7 +355,11 @@ struct Ui {
     pinch: Option<(f32, f32, Point)>,
     /// Recent window positions of the pen stroke being drawn, for predicting
     /// where its tip is by the time the frame shows.
-    tip_samples: std::collections::VecDeque<(Instant, Point)>,
+    tip: crate::ink_predict::Predictor,
+    /// When the last pen sample arrived, to stop predicting once the pen rests.
+    tip_arrival: Option<Instant>,
+    /// Device time (ms) of the input sample being handled.
+    input_ms: f64,
     /// A camera frame arrived since the last render and must be uploaded.
     upload: bool,
     dirty: bool,
@@ -465,7 +469,9 @@ fn ui_main(
             contacts: BTreeMap::new(),
             drag: None,
             pinch: None,
-            tip_samples: std::collections::VecDeque::new(),
+            tip: Default::default(),
+            tip_arrival: None,
+            input_ms: 0.0,
             upload: false,
             dirty: false,
             last_snapshot: Instant::now(),
@@ -672,6 +678,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         WM_LBUTTONDOWN => {
                             SetCapture(hwnd);
                             mouse_trail(hwnd, lp, false);
+                            ui.input_ms = GetMessageTime() as u32 as f64;
                             ui.pointer_down(hwnd, 0, p);
                         }
                         WM_LBUTTONUP => {
@@ -680,7 +687,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                         // While a button is down, replay the moves Windows merged.
                         _ if ui.contacts.contains_key(&0) => {
-                            for p in mouse_trail(hwnd, lp, true) {
+                            for (p, ms) in mouse_trail(hwnd, lp, true) {
+                                ui.input_ms = ms;
                                 ui.pointer_move(hwnd, 0, p);
                             }
                         }
@@ -713,17 +721,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                                 history[1..count]
                                     .iter()
                                     .rev()
-                                    .map(|h| client(h.ptPixelLocation)),
+                                    .map(|h| (client(h.ptPixelLocation), pointer_ms(h))),
                             );
                         }
                     }
                     let p = client(info.ptPixelLocation);
-                    points.push(p);
+                    points.push((p, pointer_ms(&info)));
                     with_ui(|ui| match msg {
-                        WM_POINTERDOWN => ui.pointer_down(hwnd, id, p),
+                        WM_POINTERDOWN => {
+                            ui.input_ms = pointer_ms(&info);
+                            ui.pointer_down(hwnd, id, p)
+                        }
                         WM_POINTERUP => ui.pointer_up(hwnd, id, p),
                         _ => {
-                            for p in points {
+                            for (p, ms) in points {
+                                ui.input_ms = ms;
                                 ui.pointer_move(hwnd, id, p);
                             }
                         }
@@ -1756,7 +1768,7 @@ impl Ui {
             let (q, scale) = self.current_image_point(p);
             match self.model.mode {
                 Mode::Pen => {
-                    self.tip_samples.clear();
+                    self.tip.reset();
                     self.note_tip(p);
                     self.session.current_mut().pen_begin(
                         q,
@@ -1849,7 +1861,8 @@ impl Ui {
         } else if self.pinch.is_none() {
             self.session.current_mut().pen_end();
         }
-        self.tip_samples.clear();
+        self.tip.reset();
+        self.tip_arrival = None;
         self.animate(hwnd);
         if self.contacts.len() < 2 {
             self.pinch = None;
@@ -1934,19 +1947,16 @@ impl Ui {
     }
     /// Where the pen tip will be about one frame from now, by its recent speed.
     fn predicted_tip(&self) -> Option<Point> {
+        if self.tip_arrival?.elapsed() > PREDICT_STALE {
+            return None;
+        }
         let max = PREDICT_MAX * self.model.metrics.radius / crate::theme::Metrics::BASE.radius;
-        predict_tip(&self.tip_samples, Instant::now(), max)
+        let (x, y) = self.tip.predict(PREDICT_AHEAD_MS, max)?;
+        Some(Point { x, y })
     }
     fn note_tip(&mut self, p: Point) {
-        let now = Instant::now();
-        self.tip_samples.push_back((now, p));
-        while self
-            .tip_samples
-            .front()
-            .is_some_and(|(t, _)| now.duration_since(*t) > PREDICT_WINDOW * 2)
-        {
-            self.tip_samples.pop_front();
-        }
+        self.tip.push(self.input_ms, p.x, p.y);
+        self.tip_arrival = Some(Instant::now());
     }
     fn paint(&mut self, hwnd: HWND, hdc: HDC) {
         if matches!(self.renderer, Renderer::D2d(_)) {
@@ -2499,11 +2509,11 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// The mouse positions since the previous call, oldest first, ending with the
-/// one in `lp`. WM_MOUSEMOVE is coalesced while the window is busy drawing; the
+/// The mouse positions since the previous call with their times (ms), oldest
+/// first, ending with the one in `lp`. WM_MOUSEMOVE is coalesced while the window is busy drawing; the
 /// mouse history still holds every sample. With `replay` false this only marks
 /// the current position as seen (a button press).
-fn mouse_trail(hwnd: HWND, lp: LPARAM, replay: bool) -> Vec<Point> {
+fn mouse_trail(hwnd: HWND, lp: LPARAM, replay: bool) -> Vec<(Point, f64)> {
     let here = Point {
         x: lp.0 as i16 as f32,
         y: (lp.0 >> 16) as i16 as f32,
@@ -2548,14 +2558,17 @@ fn mouse_trail(hwnd: HWND, lp: LPARAM, replay: bool) -> Vec<Point> {
             unsafe {
                 let _ = ScreenToClient(hwnd, &mut pt);
             }
-            trail.push(Point {
-                x: pt.x as f32,
-                y: pt.y as f32,
-            });
+            trail.push((
+                Point {
+                    x: pt.x as f32,
+                    y: pt.y as f32,
+                },
+                mp.time as f64,
+            ));
         }
         trail.reverse();
     }
-    trail.push(here);
+    trail.push((here, time as f64));
     trail
 }
 
@@ -2765,60 +2778,14 @@ unsafe fn gdi_region(hdc: HDC, frame: Option<&Frame>, i: &Instance, r: Rect, mod
     }
 }
 
-/// Where a pen moving like `samples` (oldest first) will be one frame after
-/// `now`: its speed over the last [`PREDICT_WINDOW`] carried [`PREDICT_AHEAD`]
-/// further, at most `max` pixels. None once the pen has stopped.
-fn predict_tip(
-    samples: &std::collections::VecDeque<(Instant, Point)>,
-    now: Instant,
-    max: f32,
-) -> Option<Point> {
-    let &(t1, p1) = samples.back()?;
-    if now.saturating_duration_since(t1) > PREDICT_STALE {
-        return None;
+/// A pointer sample's device time in ms: the high-resolution counter when the
+/// driver fills it, else the message tick.
+fn pointer_ms(info: &POINTER_INFO) -> f64 {
+    if info.PerformanceCount != 0 {
+        let mut freq = 0i64;
+        if unsafe { QueryPerformanceFrequency(&mut freq) }.is_ok() && freq > 0 {
+            return info.PerformanceCount as f64 * 1000.0 / freq as f64;
+        }
     }
-    let &(t0, p0) = samples
-        .iter()
-        .find(|(t, _)| t1.duration_since(*t) <= PREDICT_WINDOW)?;
-    let dt = t1.duration_since(t0).as_secs_f32();
-    if dt < 0.008 {
-        return None;
-    }
-    let ahead = PREDICT_AHEAD.as_secs_f32() / dt;
-    let (dx, dy) = ((p1.x - p0.x) * ahead, (p1.y - p0.y) * ahead);
-    let len = (dx * dx + dy * dy).sqrt();
-    let k = if len > max { max / len } else { 1.0 };
-    Some(Point {
-        x: p1.x + dx * k,
-        y: p1.y + dy * k,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn samples(start: Instant, pts: &[(u64, f32)]) -> std::collections::VecDeque<(Instant, Point)> {
-        pts.iter()
-            .map(|&(ms, x)| (start + Duration::from_millis(ms), Point { x, y: 10.0 }))
-            .collect()
-    }
-
-    #[test]
-    fn prediction_runs_one_frame_ahead_and_stops_with_the_pen() {
-        let t = Instant::now();
-        // 1 px/ms to the right, last sample at 40 ms.
-        let s = samples(t, &[(0, 0.0), (20, 20.0), (40, 40.0)]);
-        let now = t + Duration::from_millis(41);
-        let p = predict_tip(&s, now, 100.0).unwrap();
-        assert!((p.x - 56.0).abs() < 0.5 && p.y == 10.0, "{p:?}");
-        // Capped.
-        assert!((predict_tip(&s, now, 5.0).unwrap().x - 45.0).abs() < 0.01);
-        // The pen stopped 31 ms ago: nothing ahead.
-        assert!(predict_tip(&s, t + Duration::from_millis(71), 100.0).is_none());
-        // Samples older than the window do not count; too short a span predicts nothing.
-        let s = samples(t, &[(0, 0.0), (100, 0.0), (104, 4.0)]);
-        assert!(predict_tip(&s, t + Duration::from_millis(105), 100.0).is_none());
-        assert!(predict_tip(&std::collections::VecDeque::new(), t, 100.0).is_none());
-    }
+    info.dwTime as f64
 }
