@@ -876,16 +876,16 @@ impl Model {
     /// fixed while the sidebar appears behind it, so the widths do not depend on
     /// the sidebar state.
     ///
-    /// When the sidebar is open the bar becomes its bottom row with a transparent
-    /// background in 4419, so it must fit inside the sidebar. Keep the natural
-    /// 98:172:126 proportions and shrink them only when they would overhang.
+    /// When the sidebar is open the bar becomes its bottom row, so it must fit
+    /// inside the sidebar: 展开 is an ordinary toolbar button and the others hug
+    /// their icon and label; all shrink together only when they would overhang.
     fn right_item_width(&self, command: Command) -> f32 {
         let scale = self.metrics.icon / 32.0;
+        let item_w = self.metrics.item_w / scale;
         let base = |command: Command| match command {
-            Command::TogglePanel => 98.0,
-            Command::Compare => 172.0,
-            Command::ExportPhoto => 126.0,
-            _ => 72.0,
+            Command::Compare => 120.0,
+            Command::ExportPhoto => 92.0,
+            _ => item_w,
         };
         let right = self.items.iter().filter(|i| i.group == Group::Right);
         let natural: f32 = right.clone().map(|i| base(i.command) * scale).sum();
@@ -1383,9 +1383,10 @@ impl Model {
             }
             if g == Group::Right {
                 // Fixed in every sidebar state, as in 4419: the sidebar appears
-                // behind this bar and reserves its bottom row for it.
-                let toolbar_h = sidebar_metrics.bottom_h;
-                let toolbar_y = h - m.bottom_margin - toolbar_h;
+                // behind this bar and reserves its bottom row for it. As tall as
+                // the other panels.
+                let toolbar_h = panel_h;
+                let toolbar_y = top;
                 l.right_panel = Some(l.panels.len());
                 l.panels.push(Rect::new(gx, toolbar_y, gw, toolbar_h));
                 let mut x = gx;
