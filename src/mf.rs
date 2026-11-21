@@ -636,6 +636,29 @@ mod tests {
         full_range: false,
     };
 
+    /// cargo test --release --lib convert_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn convert_cost() {
+        let (w, h) = (1920usize, 1080usize);
+        let src: Vec<u8> = (0..w * h * 2).map(|i| (i * 7 % 251) as u8).collect();
+        let mut out = vec![0u8; w * h * 4];
+        let color = YuvColor {
+            bt709: true,
+            full_range: false,
+        };
+        for _ in 0..5 {
+            convert_yuy2(&src, 0, (w * 2) as i32, w, h, color, &mut out);
+        }
+        let n = 60;
+        let start = std::time::Instant::now();
+        for _ in 0..n {
+            assert!(convert_yuy2(&src, 0, (w * 2) as i32, w, h, color, &mut out));
+        }
+        let ms = start.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        println!("convert_yuy2 1080p: {ms:.3} ms/frame");
+    }
+
     #[test]
     fn yuy2_converts_black_white_and_red_to_bgra() {
         let mut out = [0; 16];
