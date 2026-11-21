@@ -46,7 +46,9 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GMMP_USE_DISPLAY_POINTS, GetMouseMovePointsEx, MOUSEMOVEPOINT, ReleaseCapture, SetCapture,
+};
 use windows::Win32::UI::Input::Pointer::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{GUID, Interface, Result, w};
@@ -649,11 +651,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     with_ui(|ui| match msg {
                         WM_LBUTTONDOWN => {
                             SetCapture(hwnd);
+                            mouse_trail(hwnd, lp, false);
                             ui.pointer_down(hwnd, 0, p);
                         }
                         WM_LBUTTONUP => {
                             ui.pointer_up(hwnd, 0, p);
                             let _ = ReleaseCapture();
+                        }
+                        // While a button is down, replay the moves Windows merged.
+                        _ if ui.contacts.contains_key(&0) => {
+                            for p in mouse_trail(hwnd, lp, true) {
+                                ui.pointer_move(hwnd, 0, p);
+                            }
                         }
                         _ => ui.pointer_move(hwnd, 0, p),
                     });
@@ -664,16 +673,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let id = (wp.0 & 0xffff) as u32;
                 let mut info = POINTER_INFO::default();
                 if GetPointerInfo(id, &mut info).is_ok() {
-                    let mut pos = info.ptPixelLocation;
-                    let _ = ScreenToClient(hwnd, &mut pos);
-                    let p = Point {
-                        x: pos.x as f32,
-                        y: pos.y as f32,
+                    let client = |mut pos: POINT| {
+                        let _ = ScreenToClient(hwnd, &mut pos);
+                        Point {
+                            x: pos.x as f32,
+                            y: pos.y as f32,
+                        }
                     };
+                    // An update carries the samples merged into it; replay them
+                    // oldest first so fast strokes keep their shape.
+                    let mut points = Vec::new();
+                    if msg == WM_POINTERUPDATE && info.historyCount > 1 {
+                        let mut count = info.historyCount.min(256);
+                        let mut history = vec![POINTER_INFO::default(); count as usize];
+                        if GetPointerInfoHistory(id, &mut count, Some(history.as_mut_ptr())).is_ok()
+                        {
+                            let count = (count as usize).min(history.len());
+                            points.extend(
+                                history[1..count]
+                                    .iter()
+                                    .rev()
+                                    .map(|h| client(h.ptPixelLocation)),
+                            );
+                        }
+                    }
+                    let p = client(info.ptPixelLocation);
+                    points.push(p);
                     with_ui(|ui| match msg {
                         WM_POINTERDOWN => ui.pointer_down(hwnd, id, p),
                         WM_POINTERUP => ui.pointer_up(hwnd, id, p),
-                        _ => ui.pointer_move(hwnd, id, p),
+                        _ => {
+                            for p in points {
+                                ui.pointer_move(hwnd, id, p);
+                            }
+                        }
                     });
                 }
                 LRESULT(0)
@@ -2327,6 +2360,72 @@ fn regions(session: &Session, vr: Rect) -> Vec<(&Instance, Rect)> {
         vec![(session.current(), vr)]
     }
 }
+thread_local! {
+    /// Last mouse sample handed on, as GetMouseMovePointsEx reports it.
+    static LAST_MOUSE: std::cell::Cell<Option<(i32, i32, u32)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The mouse positions since the previous call, oldest first, ending with the
+/// one in `lp`. WM_MOUSEMOVE is coalesced while the window is busy drawing; the
+/// mouse history still holds every sample. With `replay` false this only marks
+/// the current position as seen (a button press).
+fn mouse_trail(hwnd: HWND, lp: LPARAM, replay: bool) -> Vec<Point> {
+    let here = Point {
+        x: lp.0 as i16 as f32,
+        y: (lp.0 >> 16) as i16 as f32,
+    };
+    let mut screen = POINT {
+        x: here.x as i32,
+        y: here.y as i32,
+    };
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut screen);
+    }
+    let time = unsafe { GetMessageTime() } as u32;
+    // Display points are 16-bit; negative monitor coordinates wrap.
+    let input = MOUSEMOVEPOINT {
+        x: screen.x & 0xFFFF,
+        y: screen.y & 0xFFFF,
+        time,
+        dwExtraInfo: 0,
+    };
+    let last = LAST_MOUSE.with(|l| l.replace(Some((input.x, input.y, time))));
+    let mut trail = Vec::new();
+    if let (true, Some((lx, ly, lt))) = (replay, last) {
+        let mut buf = [MOUSEMOVEPOINT::default(); 64];
+        let n = unsafe {
+            GetMouseMovePointsEx(
+                std::mem::size_of::<MOUSEMOVEPOINT>() as u32,
+                &input,
+                &mut buf,
+                GMMP_USE_DISPLAY_POINTS,
+            )
+        };
+        // Newest first, starting with `input` itself.
+        for mp in buf.iter().take(n.max(0) as usize).skip(1) {
+            if mp.time.wrapping_sub(lt) as i32 <= 0 && (mp.time != lt || (mp.x, mp.y) == (lx, ly)) {
+                break;
+            }
+            let wrap = |v: i32| if v > 32767 { v - 65536 } else { v };
+            let mut pt = POINT {
+                x: wrap(mp.x),
+                y: wrap(mp.y),
+            };
+            unsafe {
+                let _ = ScreenToClient(hwnd, &mut pt);
+            }
+            trail.push(Point {
+                x: pt.x as f32,
+                y: pt.y as f32,
+            });
+        }
+        trail.reverse();
+    }
+    trail.push(here);
+    trail
+}
+
 fn draw_ink(c: &mut dyn Canvas, i: &Instance, r: Rect, w: f32, h: f32) {
     let t = &i.transform;
     let (rw, rh) = if t.quarter_turns % 2 == 0 {
