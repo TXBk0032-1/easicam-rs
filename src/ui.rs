@@ -23,6 +23,9 @@ use std::time::{Duration, Instant};
 mod form;
 pub use form::ComboId;
 use form::Form;
+#[path = "ui_palette.rs"]
+mod palette;
+use palette::Palette;
 
 const PANEL_TRANSITION_DURATION: Duration = Duration::from_millis(220);
 
@@ -259,6 +262,9 @@ enum Hit {
     Photo(u64),
     /// A drop-down box of the settings form.
     Combo(ComboId),
+    /// 色板 title row (drag to move) and its close button.
+    PaletteTitle,
+    PaletteClose,
     /// Inside a panel or popup but on nothing clickable.
     Absorb,
 }
@@ -286,6 +292,8 @@ struct Layout {
     popup: Option<(Rect, Vec<(Command, &'static str, Icon, Rect)>)>,
     /// 画面调节 or 设置.
     form: Option<Form>,
+    /// 色板 of the pen.
+    palette: Option<Palette>,
 }
 
 /// 情景模式 of a presenter (UsageMode).
@@ -359,7 +367,12 @@ pub struct Model {
     pub retention_days: u16,
     pub storage_path: String,
     pub pen_color: u32,
+    /// Stroke width in DIP.
     pub pen_width: u8,
+    /// Top-left of a 色板 the teacher dragged; None places it above the pen.
+    palette_pos: Option<(f32, f32)>,
+    /// Pointer offset inside the 色板 while its title row is dragged.
+    palette_drag: Option<(f32, f32)>,
     toast: Option<String>,
     size: (f32, f32),
     clear_drag_start: Option<f32>,
@@ -418,8 +431,10 @@ impl Model {
             retention_enabled: true,
             retention_days: 180,
             storage_path: String::new(),
-            pen_color: 0xFFFF0000,
-            pen_width: 3,
+            pen_color: palette::PEN_COLORS[0],
+            pen_width: palette::PEN_WIDTHS[0],
+            palette_pos: None,
+            palette_drag: None,
             is_live: true,
             fullscreen: false,
             add_enabled: true,
@@ -557,11 +572,32 @@ impl Model {
             Command::Mode(Mode::Eraser) => (Mode::Eraser, Popup::Eraser),
             _ => return false,
         };
+        let before = self.overlay_key();
         self.mode = mode;
         self.menu_open = false;
         self.popup = Some(popup);
         self.long_pressed = true;
+        self.note_overlay(before);
         true
+    }
+
+    fn overlay_key(&self) -> (bool, Option<Popup>) {
+        (self.menu_open, self.popup)
+    }
+
+    /// After a change to the menu or popup: a newly shown one fades in, and a
+    /// closed 色板 forgets where it was dragged (WPF re-places a reopened popup).
+    fn note_overlay(&mut self, before: (bool, Option<Popup>)) {
+        let (menu, popup) = self.overlay_key();
+        if popup != Some(Popup::Pen) {
+            self.palette_pos = None;
+            self.palette_drag = None;
+        }
+    }
+
+    /// Pen stroke width in window pixels.
+    pub fn pen_stroke_px(&self) -> f32 {
+        self.pen_width as f32 * self.metrics.radius / Metrics::BASE.radius
     }
 
     /// Our own photo actions above the import button (4419 has none here; its
@@ -867,11 +903,18 @@ impl Model {
         self.combo_open = None;
         self.clear_drag_start = None;
         self.clear_drag_progress = 0.0;
+        self.palette_pos = None;
+        self.palette_drag = None;
         self.toast = None;
     }
 
     /// Returns true if the hover highlight changed.
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
+        if let Some((dx, dy)) = self.palette_drag {
+            // ColorPopup.DragPopup: the title row moves the palette.
+            self.palette_pos = Some((x - dx, y - dy));
+            return true;
+        }
         if let Some(start) = self.clear_drag_start {
             let threshold = self.layout().popup.map(|(r, _)| r.w * 0.8).unwrap_or(100.0);
             self.clear_drag_progress = ((x - start).abs() / threshold).clamp(0.0, 1.0);
@@ -894,6 +937,7 @@ impl Model {
         self.long_pressed = false;
         self.clear_drag_start = None;
         self.clear_drag_progress = 0.0;
+        self.palette_drag = None;
     }
 
     /// Returns true if the UI took the press (the video area did not get it).
@@ -906,10 +950,17 @@ impl Model {
         self.hover = hit.filter(|h| *h != Hit::Absorb);
         self.pressed_at = Some(Instant::now());
         self.long_pressed = false;
+        if hit == Some(Hit::PaletteTitle)
+            && let Some(p) = &self.layout().palette
+        {
+            self.palette_drag = Some((x - p.rect.x, y - p.rect.y));
+        }
         if hit.is_none() && (self.menu_open || self.popup.is_some()) {
             // A press outside closes the popup and does nothing else.
+            let before = self.overlay_key();
             self.menu_open = false;
             self.popup = None;
+            self.note_overlay(before);
             return true;
         }
         hit.is_some()
@@ -918,7 +969,10 @@ impl Model {
     /// Finish a click. Returns a command the window must carry out.
     pub fn pointer_up(&mut self, x: f32, y: f32) -> Option<Command> {
         let combo = matches!(self.pressed, Some(Hit::Combo(_)));
+        let before = self.overlay_key();
+        self.palette_drag = None;
         let result = self.release(x, y);
+        self.note_overlay(before);
         // Any click other than on a drop-down box closes the open list.
         if !combo {
             self.combo_open = None;
@@ -983,6 +1037,11 @@ impl Model {
                 None
             }
             Hit::Import => Some(Command::Import),
+            Hit::PaletteClose => {
+                self.popup = None;
+                None
+            }
+            Hit::PaletteTitle => None,
             Hit::Combo(id) => {
                 self.combo_open = (self.combo_open != Some(id)).then_some(id);
                 None
@@ -1134,14 +1193,15 @@ impl Model {
                 }
                 return Some(cmd);
             }
+            // PenSettingMenu: a choice switches to the pen and the 色板 stays open.
             Command::PenColor(color) => {
                 self.pen_color = color;
-                self.popup = None;
+                self.mode = Mode::Pen;
                 return Some(cmd);
             }
             Command::PenWidth(width) => {
                 self.pen_width = width;
-                self.popup = None;
+                self.mode = Mode::Pen;
                 return Some(cmd);
             }
             Command::Clear => {
@@ -1171,6 +1231,9 @@ impl Model {
     fn hit_test(&self, x: f32, y: f32) -> Option<Hit> {
         let l = self.layout();
         if let Some(hit) = l.form.as_ref().and_then(|f| Self::form_hit(f, x, y)) {
+            return Some(hit);
+        }
+        if let Some(hit) = l.palette.as_ref().and_then(|p| Self::palette_hit(p, x, y)) {
             return Some(hit);
         }
         if let Some((rect, entries)) = &l.popup {
@@ -1217,18 +1280,9 @@ impl Model {
                 (C::Countdown(5), "5 秒", Icon::Timer),
                 (C::Countdown(10), "10 秒", Icon::Timer),
             ],
-            Popup::Pen => vec![
-                (C::PenColor(0xFF000000), "黑色", Icon::Pen),
-                (C::PenColor(0xFFFF0000), "红色", Icon::Pen),
-                (C::PenColor(0xFF0000FF), "蓝色", Icon::Pen),
-                (C::PenColor(0xFF008000), "绿色", Icon::Pen),
-                (C::PenWidth(1), "细", Icon::Pen),
-                (C::PenWidth(3), "中", Icon::Pen),
-                (C::PenWidth(8), "粗", Icon::Pen),
-            ],
             Popup::Eraser => vec![(C::Clear, "滑动清除全部笔迹", Icon::Eraser)],
-            // Forms, laid out by form_layout.
-            Popup::Adjust | Popup::Settings => Vec::new(),
+            // Forms and the 色板 have their own layouts.
+            Popup::Pen | Popup::Adjust | Popup::Settings => Vec::new(),
         }
     }
 
@@ -1289,6 +1343,7 @@ impl Model {
             menu: None,
             popup: None,
             form: None,
+            palette: None,
         };
         let mut menu_item = None;
         for (g, gx, gw) in [
@@ -1503,7 +1558,16 @@ impl Model {
                 l.form = Some(self.form_layout(popup, anchor, top - m.bottom_margin));
             }
         }
-        if let Some(popup) = self.popup.filter(|_| !self.form_open()) {
+        if self.popup == Some(Popup::Pen)
+            && let Some(anchor) = l
+                .items
+                .iter()
+                .find(|(i, _)| self.items[*i].command == Command::Mode(Mode::Pen))
+                .map(|(_, rect)| *rect)
+        {
+            l.palette = Some(self.palette_layout(anchor, top - m.bottom_margin));
+        }
+        if let Some(popup) = self.popup.filter(|p| !self.form_open() && *p != Popup::Pen) {
             let anchor_command = match popup {
                 Popup::Pen => Command::Mode(Mode::Pen),
                 Popup::Eraser => Command::Mode(Mode::Eraser),
@@ -1761,42 +1825,16 @@ impl Model {
             self.draw_form(c, form);
         }
 
+        if let Some(palette) = &l.palette {
+            self.draw_palette(c, palette);
+        }
+
         if let Some((rect, entries)) = &l.popup {
             panel(c, *rect, &m);
             for &(cmd, label, icon, r) in entries {
-                let active = matches!(cmd, Command::PenColor(color) if color == self.pen_color)
-                    || matches!(cmd, Command::PenWidth(width) if width == self.pen_width)
-                    || matches!(cmd, Command::SetRetention(days) if self.retention_enabled && days == self.retention_days)
+                let active = matches!(cmd, Command::SetRetention(days) if self.retention_enabled && days == self.retention_days)
                     || (cmd == Command::ToggleFrameRate && self.prefer_high_frame_rate);
                 self.row(c, Hit::Popup(cmd), r, icon, label, active);
-                let swatch_size = m.icon * 0.28;
-                let cx = r.x + m.panel_pad * 3.0 + m.icon * 0.425;
-                let cy = r.y + r.h / 2.0;
-                match cmd {
-                    Command::PenColor(color) => {
-                        c.fill_ellipse(cx, cy, swatch_size, swatch_size, Color(color));
-                        c.stroke_ellipse(
-                            cx,
-                            cy,
-                            swatch_size,
-                            swatch_size,
-                            theme::ICON,
-                            m.stroke * 0.65,
-                        );
-                    }
-                    Command::PenWidth(width) => {
-                        let line_w = width as f32 * m.stroke / 2.0;
-                        c.polyline(
-                            &[
-                                (r.x + m.panel_pad * 2.0, cy),
-                                (r.x + m.panel_pad * 3.0 + m.icon * 0.85, cy),
-                            ],
-                            theme::ICON,
-                            line_w.max(1.0),
-                        );
-                    }
-                    _ => {}
-                }
                 if cmd == Command::Clear && self.clear_drag_progress > 0.0 {
                     // Progress runs along the whole bottom edge of the box.
                     let bar_h = m.radius;
@@ -3156,4 +3194,88 @@ mod tests {
             assert!(m.toolbar_top() < v.bottom());
         }
     }
+
+    fn open_palette(m: &mut Model) -> Palette {
+        click_item(m, "pen");
+        click_item(m, "pen");
+        assert_eq!(m.popup, Some(Popup::Pen));
+        m.layout().palette.expect("palette")
+    }
+
+    fn center(r: Rect) -> (f32, f32) {
+        (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+
+    #[test]
+    fn pen_palette_matches_color_popup() {
+        let mut m = model();
+        let p = open_palette(&mut m);
+        // ColorPopup: 290 x 192 DIP, centred 16 px above the pen button.
+        assert_eq!((p.rect.w, p.rect.h), (290.0, 192.0));
+        let pen = center_of(&m, "pen");
+        assert!((p.rect.x + p.rect.w / 2.0 - pen.0).abs() < 0.01);
+        assert_eq!(p.rect.bottom(), m.toolbar_top() - m.metrics.bottom_margin);
+        assert_eq!(p.widths.iter().map(|w| w.0).collect::<Vec<_>>(), [3, 6, 10]);
+        assert_eq!(p.colors.len(), 12);
+        assert_eq!(p.colors[0], (0xFFFF1000, p.colors[0].1));
+        // The default pen is the first colour and the thinnest width.
+        assert_eq!((m.pen_color, m.pen_width), (0xFFFF1000, 3));
+        let rects = p
+            .widths
+            .iter()
+            .map(|w| w.1)
+            .chain(p.colors.iter().map(|c| c.1));
+        for r in rects {
+            assert!(r.x >= p.rect.x && r.right() <= p.rect.right());
+            assert!(r.y >= p.title.bottom() && r.bottom() <= p.rect.bottom());
+        }
+    }
+
+    #[test]
+    fn palette_choices_keep_it_open_and_close_closes_it() {
+        let mut m = model();
+        let p = open_palette(&mut m);
+        let (blue, cell) = p.colors[5];
+        assert_eq!(click(&mut m, center(cell)), Some(Command::PenColor(blue)));
+        let (thick, circle) = p.widths[2];
+        assert_eq!(
+            click(&mut m, center(circle)),
+            Some(Command::PenWidth(thick))
+        );
+        assert_eq!((m.pen_color, m.pen_width, m.mode), (blue, 10, Mode::Pen));
+        assert_eq!(m.popup, Some(Popup::Pen));
+        // Between the cells is still the palette.
+        let gap = (p.colors[0].1.right() + 1.0, p.colors[0].1.y + 5.0);
+        assert_eq!(click(&mut m, gap), None);
+        assert_eq!(m.popup, Some(Popup::Pen));
+        assert_eq!(click(&mut m, center(p.close)), None);
+        assert_eq!(m.popup, None);
+        assert_eq!(m.mode, Mode::Pen);
+    }
+
+    #[test]
+    fn palette_title_drags_it_and_a_reopen_places_it_again() {
+        let mut m = model();
+        let p = open_palette(&mut m);
+        let (x, y) = (p.title.x + 40.0, p.title.y + 10.0);
+        assert!(m.pointer_down(x, y));
+        assert!(m.pointer_move(x - 100.0, y - 50.0));
+        assert_eq!(m.pointer_up(x - 100.0, y - 50.0), None);
+        let moved = m.layout().palette.unwrap().rect;
+        assert_eq!((moved.x, moved.y), (p.rect.x - 100.0, p.rect.y - 50.0));
+        // Hover after the drag no longer moves it.
+        m.pointer_move(10.0, 10.0);
+        assert_eq!(m.layout().palette.unwrap().rect, moved);
+        // Dragged far away it stays inside the window.
+        m.pointer_down(moved.x + 40.0, moved.y + 10.0);
+        m.pointer_move(-5000.0, -5000.0);
+        m.pointer_up(-5000.0, -5000.0);
+        let clamped = m.layout().palette.unwrap().rect;
+        assert_eq!((clamped.x, clamped.y), (0.0, 0.0));
+        assert_eq!(m.popup, Some(Popup::Pen));
+        click_item(&mut m, "pen");
+        click_item(&mut m, "pen");
+        assert_eq!(m.layout().palette.unwrap().rect, p.rect);
+    }
+
 }

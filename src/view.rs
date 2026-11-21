@@ -1676,7 +1676,7 @@ impl Ui {
                 Mode::Pen => self.session.current_mut().pen_begin(
                     q,
                     self.model.pen_color,
-                    self.model.pen_width as f32 / scale,
+                    self.model.pen_stroke_px() / scale,
                 ),
                 Mode::Eraser => {
                     self.session.current_mut().erase_at(q, 18.0 / scale);
