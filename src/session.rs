@@ -49,6 +49,20 @@ pub struct Stroke {
     pub width: f32,
 }
 
+/// One undoable change to the strokes, keeping only what it took away.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+enum Edit {
+    /// A stroke was added at the end.
+    Added,
+    /// These strokes were erased, with their positions before the erase, in order.
+    Erased(Vec<(usize, Stroke)>),
+    /// Every stroke was cleared.
+    Cleared(Vec<Stroke>),
+}
+
+/// Undo steps kept for each picture.
+const UNDO_LIMIT: usize = 64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Area {
     pub x: f32,
@@ -239,7 +253,9 @@ pub struct Instance {
     pub source: Source,
     pub transform: ViewTransform,
     pub strokes: Vec<Stroke>,
-    history: Vec<Vec<Stroke>>,
+    /// Older files kept a full copy of the strokes per step; those are dropped.
+    #[serde(default, rename = "edits")]
+    history: Vec<Edit>,
     #[serde(skip)]
     pending: Option<Stroke>,
 }
@@ -255,11 +271,11 @@ impl Instance {
             pending: None,
         }
     }
-    fn checkpoint(&mut self) {
-        if self.history.len() >= 64 {
+    fn record(&mut self, edit: Edit) {
+        if self.history.len() >= UNDO_LIMIT {
             self.history.remove(0);
         }
-        self.history.push(self.strokes.clone());
+        self.history.push(edit);
     }
     pub fn pen_begin(&mut self, point: Point, color: u32, width: f32) {
         self.pending = Some(Stroke {
@@ -275,7 +291,7 @@ impl Instance {
     }
     pub fn pen_end(&mut self) {
         if let Some(s) = self.pending.take() {
-            self.checkpoint();
+            self.record(Edit::Added);
             self.strokes.push(s);
         }
     }
@@ -284,17 +300,31 @@ impl Instance {
     }
     pub fn clear(&mut self) {
         if !self.strokes.is_empty() {
-            self.checkpoint();
-            self.strokes.clear();
+            let all = std::mem::take(&mut self.strokes);
+            self.record(Edit::Cleared(all));
         }
     }
     pub fn undo(&mut self) -> bool {
-        if let Some(previous) = self.history.pop() {
-            self.strokes = previous;
-            true
-        } else {
-            false
+        let Some(edit) = self.history.pop() else {
+            return false;
+        };
+        match edit {
+            Edit::Added => {
+                self.strokes.pop();
+            }
+            // Ascending positions put every stroke back where it was.
+            Edit::Erased(erased) => {
+                for (at, s) in erased {
+                    let at = at.min(self.strokes.len());
+                    self.strokes.insert(at, s);
+                }
+            }
+            Edit::Cleared(mut all) => {
+                all.append(&mut self.strokes);
+                self.strokes = all;
+            }
         }
+        true
     }
     pub fn can_undo(&self) -> bool {
         !self.history.is_empty()
@@ -303,18 +333,22 @@ impl Instance {
     /// Removes every completed stroke whose segment comes within `radius` image units.
     pub fn erase_at(&mut self, point: Point, radius: f32) -> usize {
         let radius = radius.max(0.0);
-        let before = self.strokes.len();
-        let keep: Vec<_> = self
-            .strokes
-            .iter()
-            .filter(|s| !stroke_hit(s, point, radius))
-            .cloned()
-            .collect();
-        if keep.len() != before {
-            self.checkpoint();
-            self.strokes = keep;
+        if !self.strokes.iter().any(|s| stroke_hit(s, point, radius)) {
+            return 0;
         }
-        before - self.strokes.len()
+        let mut erased = Vec::new();
+        let mut kept = Vec::with_capacity(self.strokes.len());
+        for (at, s) in std::mem::take(&mut self.strokes).into_iter().enumerate() {
+            if stroke_hit(&s, point, radius) {
+                erased.push((at, s));
+            } else {
+                kept.push(s);
+            }
+        }
+        self.strokes = kept;
+        let n = erased.len();
+        self.record(Edit::Erased(erased));
+        n
     }
 
     /// A stroke is being drawn; it is the last of [`Self::visible_strokes`].
@@ -785,6 +819,49 @@ mod tests {
         i.clear();
         assert!(i.undo());
         assert_eq!(i.strokes.len(), 1);
+    }
+
+    #[test]
+    fn undo_puts_erased_strokes_back_in_order() {
+        let mut i = Instance::new(1, Source::Live);
+        // Strokes along y = 0 from x = 0, 100, .. 400, each 10 long.
+        for k in 0..5 {
+            stroke(&mut i, k as f32 * 100.0);
+        }
+        let all = i.strokes.clone();
+        assert_eq!(i.erase_at(Point { x: 205.0, y: 0.0 }, 1.0), 1);
+        // One wide sweep takes 1, 3 and 4 but not 0.
+        assert_eq!(i.erase_at(Point { x: 305.0, y: 0.0 }, 200.0), 3);
+        assert_eq!(i.strokes, all[..1]);
+        assert!(i.undo());
+        assert_eq!(i.strokes, [&all[..2], &all[3..]].concat());
+        assert!(i.undo());
+        assert_eq!(i.strokes, all);
+        // Missing the ink records nothing to undo.
+        assert_eq!(i.erase_at(Point { x: 5.0, y: 50.0 }, 1.0), 0);
+        i.clear();
+        stroke(&mut i, 900.0);
+        assert!(i.undo() && i.strokes.is_empty());
+        assert!(i.undo());
+        assert_eq!(i.strokes, all);
+        for _ in 0..5 {
+            assert!(i.undo());
+        }
+        assert!(i.strokes.is_empty() && !i.can_undo());
+    }
+
+    #[test]
+    fn undo_keeps_the_latest_steps_only() {
+        let mut i = Instance::new(1, Source::Live);
+        for k in 0..UNDO_LIMIT + 6 {
+            stroke(&mut i, k as f32 * 20.0);
+        }
+        let mut undone = 0;
+        while i.undo() {
+            undone += 1;
+        }
+        assert_eq!(undone, UNDO_LIMIT);
+        assert_eq!(i.strokes.len(), 6);
     }
 
     /// A full board: 40 strokes of 400 samples, as the recovery file saves it.
