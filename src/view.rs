@@ -692,7 +692,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_MOUSEWHEEL => {
                 with_ui(|ui| {
                     if ui.model.panel.is_some() {
-                        ui.model.scroll(-((wp.0 >> 16) as i16 as i32));
+                        ui.model.scroll((wp.0 >> 16) as i16 as i32);
                         ui.ensure_images();
                     } else {
                         let v = &mut ui.session.current_mut().transform;

@@ -348,7 +348,11 @@ pub struct Model {
     /// A just-captured photo whose thumbnail flashes (SlideEnphasizeEffectStoryBoard).
     emphasis: Option<(u64, Instant)>,
     popup: Option<Popup>,
+    /// First visible photo, counted from the bottom of the stack.
     pub scroll_offset: usize,
+    /// First visible camera row, counted from the bottom; kept apart from the
+    /// photo offset so photo scrolling never empties the camera page.
+    camera_scroll: usize,
     pub resolutions: Vec<(u32, u32)>,
     pub prefer_high_frame_rate: bool,
     pub retention_enabled: bool,
@@ -408,6 +412,7 @@ impl Model {
             combo_open: None,
             popup: None,
             scroll_offset: 0,
+            camera_scroll: 0,
             resolutions: vec![(1920, 1080), (1280, 720), (640, 480)],
             prefer_high_frame_rate: false,
             retention_enabled: true,
@@ -608,7 +613,7 @@ impl Model {
         }
     }
 
-    /// Scroll so that `index` is a visible row.
+    /// Scroll the photo list so that `index` is a visible row.
     fn scroll_into_view(&mut self, index: usize) {
         let capacity = self.photo_capacity().max(1);
         if index < self.scroll_offset {
@@ -761,17 +766,22 @@ impl Model {
         })
     }
 
-    /// Scroll the currently open list. Positive values move toward newer rows.
+    /// Scroll the currently open list. Lists stack from the bottom up, so positive
+    /// values move toward the rows above (newer photos, later cameras).
     pub fn scroll(&mut self, delta: i32) {
-        let count = if self.panel == Some(Tab::Photos) {
-            self.rows().len()
+        let step = delta.signum() as isize;
+        if self.panel == Some(Tab::Photos) {
+            let max = self.rows().len().saturating_sub(1);
+            self.scroll_offset = self.scroll_offset.saturating_add_signed(step).min(max);
         } else {
-            self.cameras.len()
-        };
-        self.scroll_offset = self
-            .scroll_offset
-            .saturating_add_signed(delta.signum() as isize)
-            .min(count.saturating_sub(1));
+            let max = self.cameras.len().saturating_sub(1);
+            self.camera_scroll = self.camera_scroll.saturating_add_signed(step).min(max);
+        }
+    }
+
+    /// Rows that fit in the camera page; each row is twice a menu row.
+    fn camera_row_h(&self) -> f32 {
+        2.0 * self.metrics.popup_item_h
     }
 
     /// Visible thumbnail bounds keyed by the gallery photo id.
@@ -964,7 +974,11 @@ impl Model {
                 self.panel = Some(t);
                 self.panel_progress = 1.0;
                 self.panel_transition = None;
-                self.scroll_offset = 0;
+                if t == Tab::Photos {
+                    self.scroll_to_end();
+                } else {
+                    self.camera_scroll = 0;
+                }
                 None
             }
             Hit::Import => Some(Command::Import),
@@ -1016,10 +1030,11 @@ impl Model {
                     .or(self.panel_transition.as_ref().map(|t| t.tab))
                     .unwrap_or(Tab::Photos);
                 if to > 0.5 {
-                    if self.panel_progress <= 0.0 {
-                        self.scroll_offset = 0;
-                    }
                     self.panel = Some(tab);
+                    if self.panel_progress <= 0.0 {
+                        self.scroll_to_end();
+                        self.camera_scroll = 0;
+                    }
                 }
                 self.panel_transition = Some(PanelTransition {
                     started: Instant::now(),
@@ -1410,11 +1425,12 @@ impl Model {
                         .take(visible)
                         .enumerate()
                     {
+                        // Stacked from the bottom: the first photo sits lowest.
                         rows.push((
                             Hit::Photo(*id),
                             Rect::new(
                                 rect.x,
-                                n as f32 * row_h,
+                                content_bottom - (n + 1) as f32 * row_h,
                                 sm.index_w + sm.thumb_w + 6.0 * sm.scale,
                                 row_h,
                             ),
@@ -1422,19 +1438,17 @@ impl Model {
                     }
                 }
                 Tab::Cameras => {
+                    // Twice a menu row tall, stacked from the bottom of the page.
+                    let row_h = self.camera_row_h();
                     rows.extend(
                         (0..self.cameras.len())
-                            .skip(self.scroll_offset)
-                            .take((body.h / m.popup_item_h).floor() as usize)
+                            .skip(self.camera_scroll)
+                            .take((body.h / row_h).floor() as usize)
                             .map(|i| {
+                                let n = (i - self.camera_scroll + 1) as f32;
                                 (
                                     Hit::Camera(i),
-                                    Rect::new(
-                                        body.x,
-                                        body.y + (i - self.scroll_offset) as f32 * m.popup_item_h,
-                                        body.w,
-                                        m.popup_item_h,
-                                    ),
+                                    Rect::new(body.x, body.bottom() - n * row_h, body.w, row_h),
                                 )
                             }),
                     );
@@ -3028,5 +3042,106 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn lists_stack_from_the_bottom_and_camera_rows_are_double_height() {
+        let mut m = model();
+        many_photos(&mut m, 3);
+        m.cameras = vec!["SC06".into(), "USB Camera".into()];
+        click_item(&mut m, "panel");
+        let (one, two, three) = (
+            photo_row(&m, 1).unwrap(),
+            photo_row(&m, 2).unwrap(),
+            photo_row(&m, 3).unwrap(),
+        );
+        assert!(
+            one.y > two.y && two.y > three.y,
+            "{one:?} {two:?} {three:?}"
+        );
+        let import = m
+            .layout()
+            .side
+            .unwrap()
+            .rows
+            .iter()
+            .find(|r| r.0 == Hit::Import)
+            .unwrap()
+            .1;
+        assert!(one.bottom() <= import.y && import.y - one.bottom() < 40.0);
+        let tab = m.layout().side.unwrap().tabs[1].1;
+        click(&mut m, (tab.x + 5.0, tab.y + 5.0));
+        let side = m.layout().side.unwrap();
+        let rows: Vec<_> = side.rows.iter().map(|r| r.1).collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].h, 2.0 * m.metrics.popup_item_h);
+        assert!((rows[0].bottom() - side.body.bottom()).abs() < 0.01);
+        assert!(rows[1].bottom() <= rows[0].y + 0.01);
+    }
+
+    #[test]
+    fn photo_scrolling_never_empties_the_camera_page() {
+        let mut m = model();
+        many_photos(&mut m, 40);
+        m.cameras = vec!["SC06".into(), "USB Camera".into()];
+        click_item(&mut m, "panel");
+        let tab = m.layout().side.unwrap().tabs[1].1;
+        click(&mut m, (tab.x + 5.0, tab.y + 5.0));
+        m.photo_captured(40);
+        m.selected_photo = Some(3);
+        m.is_live = false;
+        m.remind_return_to_live();
+        assert_eq!(m.panel, Some(Tab::Cameras));
+        let hits: Vec<_> = m.layout().side.unwrap().rows.iter().map(|r| r.0).collect();
+        assert_eq!(hits, [Hit::Camera(0), Hit::Camera(1)]);
+        // Back on the photo page the newest photos are in view.
+        let tab = m.layout().side.unwrap().tabs[0].1;
+        click(&mut m, (tab.x + 5.0, tab.y + 5.0));
+        assert!(photo_row(&m, 40).is_some());
+    }
+
+    #[test]
+    fn popups_and_forms_are_drawn_in_the_top_layer() {
+        let mut m = model();
+        click_item(&mut m, "settings");
+        m.show_toast("提示");
+        let mut base = Recorder::default();
+        m.draw_base(&mut base);
+        let mut top = Recorder::default();
+        m.draw_top(&mut top);
+        assert!(!base.ops.iter().any(|o| o.starts_with("text 信号源")));
+        assert!(!base.ops.iter().any(|o| o.starts_with("text 提示")));
+        assert!(top.ops.iter().any(|o| o.starts_with("text 信号源")));
+        assert!(top.ops.iter().any(|o| o.starts_with("text 提示")));
+    }
+
+    #[test]
+    fn long_press_needs_the_pointer_on_the_button_and_cancels() {
+        let mut m = model();
+        let pen = center_of(&m, "pen");
+        m.pointer_down(pen.0, pen.1);
+        m.pointer_move(640.0, 200.0);
+        m.pressed_at = Some(Instant::now() - LONG_PRESS);
+        assert!(!m.long_press_tick());
+        m.pointer_move(pen.0, pen.1);
+        m.pointer_cancel();
+        assert!(!m.long_press_tick());
+        assert_eq!(m.popup, None);
+    }
+
+    #[test]
+    fn a_checked_camera_setting_can_be_sent_again() {
+        let mut m = model();
+        m.camera_is_seewo = true;
+        click_item(&mut m, "adjust");
+        let image = form_control(&m, Hit::Popup(Command::ImageMode));
+        assert_eq!(click(&mut m, centre(image)), Some(Command::ImageMode));
+        let auto = form_control(&m, Hit::Popup(Command::AutoBrightness));
+        assert_eq!(click(&mut m, centre(auto)), Some(Command::AutoBrightness));
+        click_item(&mut m, "adjust");
+        click_item(&mut m, "settings");
+        let focus = form_control(&m, Hit::Popup(Command::FocusAuto));
+        // Disabled without an open camera; a checked plain choice stays inert.
+        assert_eq!(click(&mut m, centre(focus)), None);
     }
 }
