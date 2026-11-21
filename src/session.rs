@@ -12,10 +12,34 @@ pub enum Source {
     Photo(u64),
 }
 
+/// Saved as `[x, y]`, which keeps a board of ink a fraction of the size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "SavedPoint", into = "[f32; 2]")]
 pub struct Point {
     pub x: f32,
     pub y: f32,
+}
+
+/// Older recovery files spelled points out as `{"x": .., "y": ..}`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavedPoint {
+    Pair([f32; 2]),
+    Named { x: f32, y: f32 },
+}
+
+impl From<SavedPoint> for Point {
+    fn from(p: SavedPoint) -> Self {
+        match p {
+            SavedPoint::Pair([x, y]) | SavedPoint::Named { x, y } => Self { x, y },
+        }
+    }
+}
+
+impl From<Point> for [f32; 2] {
+    fn from(p: Point) -> Self {
+        [p.x, p.y]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -761,6 +785,39 @@ mod tests {
         i.clear();
         assert!(i.undo());
         assert_eq!(i.strokes.len(), 1);
+    }
+
+    /// A full board: 40 strokes of 400 samples, as the recovery file saves it.
+    fn busy_board() -> Instance {
+        let mut i = Instance::new(1, Source::Live);
+        for k in 0..40 {
+            let y0 = 40.0 + k as f32 * 25.0;
+            i.pen_begin(Point { x: 50.123, y: y0 }, 0xFFFF1000, 3.0);
+            for n in 1..400 {
+                let x = 50.123 + n as f32 * 4.517;
+                i.pen_append(Point {
+                    x,
+                    y: y0 + (x / 40.0).sin() * 12.0,
+                });
+            }
+            i.pen_end();
+        }
+        i
+    }
+
+    /// cargo test --release --lib snapshot_size -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn snapshot_size() {
+        let i = busy_board();
+        let bytes = serde_json::to_vec(&i).unwrap().len();
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            std::hint::black_box(i.clone());
+        }
+        let clone = start.elapsed().as_secs_f64() * 1000.0 / 20.0;
+        assert!(bytes < 1_000_000, "{bytes}");
+        println!("busy board: {:.2} MB JSON, clone {clone:.3} ms", bytes as f64 / 1e6);
     }
 
     #[test]
