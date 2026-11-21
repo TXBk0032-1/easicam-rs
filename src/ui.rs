@@ -874,6 +874,16 @@ impl Model {
         self.hover.take().is_some()
     }
 
+    /// The press was taken away (capture lost): forget it, including a pending
+    /// long press and a clear swipe.
+    pub fn pointer_cancel(&mut self) {
+        self.pressed = None;
+        self.pressed_at = None;
+        self.long_pressed = false;
+        self.clear_drag_start = None;
+        self.clear_drag_progress = 0.0;
+    }
+
     /// Returns true if the UI took the press (the video area did not get it).
     pub fn pointer_down(&mut self, x: f32, y: f32) -> bool {
         let hit = self.hit_test(x, y);

@@ -673,6 +673,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_POINTERCAPTURECHANGED | WM_CAPTURECHANGED => {
                 with_ui(|ui| {
                     ui.contacts.clear();
+                    ui.model.pointer_cancel();
                     ui.drag = None;
                     ui.pinch = None;
                     ui.session.current_mut().cancel_stroke();
