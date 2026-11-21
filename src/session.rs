@@ -150,7 +150,7 @@ impl ViewTransform {
         p: Point,
     ) -> Point {
         let (iw, ih) = (image_width.max(1.0), image_height.max(1.0));
-        let (rw, rh) = if self.quarter_turns % 2 == 0 {
+        let (rw, rh) = if self.quarter_turns.is_multiple_of(2) {
             (iw, ih)
         } else {
             (ih, iw)
@@ -184,7 +184,7 @@ impl ViewTransform {
         p: Point,
     ) -> Point {
         let (iw, ih) = (image_width.max(1.0), image_height.max(1.0));
-        let (rw, rh) = if self.quarter_turns % 2 == 0 {
+        let (rw, rh) = if self.quarter_turns.is_multiple_of(2) {
             (iw, ih)
         } else {
             (ih, iw)
