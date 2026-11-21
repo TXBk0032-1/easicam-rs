@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MIN_ZOOM: f32 = 0.1;
 pub const MAX_ZOOM: f32 = 16.0;
@@ -47,6 +48,15 @@ pub struct Stroke {
     pub points: Vec<Point>,
     pub color: u32,
     pub width: f32,
+    /// Unique while the program runs, so a drawing of finished strokes can be
+    /// reused for as long as the same strokes are on the board.
+    #[serde(skip, default = "stroke_id")]
+    pub id: u64,
+}
+
+fn stroke_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// One undoable change to the strokes, keeping only what it took away.
@@ -282,6 +292,7 @@ impl Instance {
             points: vec![point],
             color,
             width: width.max(0.1),
+            id: stroke_id(),
         });
     }
     pub fn pen_append(&mut self, point: Point) {
@@ -351,9 +362,9 @@ impl Instance {
         n
     }
 
-    /// A stroke is being drawn; it is the last of [`Self::visible_strokes`].
-    pub fn drawing(&self) -> bool {
-        self.pending.is_some()
+    /// The stroke being drawn; the last of [`Self::visible_strokes`].
+    pub fn pending(&self) -> Option<&Stroke> {
+        self.pending.as_ref()
     }
     pub fn visible_strokes(&self) -> impl Iterator<Item = &Stroke> {
         self.strokes.iter().chain(self.pending.iter())
@@ -862,6 +873,31 @@ mod tests {
         }
         assert_eq!(undone, UNDO_LIMIT);
         assert_eq!(i.strokes.len(), 6);
+    }
+
+    #[test]
+    fn saved_ink_is_compact_and_reloads() {
+        let mut s = Session::new();
+        stroke(s.current_mut(), 1.5);
+        stroke(s.current_mut(), 30.0);
+        s.current_mut().erase_at(Point { x: 35.0, y: 0.0 }, 1.0);
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("[1.5,0.0]"), "{json}");
+        let mut back: Session = serde_json::from_str(&json).unwrap();
+        let (a, b) = (s.current(), back.current());
+        assert_eq!(a.strokes.len(), 1);
+        assert_eq!(b.strokes[0].points, a.strokes[0].points);
+        // Reloaded strokes are new to this run, so cached drawings are not reused.
+        assert_ne!(b.strokes[0].id, a.strokes[0].id);
+        assert!(back.current_mut().undo());
+        assert_eq!(back.current().strokes.len(), 2);
+        // Files from before kept points as objects and whole copies per step.
+        let old = r#"{"id":1,"source":"Live","transform":{"zoom":1.0,"pan_x":0.0,"pan_y":0.0,
+            "quarter_turns":0,"mirror":false},"strokes":[{"points":[{"x":1.0,"y":2.0}],
+            "color":4278190080,"width":2.0}],"history":[[]]}"#;
+        let old: Instance = serde_json::from_str(old).unwrap();
+        assert_eq!(old.strokes[0].points, [Point { x: 1.0, y: 2.0 }]);
+        assert!(!old.can_undo());
     }
 
     /// A full board: 40 strokes of 400 samples, as the recovery file saves it.

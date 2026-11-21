@@ -20,7 +20,7 @@ use crate::layout;
 use crate::platform::DeviceCommand;
 use crate::render_canvas::{D2dCanvas, GdiCanvas};
 use crate::resident::Msg;
-use crate::session::{Area, Instance, Point, Session, Source};
+use crate::session::{Area, Instance, Point, Session, Source, Stroke, ViewTransform};
 use crate::state::Event;
 use crate::storage::{Pixels, Recovery, SavedPhoto, Store};
 use crate::ui::{Command, Mode, Model};
@@ -2098,6 +2098,7 @@ struct D2d {
     swap_flags: u32,
     /// `waitable` was already waited on for the next frame.
     ready: bool,
+    ink: InkLayers,
 }
 impl Drop for D2d {
     fn drop(&mut self) {
@@ -2198,6 +2199,7 @@ impl D2d {
                 waitable,
                 swap_flags: desc.Flags,
                 ready: false,
+                ink: InkLayers::default(),
             };
             r.bind_target()?;
             Ok(r)
@@ -2308,6 +2310,27 @@ impl D2d {
                 }
             }
             self.wait_ready();
+            let vr = model.video_rect();
+            let cells = regions(session, vr);
+            // Finished ink goes into its layers first, outside the frame.
+            let image = |source: Source| {
+                match source {
+                    Source::Live => self.bitmap.as_ref(),
+                    Source::Photo(id) => self.photos.get(&id),
+                }
+                .map(|(_, w, h)| (*w as f32, *h as f32))
+            };
+            let mut c = D2dCanvas {
+                ctx: &self.ctx,
+                write: &self.write,
+                formats: &mut self.formats,
+            };
+            for (i, r) in &cells {
+                if let Some(size) = image(i.source) {
+                    self.ink.update(&mut c, self.target.as_ref(), i, *r, size)?;
+                }
+            }
+            self.ink.retain(|id| cells.iter().any(|(i, _)| i.id == id));
             self.ctx.BeginDraw();
             self.ctx.SetTransform(&identity());
             let bg = crate::theme::VIDEO_BG;
@@ -2317,8 +2340,6 @@ impl D2d {
                 b: bg.b() as f32 / 255.0,
                 a: 1.0,
             }));
-            let vr = model.video_rect();
-            let cells = regions(session, vr);
             for (i, r) in cells {
                 self.ctx.PushAxisAlignedClip(
                     &crate::render_canvas::rect(r),
@@ -2345,13 +2366,16 @@ impl D2d {
                         None,
                     );
                     self.ctx.SetTransform(&identity());
-                    let mut c = D2dCanvas {
-                        ctx: &self.ctx,
-                        write: &self.write,
-                        formats: &mut self.formats,
-                    };
-                    let tip = tip.filter(|_| i.id == session.current().id);
-                    draw_ink(&mut c, i, r, *w as f32, *h as f32, tip);
+                    self.ink.draw(&self.ctx, i.id);
+                    if let Some(s) = i.pending() {
+                        let mut c = D2dCanvas {
+                            ctx: &self.ctx,
+                            write: &self.write,
+                            formats: &mut self.formats,
+                        };
+                        let tip = tip.filter(|_| i.id == session.current().id);
+                        InkView::new(i, r, *w as f32, *h as f32).stroke(&mut c, s, tip);
+                    }
                 } else {
                     let mut c = D2dCanvas {
                         ctx: &self.ctx,
@@ -2593,34 +2617,192 @@ fn pump_input(hwnd: HWND) {
     }
 }
 
-/// Strokes of one picture. `tip` extends the stroke being drawn to where the
-/// pen is predicted to be (window coordinates); it is never stored.
-fn draw_ink(c: &mut dyn Canvas, i: &Instance, r: Rect, w: f32, h: f32, tip: Option<Point>) {
-    let t = &i.transform;
-    let (rw, rh) = if t.quarter_turns % 2 == 0 {
-        (w, h)
-    } else {
-        (h, w)
-    };
-    let scale = (r.w / rw).min(r.h / rh) * t.zoom;
-    let last = i.visible_strokes().count().saturating_sub(1);
-    for (n, s) in i.visible_strokes().enumerate() {
+/// Maps the ink of one picture, shown in `r`, from image to window pixels.
+struct InkView<'a> {
+    t: &'a ViewTransform,
+    r: Rect,
+    image: (f32, f32),
+    scale: f32,
+}
+impl<'a> InkView<'a> {
+    fn new(i: &'a Instance, r: Rect, w: f32, h: f32) -> Self {
+        let t = &i.transform;
+        let (rw, rh) = if t.quarter_turns.is_multiple_of(2) {
+            (w, h)
+        } else {
+            (h, w)
+        };
+        Self {
+            t,
+            r,
+            image: (w, h),
+            scale: (r.w / rw).min(r.h / rh) * t.zoom,
+        }
+    }
+    /// Draw `s` smoothed. `tip` extends it to where the pen is predicted to be
+    /// (window coordinates); it is never stored.
+    fn stroke(&self, c: &mut dyn Canvas, s: &Stroke, tip: Option<Point>) {
+        let (w, h, r) = (self.image.0, self.image.1, self.r);
         let mut p: Vec<_> = s
             .points
             .iter()
             .map(|p| {
-                let q = t.image_to_screen(w, h, r.w, r.h, *p);
+                let q = self.t.image_to_screen(w, h, r.w, r.h, *p);
                 (q.x + r.x, q.y + r.y)
             })
-            .collect::<Vec<_>>();
-        if let (true, true, Some(t)) = (n == last, i.drawing(), tip) {
+            .collect();
+        if let Some(t) = tip {
             p.push((t.x, t.y));
         }
         c.stroke_path(
             &crate::canvas::smooth(&p, INK_TOLERANCE),
             Color(s.color),
-            s.width * scale,
+            s.width * self.scale,
         );
+    }
+}
+
+/// Every stroke of one picture, drawn afresh. `tip` extends the stroke being
+/// drawn to where the pen is predicted to be.
+fn draw_ink(c: &mut dyn Canvas, i: &Instance, r: Rect, w: f32, h: f32, tip: Option<Point>) {
+    let v = InkView::new(i, r, w, h);
+    for s in &i.strokes {
+        v.stroke(c, s, None);
+    }
+    if let Some(s) = i.pending() {
+        v.stroke(c, s, tip);
+    }
+}
+
+/// The finished strokes of each picture on screen, drawn once into a bitmap
+/// over its region and reused while the strokes and the view stay the same.
+/// Tessellating a full board takes 10 ms or more; this way a frame only
+/// tessellates the stroke being drawn.
+#[derive(Default)]
+struct InkLayers(HashMap<u64, InkLayer>);
+struct InkLayer {
+    bitmap: ID2D1Bitmap1,
+    /// Window pixel of the top-left corner, whole so that drawing the bitmap
+    /// back does not resample it.
+    origin: (f32, f32),
+    size: (u32, u32),
+    /// What it was drawn for: the view, the region and the picture size.
+    view: (ViewTransform, Rect, (f32, f32)),
+    /// Ids of the strokes on it, oldest first.
+    drawn: Vec<u64>,
+}
+impl InkLayers {
+    /// Bring the layer of `i`, shown in `r`, up to date. Strokes added since
+    /// are drawn onto it; any other change (undo, erase, a new view) redraws
+    /// it. Call outside a frame; `c.ctx` is left drawing to `target`.
+    unsafe fn update(
+        &mut self,
+        c: &mut D2dCanvas,
+        target: Option<&ID2D1Bitmap1>,
+        i: &Instance,
+        r: Rect,
+        image: (f32, f32),
+    ) -> Result<()> {
+        let view = (i.transform, r, image);
+        let old = self.0.get(&i.id);
+        if old.is_none() && i.strokes.is_empty() {
+            return Ok(());
+        }
+        let ids = i.strokes.iter().map(|s| s.id);
+        let kept = old
+            .filter(|l| l.view == view && ids.take(l.drawn.len()).eq(l.drawn.iter().copied()))
+            .map(|l| l.drawn.len());
+        if kept == Some(i.strokes.len()) {
+            return Ok(());
+        }
+        let origin = (r.x.floor(), r.y.floor());
+        let size = (
+            (r.right().ceil() - origin.0).max(1.0) as u32,
+            (r.bottom().ceil() - origin.1).max(1.0) as u32,
+        );
+        unsafe {
+            let bitmap = match old {
+                Some(l) if l.size == size => l.bitmap.clone(),
+                _ => c.ctx.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: size.0,
+                        height: size.1,
+                    },
+                    None,
+                    0,
+                    &D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                        ..Default::default()
+                    },
+                )?,
+            };
+            let mut drawn = match (self.0.remove(&i.id), kept) {
+                (Some(l), Some(_)) => l.drawn,
+                _ => Vec::new(),
+            };
+            c.ctx.SetTarget(&bitmap);
+            c.ctx.BeginDraw();
+            c.ctx
+                .SetTransform(&Matrix3x2::translation(-origin.0, -origin.1));
+            if kept.is_none() {
+                c.ctx.Clear(Some(&D2D1_COLOR_F::default()));
+            }
+            let v = InkView::new(i, r, image.0, image.1);
+            for s in &i.strokes[drawn.len()..] {
+                v.stroke(c, s, None);
+                drawn.push(s.id);
+            }
+            let done = c.ctx.EndDraw(None, None);
+            c.ctx.SetTransform(&identity());
+            match target {
+                Some(t) => c.ctx.SetTarget(t),
+                None => c.ctx.SetTarget(None::<&ID2D1Image>),
+            }
+            done?;
+            self.0.insert(
+                i.id,
+                InkLayer {
+                    bitmap,
+                    origin,
+                    size,
+                    view,
+                    drawn,
+                },
+            );
+        }
+        Ok(())
+    }
+    /// Draw the layer of picture `id`, if it has any ink, during a frame.
+    unsafe fn draw(&self, ctx: &ID2D1DeviceContext, id: u64) {
+        let Some(l) = self.0.get(&id).filter(|l| !l.drawn.is_empty()) else {
+            return;
+        };
+        let (x, y) = l.origin;
+        unsafe {
+            ctx.DrawBitmap(
+                &l.bitmap,
+                Some(&D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + l.size.0 as f32,
+                    bottom: y + l.size.1 as f32,
+                }),
+                1.0,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+                None,
+            );
+        }
+    }
+    /// Let go of layers of pictures no longer on screen.
+    fn retain(&mut self, keep: impl Fn(u64) -> bool) {
+        self.0.retain(|id, _| keep(*id));
     }
 }
 fn draw_overlay(
@@ -2791,4 +2973,372 @@ fn pointer_ms(info: &POINTER_INFO) -> f64 {
         }
     }
     info.dwTime as f64
+}
+
+/// Direct2D drawn offscreen: ink checks and the frame cost benchmark.
+#[cfg(test)]
+mod d2d_tests {
+    use super::*;
+    use crate::theme::Metrics;
+
+    struct Offscreen {
+        ctx: ID2D1DeviceContext,
+        target: ID2D1Bitmap1,
+        write: IDWriteFactory,
+        formats: HashMap<u32, IDWriteTextFormat>,
+    }
+
+    unsafe fn offscreen(driver: D3D_DRIVER_TYPE, w: u32, h: u32) -> Offscreen {
+        unsafe {
+            let mut device = None;
+            D3D11CreateDevice(
+                None,
+                driver,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .unwrap();
+            let dxgi: IDXGIDevice = device.unwrap().cast().unwrap();
+            let factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap();
+            let ctx = factory
+                .CreateDevice(&dxgi)
+                .unwrap()
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .unwrap();
+            let target = ctx
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: w,
+                        height: h,
+                    },
+                    None,
+                    0,
+                    &D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: BGRA_IGNORE,
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            ctx.SetTarget(&target);
+            Offscreen {
+                ctx,
+                target,
+                write: DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED).unwrap(),
+                formats: HashMap::new(),
+            }
+        }
+    }
+
+    /// The target's pixels, top-down BGRA rows.
+    unsafe fn pixels(o: &Offscreen, w: u32, h: u32) -> Vec<u8> {
+        unsafe {
+            let read = o
+                .ctx
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: w,
+                        height: h,
+                    },
+                    None,
+                    0,
+                    &D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: BGRA_IGNORE,
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ
+                            | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            read.CopyFromBitmap(None, &o.target, None).unwrap();
+            let map = read.Map(D2D1_MAP_OPTIONS_READ).unwrap();
+            let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+            for y in 0..h as usize {
+                out.extend_from_slice(std::slice::from_raw_parts(
+                    map.bits.add(y * map.pitch as usize),
+                    w as usize * 4,
+                ));
+            }
+            read.Unmap().unwrap();
+            out
+        }
+    }
+
+    /// A frame of the ink of `i` shown in `r` over grey, from `layers` when
+    /// given and drawn directly otherwise.
+    unsafe fn ink_frame(
+        o: &mut Offscreen,
+        mut layers: Option<&mut InkLayers>,
+        i: &Instance,
+        r: Rect,
+        size: (u32, u32),
+    ) -> Vec<u8> {
+        const IMAGE: (f32, f32) = (640.0, 480.0);
+        unsafe {
+            let mut c = D2dCanvas {
+                ctx: &o.ctx,
+                write: &o.write,
+                formats: &mut o.formats,
+            };
+            if let Some(l) = layers.as_deref_mut() {
+                l.update(&mut c, Some(&o.target), i, r, IMAGE).unwrap();
+            }
+            o.ctx.BeginDraw();
+            o.ctx.Clear(Some(&D2D1_COLOR_F {
+                r: 0.3,
+                g: 0.4,
+                b: 0.5,
+                a: 1.0,
+            }));
+            o.ctx.PushAxisAlignedClip(
+                &crate::render_canvas::rect(r),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+            match layers {
+                Some(l) => l.draw(&o.ctx, i.id),
+                None => draw_ink(&mut c, i, r, IMAGE.0, IMAGE.1, None),
+            }
+            o.ctx.PopAxisAlignedClip();
+            o.ctx.EndDraw(None, None).unwrap();
+            pixels(o, size.0, size.1)
+        }
+    }
+
+    fn max_difference(a: &[u8], b: &[u8]) -> u8 {
+        a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
+    }
+
+    /// Ink from its layer looks the same as ink drawn afresh while strokes are
+    /// added, undone, erased and cleared and the view changes, in a region
+    /// that does not start on a whole pixel.
+    #[test]
+    fn layered_ink_matches_ink_drawn_directly() {
+        unsafe {
+            let size = (360, 260);
+            let mut o = offscreen(D3D_DRIVER_TYPE_WARP, size.0, size.1);
+            let r = Rect::new(10.5, 7.25, 330.0, 240.0);
+            let mut s = Session::new();
+            s.current_mut().transform.set_zoom(1.3);
+            s.current_mut().transform.pan_x = 12.0;
+            let blank = ink_frame(&mut o, None, s.current(), r, size);
+            let stroke = |s: &mut Session, k: usize, color: u32| {
+                let i = s.current_mut();
+                let at = |n: usize| Point {
+                    x: 40.0 + n as f32 * 9.0,
+                    y: 60.0 + k as f32 * 70.0 + 35.0 * (n as f32 * 0.35 + k as f32).sin(),
+                };
+                i.pen_begin(at(0), color, 3.0 + k as f32);
+                for n in 1..60 {
+                    i.pen_append(at(n));
+                }
+                i.pen_end();
+            };
+            let mut layers = InkLayers::default();
+            let mut check = |s: &Session, what: &str| {
+                let direct = ink_frame(&mut o, None, s.current(), r, size);
+                let layered = ink_frame(&mut o, Some(&mut layers), s.current(), r, size);
+                let off = max_difference(&direct, &layered);
+                assert!(off <= 3, "{what}: off by {off}");
+                direct
+            };
+            for (k, color) in [0xFFFF1000, 0xFF326ED9, 0x8066D552].into_iter().enumerate() {
+                stroke(&mut s, k, color);
+            }
+            let three = check(&s, "three strokes");
+            assert!(max_difference(&three, &blank) > 100, "ink was drawn");
+            stroke(&mut s, 3, 0xFF000000);
+            check(&s, "one more, added to the layer");
+            assert!(s.current_mut().undo());
+            assert_eq!(check(&s, "undone"), three);
+            let middle = s.current().strokes[1].points[30];
+            assert_eq!(s.current_mut().erase_at(middle, 2.0), 1);
+            check(&s, "erased");
+            s.current_mut().transform.set_zoom(0.8);
+            check(&s, "zoomed out");
+            s.current_mut().clear();
+            assert_eq!(check(&s, "cleared"), blank);
+        }
+    }
+
+    /// 40 strokes of 400 samples each across a 1920x1080 picture: a full board.
+    fn busy_session() -> Session {
+        let mut s = Session::new();
+        for k in 0..40 {
+            let i = s.current_mut();
+            let y0 = 40.0 + k as f32 * 25.0;
+            i.pen_begin(Point { x: 50.0, y: y0 }, 0xFFFF1000, 3.0);
+            for n in 1..400 {
+                let x = 50.0 + n as f32 * 4.5;
+                i.pen_append(Point {
+                    x,
+                    y: y0 + (x / 40.0).sin() * 12.0,
+                });
+            }
+            i.pen_end();
+        }
+        s
+    }
+
+    fn time(label: &str, frames: u32, mut frame: impl FnMut()) {
+        for _ in 0..10 {
+            frame();
+        }
+        let start = Instant::now();
+        for _ in 0..frames {
+            frame();
+        }
+        let ms = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        println!("{label:40} {ms:7.3} ms/frame");
+    }
+
+    /// cargo test --release --lib render_cost -- --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore]
+    fn render_cost() {
+        unsafe {
+            let (w, h) = (2560u32, 1440u32);
+            let mut o = offscreen(D3D_DRIVER_TYPE_HARDWARE, w, h);
+            let mut model = Model::new(Metrics::for_window(120, w));
+            model.resize(w as f32, h as f32);
+            model.has_frame = true;
+            let session = busy_session();
+            let rect = Rect::new(0.0, 0.0, w as f32, h as f32);
+            let frame = vec![128u8; 1920 * 1080 * 4];
+            let video = o
+                .ctx
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: 1920,
+                        height: 1080,
+                    },
+                    None,
+                    0,
+                    &D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: BGRA_IGNORE,
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            // Split the ink cost: smoothing alone, and stroking raw vs smoothed points.
+            let screen: Vec<Vec<(f32, f32)>> = session
+                .current()
+                .visible_strokes()
+                .map(|s| {
+                    s.points
+                        .iter()
+                        .map(|p| (p.x * 2560.0 / 1920.0, p.y * 2560.0 / 1920.0))
+                        .collect()
+                })
+                .collect();
+            time("smooth() only (CPU)", 120, || {
+                for p in &screen {
+                    std::hint::black_box(crate::canvas::smooth(p, INK_TOLERANCE));
+                }
+            });
+            let smoothed: Vec<_> = screen
+                .iter()
+                .map(|p| crate::canvas::smooth(p, INK_TOLERANCE))
+                .collect();
+            let count = |sets: &[Vec<(f32, f32)>]| sets.iter().map(Vec::len).sum::<usize>();
+            println!("points: {} sampled, {} smoothed", count(&screen), count(&smoothed));
+            for (label, sets) in [("stroke raw points", &screen), ("stroke smoothed points", &smoothed)] {
+                time(label, 120, || {
+                    o.ctx.BeginDraw();
+                    o.ctx.Clear(None);
+                    let mut c = D2dCanvas {
+                        ctx: &o.ctx,
+                        write: &o.write,
+                        formats: &mut o.formats,
+                    };
+                    for p in sets.iter() {
+                        c.stroke_path(p, Color(0xFFFF1000), 4.0);
+                    }
+                    o.ctx.EndDraw(None, None).unwrap();
+                });
+            }
+            #[derive(Clone, Copy, PartialEq)]
+            enum Ink {
+                None,
+                /// Every stroke tessellated each frame, as before the layers.
+                Direct,
+                /// From an up-to-date layer.
+                Cached,
+                /// The layer redrawn every frame, as while panning.
+                Moving,
+            }
+            let mut layers = InkLayers::default();
+            let mut moving = session.clone();
+            let mut run = |label: &str, ui: bool, ink: Ink, upload: bool| {
+                time(label, 120, || {
+                    if upload {
+                        video
+                            .CopyFromMemory(None, frame.as_ptr() as *const _, 1920 * 4)
+                            .unwrap();
+                    }
+                    let shown = if ink == Ink::Moving {
+                        let t = &mut moving.current_mut().transform;
+                        t.pan_x = 1.0 - t.pan_x;
+                        moving.current()
+                    } else {
+                        session.current()
+                    };
+                    if matches!(ink, Ink::Cached | Ink::Moving) {
+                        let mut c = D2dCanvas {
+                            ctx: &o.ctx,
+                            write: &o.write,
+                            formats: &mut o.formats,
+                        };
+                        layers
+                            .update(&mut c, Some(&o.target), shown, rect, (1920.0, 1080.0))
+                            .unwrap();
+                    }
+                    o.ctx.BeginDraw();
+                    o.ctx.Clear(None);
+                    if upload {
+                        o.ctx.DrawBitmap(
+                            &video,
+                            Some(&crate::render_canvas::rect(rect)),
+                            1.0,
+                            D2D1_INTERPOLATION_MODE_LINEAR,
+                            None,
+                            None,
+                        );
+                    }
+                    let mut c = D2dCanvas {
+                        ctx: &o.ctx,
+                        write: &o.write,
+                        formats: &mut o.formats,
+                    };
+                    match ink {
+                        Ink::Direct => draw_ink(&mut c, shown, rect, 1920.0, 1080.0, None),
+                        Ink::Cached | Ink::Moving => layers.draw(&o.ctx, shown.id),
+                        Ink::None => {}
+                    }
+                    if ui {
+                        model.draw(&mut c);
+                    }
+                    o.ctx.EndDraw(None, None).unwrap();
+                });
+            };
+            run("clear only", false, Ink::None, false);
+            run("toolbar", true, Ink::None, false);
+            run("ink: every stroke each frame", false, Ink::Direct, false);
+            run("ink: from its layer", false, Ink::Cached, false);
+            run("ink: layer redrawn (panning)", false, Ink::Moving, false);
+            run("video upload + draw (1080p)", false, Ink::None, true);
+            run("all, ink from its layer", true, Ink::Cached, true);
+        }
+    }
 }
