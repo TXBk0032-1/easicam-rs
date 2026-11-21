@@ -463,11 +463,12 @@ impl Model {
         self.layout().toolbar_top
     }
 
-    /// Area available to the live or photo surface above the toolbar.
+    /// Area of the live or photo surface: the whole window, under the toolbar.
     pub fn video_rect(&self) -> Rect {
-        // 4419 keeps the board full width; the sidebar covers its right edge.
-        let (w, _) = self.size;
-        Rect::new(0.0, 0.0, w.max(1.0), self.toolbar_top())
+        // 4419's board fills the whole window: the toolbar floats over its bottom
+        // edge and the sidebar over its right edge, so nothing is cut off.
+        let (w, h) = self.size;
+        Rect::new(0.0, 0.0, w.max(1.0), h.max(1.0))
     }
 
     /// Live cell that has no frame yet. With no SC06 attached this is 4419's
@@ -3143,5 +3144,16 @@ mod tests {
         let focus = form_control(&m, Hit::Popup(Command::FocusAuto));
         // Disabled without an open camera; a checked plain choice stays inert.
         assert_eq!(click(&mut m, centre(focus)), None);
+    }
+
+    #[test]
+    fn board_runs_under_the_toolbar_to_the_window_bottom() {
+        for (w, h) in [(1280.0, 760.0), (1920.0, 1080.0)] {
+            let mut m = Model::new(Metrics::BASE);
+            m.resize(w, h);
+            let v = m.video_rect();
+            assert_eq!((v.x, v.y, v.w, v.h), (0.0, 0.0, w, h));
+            assert!(m.toolbar_top() < v.bottom());
+        }
     }
 }
