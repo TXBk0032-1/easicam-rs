@@ -850,6 +850,8 @@ impl Ui {
     }
     fn hidden(&mut self, hwnd: HWND) {
         self.visible = false;
+        // A held picture never outlives the window (it would look like a hang).
+        self.frozen = false;
         self.contacts.clear();
         self.drag = None;
         self.pinch = None;
@@ -1423,6 +1425,10 @@ impl Ui {
                     if let Err(e) = self.store.save_settings(s) {
                         self.toast(hwnd, format!("设置保存失败：{e}"));
                     }
+                    self.frozen = false;
+                    self.auto_brightness = true;
+                    self.picture = crate::ui::PictureKind::Image;
+                    self.focus_auto = true;
                     self.control(DeviceCommand::SelectCamera(link));
                 }
                 if !self.session.comparison_active {
@@ -1892,6 +1898,7 @@ impl Ui {
                 if let Some(f) = self.current.take() {
                     let _ = self.recycle.send(f.data);
                 }
+                self.frozen = false;
                 self.send(Event::DeviceLost(epoch));
             }
             // Any camera: a Seewo opens by itself, others join the camera list.
