@@ -556,7 +556,6 @@ fn sound(s: &Session, seed: u64) {
 /// without a panic: the photo shown is there, the cells keep the layout
 /// rules, and every picture keeps an id of its own.
 #[test]
-#[ignore = "缺陷 F-13：恢复文件里的会话不做一致性检查，当前照片缺失时首次绘制即 panic，重复的编号和格子让批注落错画面"]
 fn damaged_recovered_sessions_do_not_panic() {
     let mut panics = vec![];
     for seed in seeds(iterations(3000)) {
@@ -586,7 +585,7 @@ fn damaged_recovered_sessions_do_not_panic() {
     }
     assert!(
         panics.is_empty(),
-        "{} panics, e.g.\n{}",
+        "{} sessions broken, e.g.\n{}",
         panics.len(),
         panics[..panics.len().min(8)].join("\n")
     );

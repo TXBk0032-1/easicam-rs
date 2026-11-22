@@ -635,6 +635,7 @@ impl Cell {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "LoadedSession")]
 pub struct Session {
     next_id: u64,
     current_source: Source,
@@ -977,6 +978,229 @@ impl Session {
         }
         self.cells[src].area = target;
         Ok(())
+    }
+}
+
+/// A session as a recovery file holds it, before [`Session::repair`].
+#[derive(Deserialize)]
+struct LoadedSession {
+    next_id: u64,
+    current_source: Source,
+    live: Instance,
+    photos: BTreeMap<u64, Instance>,
+    comparison_active: bool,
+    cells: Vec<Cell>,
+    active_cell: Option<u64>,
+    fullscreen: Option<(u64, Vec<(u64, Area)>)>,
+}
+
+impl From<LoadedSession> for Session {
+    fn from(l: LoadedSession) -> Self {
+        let mut s = Self {
+            next_id: l.next_id,
+            current_source: l.current_source,
+            live: l.live,
+            photos: l.photos,
+            comparison_active: l.comparison_active,
+            cells: l.cells,
+            active_cell: l.active_cell,
+            fullscreen: l.fullscreen,
+        };
+        s.repair();
+        s
+    }
+}
+
+/// Where `n` cells go, as [`Session::add_comparison`] lays them out.
+fn default_areas(n: usize) -> &'static [Area] {
+    match n {
+        0 => &[],
+        1 => &[Area::LEFT],
+        2 => &[Area::LEFT, Area::RIGHT],
+        3 => &[Area::TOP_LEFT, Area::TOP_RIGHT, Area::BOTTOM_LEFT],
+        _ => &[
+            Area::TOP_LEFT,
+            Area::TOP_RIGHT,
+            Area::BOTTOM_LEFT,
+            Area::BOTTOM_RIGHT,
+        ],
+    }
+}
+
+/// Whether `areas` lie on the board without overlapping.
+fn sound_layout(areas: &[Area]) -> bool {
+    areas.iter().all(|a| a.valid())
+        && areas
+            .iter()
+            .enumerate()
+            .all(|(i, a)| areas[i + 1..].iter().all(|b| !a.overlaps(*b)))
+}
+
+impl Stroke {
+    /// Drop what a damaged file holds that ink cannot use.
+    fn repair(&mut self) {
+        self.points.retain(|p| p.x.is_finite() && p.y.is_finite());
+        if !(self.width.is_finite() && self.width > 0.0) {
+            self.width = 2.0;
+        }
+        for p in &mut self.pressure {
+            *p = if p.is_finite() {
+                p.clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+        }
+    }
+}
+
+impl Instance {
+    /// Values a damaged file may hold that ink and the view cannot use.
+    fn repair(&mut self) {
+        let t = &mut self.transform;
+        t.set_zoom(t.zoom);
+        for pan in [&mut t.pan_x, &mut t.pan_y] {
+            if !pan.is_finite() {
+                *pan = 0.0;
+            }
+        }
+        t.quarter_turns %= 4;
+        self.strokes.iter_mut().for_each(Stroke::repair);
+        for edit in &mut self.history {
+            match edit {
+                Edit::Added => {}
+                Edit::Erased(v) | Edit::Cut { removed: v, .. } => {
+                    v.iter_mut().for_each(|(_, s)| s.repair());
+                }
+                Edit::Cleared(v) => v.iter_mut().for_each(Stroke::repair),
+            }
+        }
+        let extra = self.history.len().saturating_sub(UNDO_LIMIT);
+        self.history.drain(..extra);
+    }
+}
+
+impl Session {
+    /// Make a session read from a file keep the rules the commands keep: a
+    /// damaged file may hold values the program never writes, and the window
+    /// must neither panic on them nor put ink on the wrong picture.
+    fn repair(&mut self) {
+        for (key, i) in &mut self.photos {
+            i.source = Source::Photo(*key);
+        }
+        // At most four cells, one of them live.
+        let mut live = false;
+        self.cells.retain(|c| {
+            let is_live = c.instance.source == Source::Live;
+            let keep = !(is_live && live);
+            live |= is_live;
+            keep
+        });
+        self.cells.truncate(4);
+
+        // Every picture an id of its own, all below the next one.
+        let mut ids: Vec<u64> = [self.live.id]
+            .into_iter()
+            .chain(self.photos.values().map(|i| i.id))
+            .chain(self.cells.iter().map(Cell::id))
+            .collect();
+        let n = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        let top = ids.last().copied().unwrap_or(0);
+        // Far from the end, so new ids never run out and repeat.
+        if ids.len() != n || top >= u64::MAX / 2 || self.next_id >= u64::MAX / 2 {
+            // Renumber; what referred to a cell follows its first copy.
+            let mut next = 1;
+            let mut fresh = || {
+                next += 1;
+                next - 1
+            };
+            self.live.id = fresh();
+            for i in self.photos.values_mut() {
+                i.id = fresh();
+            }
+            let mut renamed = BTreeMap::new();
+            for c in &mut self.cells {
+                let new = fresh();
+                renamed.entry(c.instance.id).or_insert(new);
+                c.instance.id = new;
+            }
+            let rename = |id: u64| renamed.get(&id).copied();
+            self.active_cell = self.active_cell.and_then(rename);
+            self.fullscreen = self.fullscreen.take().and_then(|(id, areas)| {
+                let areas = areas
+                    .into_iter()
+                    .filter_map(|(cell, area)| Some((rename(cell)?, area)))
+                    .collect();
+                Some((rename(id)?, areas))
+            });
+            self.next_id = next;
+        } else {
+            self.next_id = self.next_id.max(top + 1);
+        }
+        // The shown photo, and the photo of every cell, has its instance.
+        let sources: Vec<Source> = [self.current_source]
+            .into_iter()
+            .chain(self.cells.iter().map(|c| c.instance.source))
+            .collect();
+        for source in sources {
+            if let Source::Photo(id) = source {
+                self.ensure_photo(id);
+            }
+        }
+
+        // The layout: cells on the board without overlapping, or one of them
+        // full screen with the places of all of them kept.
+        let cell_ids: Vec<u64> = self.cells.iter().map(Cell::id).collect();
+        if let Some((full, areas)) = &mut self.fullscreen {
+            let saved: Vec<Area> = cell_ids
+                .iter()
+                .filter_map(|id| areas.iter().find(|(c, _)| c == id).map(|(_, a)| *a))
+                .collect();
+            if !cell_ids.contains(full) {
+                self.fullscreen = None;
+            } else if saved.len() == cell_ids.len() && sound_layout(&saved) {
+                *areas = cell_ids.iter().copied().zip(saved).collect();
+            } else {
+                *areas = cell_ids
+                    .iter()
+                    .copied()
+                    .zip(default_areas(cell_ids.len()).iter().copied())
+                    .collect();
+            }
+        }
+        match self.fullscreen.as_ref().map(|(full, _)| *full) {
+            Some(full) => {
+                // The others keep their places while one fills the board.
+                let saved = self
+                    .fullscreen
+                    .as_ref()
+                    .map(|(_, a)| a.clone())
+                    .unwrap_or_default();
+                for (c, (_, area)) in self.cells.iter_mut().zip(saved) {
+                    c.area = if c.id() == full { Area::FULL } else { area };
+                }
+            }
+            None => {
+                let areas: Vec<Area> = self.cells.iter().map(|c| c.area).collect();
+                if !sound_layout(&areas) {
+                    for (c, area) in self.cells.iter_mut().zip(default_areas(areas.len())) {
+                        c.area = *area;
+                    }
+                }
+            }
+        }
+        if self.active_cell.is_none_or(|id| !cell_ids.contains(&id)) {
+            self.active_cell = self.fullscreen_cell_id().or(cell_ids.first().copied());
+        }
+        if self.cells.is_empty() {
+            self.comparison_active = false;
+        }
+        self.live.repair();
+        self.photos.values_mut().for_each(Instance::repair);
+        for c in &mut self.cells {
+            c.instance.repair();
+        }
     }
 }
 
