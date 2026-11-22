@@ -437,8 +437,7 @@ impl LockedFrame {
                     buffer.Lock(&mut start, None, Some(&mut len))?;
                     let row0 = if stride < 0 {
                         (stride.unsigned_abs() as usize)
-                            .checked_mul(height.saturating_sub(1) as usize)
-                            .unwrap_or(usize::MAX)
+                            .saturating_mul(height.saturating_sub(1) as usize)
                     } else {
                         0
                     };
@@ -509,7 +508,7 @@ fn convert_yuy2(
         return false;
     };
     let pitch = stride.unsigned_abs() as usize;
-    if width == 0 || width % 2 != 0 || height == 0 || pitch < row {
+    if width == 0 || !width.is_multiple_of(2) || height == 0 || pitch < row {
         return false;
     }
     let Some(span) = pitch.checked_mul(height - 1) else {
@@ -798,8 +797,13 @@ mod tests {
                     &mut out
                 ));
                 conversion_time += start.elapsed();
-                assert!(out.chunks_exact(4).all(|pixel| pixel[3] == 255));
-                assert!(out.chunks_exact(4).any(|pixel| pixel[0] != pixel[2]));
+                assert!(out.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
+                assert!(
+                    out.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|pixel| pixel[0] != pixel[2])
+                );
                 frames += 1;
             }
             assert!(frames >= 3, "only decoded {frames} frames");

@@ -607,7 +607,7 @@ fn bgra_to_rgba(pixels: &Pixels) -> io::Result<RgbaImage> {
         ));
     }
     let mut rgba = Vec::with_capacity(expected);
-    for px in pixels.data.chunks_exact(4) {
+    for px in pixels.data.as_chunks::<4>().0 {
         rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
     }
     RgbaImage::from_raw(pixels.width, pixels.height, rgba)
@@ -617,7 +617,7 @@ fn bgra_to_rgba(pixels: &Pixels) -> io::Result<RgbaImage> {
 fn image_to_pixels(image: DynamicImage) -> Pixels {
     let rgba = image.to_rgba8();
     let mut data = Vec::with_capacity(rgba.as_raw().len());
-    for px in rgba.as_raw().chunks_exact(4) {
+    for px in rgba.as_raw().as_chunks::<4>().0 {
         data.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
     }
     Pixels {
@@ -877,7 +877,7 @@ fn image_error(err: impl std::fmt::Display) -> io::Error {
 }
 
 fn lock_error<T>(_: std::sync::PoisonError<T>) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, "storage state lock poisoned")
+    io::Error::other("storage state lock poisoned")
 }
 
 #[cfg(test)]

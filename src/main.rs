@@ -107,7 +107,13 @@ mod win {
         }
         let first = first.unwrap_or_default();
         let fps = (frames - 1) as f64 / (t1.elapsed() - first).as_secs_f64();
-        let mean = buf.chunks_exact(4).map(|p| p[1] as u64).sum::<u64>() / (buf.len() / 4) as u64;
+        let mean = buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[1] as u64)
+            .sum::<u64>()
+            / (buf.len() / 4) as u64;
         Ok(format!(
             "first frame {first:?}, {fps:.1} fps, {empty} empty reads, mean green {mean}"
         ))

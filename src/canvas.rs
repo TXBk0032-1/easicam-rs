@@ -57,7 +57,7 @@ impl Color {
     /// This colour composited over an opaque `back`, for targets without alpha.
     pub fn over(self, back: Color) -> Color {
         let a = self.a() as u32;
-        let mix = |f: u8, b: u8| ((f as u32 * a + b as u32 * (255 - a)) / 255) as u32;
+        let mix = |f: u8, b: u8| (f as u32 * a + b as u32 * (255 - a)) / 255;
         Color(
             0xFF00_0000
                 | mix(self.r(), back.r()) << 16

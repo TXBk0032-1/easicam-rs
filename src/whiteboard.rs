@@ -310,8 +310,8 @@ impl Version {
         let mut parts = text.split('.').map(str::parse::<u32>);
         let major = parts.next()?.ok()?;
         let minor = parts.next()?.ok()?;
-        let build = parts.next().map(|part| part.ok()).flatten().unwrap_or(0);
-        let revision = parts.next().map(|part| part.ok()).flatten().unwrap_or(0);
+        let build = parts.next().and_then(|part| part.ok()).unwrap_or(0);
+        let revision = parts.next().and_then(|part| part.ok()).unwrap_or(0);
         if parts.next().is_some() {
             return None;
         }

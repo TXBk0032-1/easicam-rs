@@ -302,8 +302,10 @@ fn select_hid_path<'a>(
 
 unsafe fn write_hid_report(handle: HANDLE, command: &[u8]) -> Result<()> {
     unsafe {
-        let mut attributes = HIDD_ATTRIBUTES::default();
-        attributes.Size = size_of::<HIDD_ATTRIBUTES>() as u32;
+        let mut attributes = HIDD_ATTRIBUTES {
+            Size: size_of::<HIDD_ATTRIBUTES>() as u32,
+            ..Default::default()
+        };
         if !HidD_GetAttributes(handle, &mut attributes) {
             return Err(Error::from_thread());
         }
@@ -357,8 +359,10 @@ fn interface_chains(class: &windows::core::GUID) -> Result<Vec<(String, Vec<Stri
         let _cleanup = DeviceInfoSet(set);
         let mut result = Vec::new();
         for index in 0.. {
-            let mut interface = SP_DEVICE_INTERFACE_DATA::default();
-            interface.cbSize = size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+            let mut interface = SP_DEVICE_INTERFACE_DATA {
+                cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+                ..Default::default()
+            };
             if SetupDiEnumDeviceInterfaces(set, None, class, index, &mut interface).is_err() {
                 break;
             }
@@ -373,8 +377,10 @@ fn interface_chains(class: &windows::core::GUID) -> Result<Vec<(String, Vec<Stri
                 .as_mut_ptr()
                 .cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
             (*detail).cbSize = if size_of::<usize>() == 8 { 8 } else { 6 };
-            let mut info = SP_DEVINFO_DATA::default();
-            info.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
+            let mut info = SP_DEVINFO_DATA {
+                cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
             if SetupDiGetDeviceInterfaceDetailW(
                 set,
                 &interface,

@@ -241,7 +241,9 @@ impl Worker {
                                         .map_err(|e| io::Error::other(e.to_string())),
                                 ));
                                 view.post(WM_APP_WORK);
-                                let notice = match crate::whiteboard::send(&[saved.path.clone()]) {
+                                let notice = match crate::whiteboard::send(std::slice::from_ref(
+                                    &saved.path,
+                                )) {
                                     Ok(()) => "已发送到希沃白板".into(),
                                     Err(e) => format!("照片已保存，发送失败：{e}"),
                                 };
@@ -3318,7 +3320,8 @@ unsafe fn app_icon(instance: HINSTANCE, metric: SYSTEM_METRICS_INDEX) -> HICON {
         let size = GetSystemMetrics(metric);
         LoadImageW(
             Some(instance),
-            windows::core::PCWSTR(1 as *const u16),
+            // MAKEINTRESOURCE(1): the icon resource build.rs embeds.
+            windows::core::PCWSTR(std::ptr::without_provenance(1)),
             IMAGE_ICON,
             size,
             size,
