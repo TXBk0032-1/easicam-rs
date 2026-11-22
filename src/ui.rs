@@ -648,6 +648,28 @@ impl Model {
             .is_some_and(|at| at.elapsed() < POPUP_FADE)
     }
 
+    /// Centre of toolbar item `id`, for tests that drive the model by clicks.
+    #[cfg(test)]
+    pub(crate) fn item_center(&self, id: &str) -> Option<(f32, f32)> {
+        let l = self.layout();
+        l.items
+            .iter()
+            .find(|(i, _)| self.items[*i].id == id)
+            .map(|(_, r)| (r.x + r.w / 2.0, r.y + r.h / 2.0))
+    }
+
+    /// Finish the sidebar slide and popup fade at once, for still pictures.
+    #[cfg(test)]
+    pub(crate) fn settle(&mut self) {
+        if let Some(t) = self.panel_transition.as_mut() {
+            t.started = Instant::now() - PANEL_TRANSITION_DURATION;
+            self.advance_panel_transition();
+        }
+        if self.overlay_opened.is_some() {
+            self.overlay_opened = Some(Instant::now() - POPUP_FADE);
+        }
+    }
+
     fn popup_opacity(&self) -> f32 {
         self.overlay_opened.map_or(1.0, |at| {
             (at.elapsed().as_secs_f32() / POPUP_FADE.as_secs_f32()).min(1.0)

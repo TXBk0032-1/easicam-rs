@@ -4253,4 +4253,367 @@ mod d2d_tests {
             run("all, ink from its layer", true, Ink::Cached, true);
         }
     }
+
+    // --- README screenshots --------------------------------------------------
+
+    /// Size of the made-up presenter picture: 4:3, like the SC06's sensor.
+    const DOC: (u32, u32) = (1920, 1440);
+
+    /// A worksheet on a desk, drawn as the presenter would see it. `kind`
+    /// picks the page, so photos in the sidebar differ.
+    unsafe fn document(o: &mut Offscreen, kind: usize) -> ID2D1Bitmap1 {
+        let (w, h) = DOC;
+        unsafe {
+            let bmp = o
+                .ctx
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: w,
+                        height: h,
+                    },
+                    None,
+                    0,
+                    &D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: BGRA_IGNORE,
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            o.ctx.SetTarget(&bmp);
+            o.ctx.BeginDraw();
+            o.ctx.Clear(Some(&D2D1_COLOR_F {
+                r: 0.42,
+                g: 0.34,
+                b: 0.27,
+                a: 1.0,
+            }));
+            let mut c = D2dCanvas {
+                ctx: &o.ctx,
+                write: &o.write,
+                formats: &mut o.formats,
+            };
+            let ink = Color(0xFF2B2B2B);
+            let soft = Color(0xFF7A7A7A);
+            let paper = Rect::new(300.0, 70.0, 1320.0, 1300.0);
+            c.fill_round_rect(
+                Rect::new(paper.x + 14.0, paper.y + 18.0, paper.w, paper.h),
+                6.0,
+                Color(0x55000000),
+            );
+            c.fill_round_rect(paper, 6.0, Color(0xFFFBFAF6));
+            let line = |c: &mut D2dCanvas, s: &str, y: f32, size: f32, color: Color| {
+                c.text_in(
+                    s,
+                    Rect::new(paper.x + 90.0, y, paper.w - 180.0, size * 1.6),
+                    size,
+                    color,
+                    crate::canvas::Align::Left,
+                );
+            };
+            let (title, sub, lines): (&str, &str, &[&str]) = match kind {
+                0 => (
+                    "第三章  二次函数",
+                    "3.2  二次函数 y = ax² + bx + c 的图像和性质",
+                    &[
+                        "例 1  画出函数 y = x² − 2x − 3 的图像，并回答：",
+                        "（1）抛物线的开口方向和对称轴；",
+                        "（2）顶点坐标；",
+                        "（3）抛物线与 x 轴的交点坐标。",
+                    ],
+                ),
+                1 => (
+                    "实验记录：探究凸透镜成像规律",
+                    "实验器材：光具座、凸透镜（f = 10 cm）、蜡烛、光屏",
+                    &[
+                        "物距 u = 30 cm，像距 v = 15 cm：倒立、缩小的实像",
+                        "物距 u = 20 cm，像距 v = 20 cm：倒立、等大的实像",
+                        "物距 u = 15 cm，像距 v = 30 cm：倒立、放大的实像",
+                        "结论：物距大于二倍焦距时，成倒立、缩小的实像。",
+                    ],
+                ),
+                2 => (
+                    "古诗词默写",
+                    "《登鹳雀楼》  王之涣",
+                    &[
+                        "白日依山尽，黄河入海流。",
+                        "欲穷千里目，更上一层楼。",
+                        "",
+                        "赏析：后两句寓理于景，表达积极向上的进取精神。",
+                    ],
+                ),
+                _ => (
+                    "Unit 3  单词听写",
+                    "Look, listen and write.",
+                    &[
+                        "1. library  图书馆        2. museum  博物馆",
+                        "3. hospital  医院          4. station  车站",
+                        "5. cinema  电影院          6. bookstore  书店",
+                        "7. turn left  向左转      8. go straight  直走",
+                    ],
+                ),
+            };
+            line(&mut c, title, paper.y + 80.0, 64.0, ink);
+            line(&mut c, sub, paper.y + 200.0, 38.0, soft);
+            for (k, s) in lines.iter().enumerate() {
+                line(&mut c, s, paper.y + 320.0 + k as f32 * 78.0, 40.0, ink);
+            }
+            if kind == 0 {
+                // Axes and y = x² − 2x − 3 for x in −1.8..3.8.
+                let (ox, oy, u) = (paper.x + 660.0, paper.y + 900.0, 62.0);
+                let grid = Color(0xFFE2E2E2);
+                for k in -4..=5 {
+                    let x = ox + k as f32 * u;
+                    c.polyline(&[(x, oy - 4.0 * u), (x, oy + 4.6 * u)], grid, 2.0);
+                }
+                for k in -4..=4 {
+                    let y = oy + k as f32 * u;
+                    c.polyline(&[(ox - 4.6 * u, y), (ox + 5.6 * u, y)], grid, 2.0);
+                }
+                c.polyline(&[(ox - 4.8 * u, oy), (ox + 5.8 * u, oy)], ink, 3.0);
+                c.polyline(&[(ox, oy + 4.8 * u), (ox, oy - 4.4 * u)], ink, 3.0);
+                let curve: Vec<(f32, f32)> = (0..=120)
+                    .map(|n| {
+                        let x = -1.8 + n as f32 * 5.6 / 120.0;
+                        (ox + x * u, oy - (x * x - 2.0 * x - 3.0) * u)
+                    })
+                    .collect();
+                c.polyline(&curve, Color(0xFF1F4E8C), 4.0);
+                let small = |c: &mut D2dCanvas, s: &str, x: f32, y: f32| {
+                    c.text(s, Rect::new(x - 40.0, y - 22.0, 80.0, 44.0), 30.0, soft);
+                };
+                small(&mut c, "O", ox - 24.0, oy + 26.0);
+                small(&mut c, "x", ox + 5.6 * u, oy + 30.0);
+                small(&mut c, "y", ox + 26.0, oy - 4.3 * u);
+            } else {
+                for k in 0..5 {
+                    let y = paper.y + 760.0 + k as f32 * 92.0;
+                    c.polyline(
+                        &[(paper.x + 90.0, y), (paper.x + paper.w - 90.0, y)],
+                        Color(0xFFD8D8D8),
+                        2.0,
+                    );
+                }
+            }
+            o.ctx.EndDraw(None, None).unwrap();
+            o.ctx.SetTarget(&o.target);
+            bmp
+        }
+    }
+
+    /// The teacher's marks on the worksheet: the vertex circled, the
+    /// question underlined, an arrow and a tick.
+    fn mark_up(i: &mut Instance) {
+        let red = 0xFFE53935;
+        let blue = 0xFF1E88E5;
+        let stroke = |i: &mut Instance, pts: &[(f32, f32)], color: u32, width: f32| {
+            let (x, y) = pts[0];
+            i.pen_begin(0, Point { x, y }, color, width, None);
+            for &(x, y) in &pts[1..] {
+                i.pen_append(0, Point { x, y }, None);
+            }
+            i.pen_end(0);
+        };
+        // The vertex (1, −4) sits at (1022, 1218) in the picture.
+        let ring: Vec<(f32, f32)> = (0..=64)
+            .map(|n| {
+                let a = n as f32 / 64.0 * std::f32::consts::TAU * 1.08 - 0.6;
+                (1022.0 + 58.0 * a.cos(), 1214.0 + 46.0 * a.sin())
+            })
+            .collect();
+        stroke(i, &ring, red, 6.0);
+        let under: Vec<(f32, f32)> = (0..=40)
+            .map(|n| {
+                (
+                    672.0 + n as f32 * 14.4,
+                    532.0 + (n as f32 * 0.7).sin() * 3.0,
+                )
+            })
+            .collect();
+        stroke(i, &under, red, 5.0);
+        // An arrow to the vertex.
+        stroke(
+            i,
+            &[(1360.0, 1050.0), (1240.0, 1110.0), (1112.0, 1196.0)],
+            blue,
+            5.0,
+        );
+        stroke(
+            i,
+            &[(1128.0, 1150.0), (1112.0, 1196.0), (1160.0, 1192.0)],
+            blue,
+            5.0,
+        );
+        stroke(
+            i,
+            &[(1260.0, 560.0), (1290.0, 600.0), (1360.0, 500.0)],
+            blue,
+            7.0,
+        );
+    }
+
+    /// One whole frame of the window, as `scene` draws it. The live picture
+    /// is page 0; a photo shows the page of its id.
+    unsafe fn frame(
+        o: &mut Offscreen,
+        model: &Model,
+        session: &Session,
+        pictures: &HashMap<u64, ID2D1Bitmap1>,
+        size: (u32, u32),
+    ) -> Vec<u8> {
+        let (dw, dh) = (DOC.0 as f32, DOC.1 as f32);
+        let picture = |source: Source| match source {
+            Source::Live => &pictures[&0],
+            Source::Photo(id) => &pictures[&id],
+        };
+        unsafe {
+            o.ctx.BeginDraw();
+            o.ctx.SetTransform(&identity());
+            let bg = crate::theme::VIDEO_BG;
+            o.ctx.Clear(Some(&D2D1_COLOR_F {
+                r: bg.r() as f32 / 255.0,
+                g: bg.g() as f32 / 255.0,
+                b: bg.b() as f32 / 255.0,
+                a: 1.0,
+            }));
+            for (i, r) in regions(session, model.video_rect()) {
+                o.ctx.PushAxisAlignedClip(
+                    &crate::render_canvas::rect(r),
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+                o.ctx.SetTransform(&transform_matrix(i, r, dw, dh));
+                o.ctx.DrawBitmap(
+                    picture(i.source),
+                    None,
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+                o.ctx.SetTransform(&identity());
+                let mut c = D2dCanvas {
+                    ctx: &o.ctx,
+                    write: &o.write,
+                    formats: &mut o.formats,
+                };
+                draw_ink(&mut c, i, r, dw, dh, &[]);
+                o.ctx.PopAxisAlignedClip();
+            }
+            let mut c = D2dCanvas {
+                ctx: &o.ctx,
+                write: &o.write,
+                formats: &mut o.formats,
+            };
+            model.draw_base(&mut c);
+            for (id, r) in model.thumbnail_rects() {
+                if let Some(bmp) = pictures.get(&id) {
+                    let dest = fit_rect(DOC.0, DOC.1, r);
+                    o.ctx.DrawBitmap(
+                        bmp,
+                        Some(&crate::render_canvas::rect(dest)),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        None,
+                        None,
+                    );
+                }
+            }
+            model.draw_thumbnail_overlays(&mut c);
+            model.draw_top(&mut c);
+            draw_overlay(&mut c, model, session, None, None);
+            o.ctx.EndDraw(None, None).unwrap();
+            pixels(o, size.0, size.1)
+        }
+    }
+
+    fn save_png(path: &std::path::Path, bgra: &[u8], (w, h): (u32, u32)) {
+        let rgba: Vec<u8> = bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[2], p[1], p[0], 255])
+            .collect();
+        image::save_buffer(path, &rgba, w, h, image::ExtendedColorType::Rgba8).unwrap();
+        println!("wrote {}", path.display());
+    }
+
+    /// The README's pictures, of a made-up worksheet (no camera is opened):
+    /// cargo test --lib readme_screenshots -- --ignored --nocapture
+    /// They go to `docs/images`, or to the folder in EASICAM_SHOTS.
+    #[test]
+    #[ignore]
+    fn readme_screenshots() {
+        let dir = std::env::var_os("EASICAM_SHOTS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/images"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let size = (1600u32, 900u32);
+        unsafe {
+            let mut o = offscreen(D3D_DRIVER_TYPE_WARP, size.0, size.1);
+            let mut pictures = HashMap::new();
+            for (id, kind) in [(0u64, 0usize), (1, 1), (2, 2), (3, 3)] {
+                pictures.insert(id, document(&mut o, kind));
+            }
+            let fresh = || {
+                let mut m = Model::new(Metrics::for_window(96, size.0));
+                m.resize(size.0 as f32, size.1 as f32);
+                m.has_frame = true;
+                m.cameras = vec!["希沃展台 SC06".into()];
+                m.current_camera = Some(0);
+                m.camera_is_seewo = true;
+                m.photo_rows = vec![
+                    (1, "物理实验.jpg".into()),
+                    (2, "语文默写.jpg".into()),
+                    (3, "英语听写.jpg".into()),
+                ];
+                m
+            };
+            let click = |m: &mut Model, id: &str| {
+                let (x, y) = m.item_center(id).expect(id);
+                m.pointer_down(x, y);
+                m.pointer_up(x, y);
+                m.settle();
+            };
+            let mut live = Session::new();
+            mark_up(live.current_mut());
+
+            let m = fresh();
+            let shot = frame(&mut o, &m, &live, &pictures, size);
+            save_png(&dir.join("live.png"), &shot, size);
+
+            let mut m = fresh();
+            click(&mut m, "pen");
+            click(&mut m, "pen");
+            let shot = frame(&mut o, &m, &live, &pictures, size);
+            save_png(&dir.join("pen.png"), &shot, size);
+
+            let mut m = fresh();
+            click(&mut m, "adjust");
+            let shot = frame(&mut o, &m, &live, &pictures, size);
+            save_png(&dir.join("adjust.png"), &shot, size);
+
+            let mut m = fresh();
+            click(&mut m, "panel");
+            let shot = frame(&mut o, &m, &live, &pictures, size);
+            save_png(&dir.join("photos.png"), &shot, size);
+
+            let mut m = fresh();
+            // Live last, so it is the active cell and gets the marks.
+            let mut compare = Session::new();
+            for source in [
+                Source::Photo(1),
+                Source::Photo(2),
+                Source::Photo(3),
+                Source::Live,
+            ] {
+                compare.add_comparison(source).unwrap();
+            }
+            mark_up(compare.current_mut());
+            m.compare = true;
+            let shot = frame(&mut o, &m, &compare, &pictures, size);
+            save_png(&dir.join("compare.png"), &shot, size);
+        }
+    }
 }
