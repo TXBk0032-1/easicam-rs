@@ -427,13 +427,20 @@ impl Touches {
     }
 
     /// Where each pen tip writing will be `ahead_ms` from its last sample, by
-    /// at most `max` pixels; none for a tip that has not moved for `stale`.
-    pub fn tips(&self, ahead_ms: f64, stale: Duration, max: f32) -> Vec<(u32, Point)> {
+    /// at most `max` pixels; none for a tip that has not moved for `stale`, nor
+    /// for one slower than `slowest` pixels a millisecond.
+    pub fn tips(
+        &self,
+        ahead_ms: f64,
+        stale: Duration,
+        max: f32,
+        slowest: f64,
+    ) -> Vec<(u32, Point)> {
         self.contacts
             .iter()
             .filter(|(_, c)| c.role == Role::Ink && c.arrived.elapsed() <= stale)
             .filter_map(|(id, c)| {
-                let (x, y) = c.tip.predict(ahead_ms, max)?;
+                let (x, y) = c.tip.predict(ahead_ms, max, slowest)?;
                 Some((*id, Point { x, y }))
             })
             .collect()
@@ -584,7 +591,7 @@ mod tests {
         t.moved(&mut s, &PEN, 3, at(520.0, 400.0, 950.0));
         assert_eq!(s.current().pending().count(), 3);
         // Only the first has samples enough to predict where it goes.
-        let tips = t.tips(12.0, Duration::from_secs(1), 12.0);
+        let tips = t.tips(12.0, Duration::from_secs(1), 12.0, 0.0);
         assert_eq!(tips.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [1]);
         t.up(&mut s, 2, false);
         t.up(&mut s, 1, false);

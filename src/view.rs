@@ -67,13 +67,15 @@ const WM_APP_KEYS: u32 = WM_APP + 7;
 const UI_TIMER: usize = 1;
 const TOAST_TIMER: usize = 2;
 const PANEL_TIMER: usize = 3;
-/// One repaint after a predicted pen tip goes stale, so an overshoot never stays.
 /// Pen prediction (see `ink_predict`): 12 ms past the last sample, at most
 /// 12 DIP, and none once no sample has come for 12 ms (the pen stopped);
-/// while a guess shows, every frame is drawn to check.
+/// while a guess shows, every frame is drawn to check. None either for a pen
+/// slower than 80 DIP a second (back above 120): about 8 cm a second on a
+/// classroom board, slow tracing, whose guess would be a pixel or so.
 const PREDICT_AHEAD_MS: f64 = 12.0;
 const PREDICT_STALE: Duration = Duration::from_millis(12);
 const PREDICT_MAX: f32 = 12.0;
+const PREDICT_SLOWEST: f64 = 0.08;
 /// How far smoothed ink may stray from its true curve, in pixels; Direct2D
 /// flattens curves to the same tolerance.
 const INK_TOLERANCE: f32 = 0.25;
@@ -1950,8 +1952,13 @@ impl Ui {
         if !self.visible {
             return;
         }
-        let max = PREDICT_MAX * self.model.metrics.radius / crate::theme::Metrics::BASE.radius;
-        let tips = self.touches.tips(PREDICT_AHEAD_MS, PREDICT_STALE, max);
+        let dip = self.model.metrics.radius / crate::theme::Metrics::BASE.radius;
+        let tips = self.touches.tips(
+            PREDICT_AHEAD_MS,
+            PREDICT_STALE,
+            PREDICT_MAX * dip,
+            PREDICT_SLOWEST * dip as f64,
+        );
         let Renderer::D2d(r) = &mut self.renderer else {
             self.invalidate(hwnd);
             return;

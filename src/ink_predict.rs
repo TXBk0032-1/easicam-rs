@@ -13,6 +13,13 @@
 //! few samples. So the pen's last move bounds the guess: it goes no further
 //! than that move would at the same pace (with some room to speed up), and
 //! nowhere well off its way; a pen that stopped has none.
+//!
+//! A pen moving very slowly gets no guess either: the guess would be a pixel
+//! or so, mostly the filter's noise, and careful slow drawing shows it as a
+//! wobbling tip. Its speed is the way it went over the last 40 ms or so, not
+//! the filter's, which jumps whenever the pace changes; and the guess comes
+//! back only once the pen is clearly faster again, so a pen near that speed
+//! does not flicker.
 
 /// One axis: state (position, velocity, acceleration) in px, px/ms, px/ms².
 #[derive(Clone, Debug)]
@@ -83,6 +90,11 @@ const SPEEDUP: f32 = 1.5;
 const OFF_WAY: f32 = 0.5;
 /// A guess shorter than this (pixels) is none.
 const SHORTEST: f32 = 0.5;
+/// A pen slowed below the slowest speed gets a guess again only once it goes
+/// this many times as fast.
+const SPEED_BACK: f64 = 1.5;
+/// The pen's speed is how far it went over at least this long.
+const SPEED_SPAN_MS: f64 = 40.0;
 
 #[derive(Clone, Debug, Default)]
 pub struct Predictor {
@@ -91,6 +103,10 @@ pub struct Predictor {
     last: Option<(f64, f32, f32)>,
     before: Option<(f64, f32, f32)>,
     samples: u32,
+    /// The samples of the last [`SPEED_SPAN_MS`], and the one before them.
+    recent: VecDeque<(f64, f32, f32)>,
+    /// The pen went too slowly to guess, and has not yet sped up again.
+    slow: Cell<bool>,
 }
 
 impl Predictor {
@@ -121,14 +137,43 @@ impl Predictor {
         self.before = self.last;
         self.last = Some((t_ms, x, y));
         self.samples += 1;
+        self.recent.push_back((t_ms, x, y));
+        while self
+            .recent
+            .get(1)
+            .is_some_and(|&(t, ..)| t <= t_ms - SPEED_SPAN_MS)
+        {
+            self.recent.pop_front();
+        }
+    }
+
+    /// Pixels a millisecond over the last [`SPEED_SPAN_MS`] or so.
+    fn speed(&self) -> f64 {
+        match (self.recent.front(), self.recent.back()) {
+            (Some(&(t0, x0, y0)), Some(&(t1, x1, y1))) if t1 > t0 => {
+                ((x1 - x0) as f64).hypot((y1 - y0) as f64) / (t1 - t0)
+            }
+            _ => 0.0,
+        }
     }
 
     /// Where the tip will be `ahead_ms` after the last sample, at most `max_px`
     /// from it. None until the filter is stable, nor when the pen's last move
-    /// says it turned or stopped.
-    pub fn predict(&self, ahead_ms: f64, max_px: f32) -> Option<(f32, f32)> {
+    /// says it turned or stopped, nor while it goes slower than `slowest`
+    /// pixels a millisecond (see the module).
+    pub fn predict(&self, ahead_ms: f64, max_px: f32, slowest: f64) -> Option<(f32, f32)> {
         let ((ax, ay), (lt, lx, ly)) = (self.axes.as_ref()?, self.last?);
         if self.samples < STABLE {
+            return None;
+        }
+        let speed = self.speed();
+        let gate = if self.slow.get() {
+            slowest * SPEED_BACK
+        } else {
+            slowest
+        };
+        self.slow.set(speed < gate);
+        if self.slow.get() {
             return None;
         }
         let step = |a: &Axis| a.x[1] * ahead_ms + 0.5 * a.x[2] * ahead_ms * ahead_ms;
@@ -158,6 +203,9 @@ impl Predictor {
         self.last.map(|(t, ..)| t)
     }
 }
+
+use std::cell::Cell;
+use std::collections::VecDeque;
 
 #[cfg(test)]
 mod tests {
@@ -189,7 +237,7 @@ mod tests {
             let (mx, my) = (x + noise.next(), y + noise.next());
             p.push(t, mx, my);
             let (fx, fy) = path(t + ahead);
-            if let Some((px, py)) = p.predict(ahead, max) {
+            if let Some((px, py)) = p.predict(ahead, max, 0.0) {
                 base += ((fx - mx).powi(2) + (fy - my).powi(2)).sqrt();
                 pred += ((fx - px).powi(2) + (fy - py).powi(2)).sqrt();
                 n += 1;
@@ -241,15 +289,44 @@ mod tests {
         for i in 0..20 {
             p.push(i as f64 * 8.0, i as f32 * 16.0, 0.0);
         }
-        let (x, _) = p.predict(16.0, 5.0).unwrap();
+        let (x, _) = p.predict(16.0, 5.0, 0.0).unwrap();
         assert!((x - (19.0 * 16.0 + 5.0)).abs() < 0.01, "{x}");
         // A long pause starts over: nothing to predict from one sample.
         p.push(400.0, 0.0, 0.0);
-        assert!(p.predict(16.0, 5.0).is_none());
+        assert!(p.predict(16.0, 5.0, 0.0).is_none());
         // Repeated time stamps are ignored.
         let before = p.last_time();
         p.push(400.0, 9.0, 9.0);
         assert_eq!(p.last_time(), before);
+    }
+
+    #[test]
+    fn a_slow_pen_gets_no_guess_until_it_clearly_speeds_up() {
+        // Rightwards at `pace` px/ms, a sample every 8 ms, each off by up to
+        // 0.3 px; counting the samples the speed lets a guess through.
+        let mut p = Predictor::default();
+        let mut noise = Noise(3, 0.3);
+        let (mut t, mut x) = (0.0, 0.0);
+        let mut go = |p: &mut Predictor, pace: f32, samples: usize| {
+            let mut guesses = 0;
+            for _ in 0..samples {
+                t += 8.0;
+                x += pace * 8.0;
+                p.push(t, x + noise.next(), noise.next());
+                // Other guards may drop a guess of the noisy pen too.
+                let guess = p.predict(12.0, 18.0, 0.08);
+                assert!(guess.is_none() || !p.slow.get());
+                guesses += (p.samples >= STABLE && !p.slow.get()) as usize;
+            }
+            guesses
+        };
+        assert_eq!(go(&mut p, 0.05, 40), 0, "slow tracing");
+        // Faster, but not clearly faster than the slowest: still none.
+        assert_eq!(go(&mut p, 0.1, 40), 0, "just above the slowest");
+        assert!(go(&mut p, 0.3, 40) > 30, "clearly faster");
+        // Slowing to just above the slowest keeps the guess.
+        assert_eq!(go(&mut p, 0.1, 40), 40, "slowing a little");
+        assert!(go(&mut p, 0.05, 40) < 30, "slow again");
     }
 
     #[test]
@@ -259,20 +336,20 @@ mod tests {
         for i in 0..=30 {
             p.push(i as f64 * 8.0, i as f32 * 10.0, 0.0);
         }
-        let (x, y) = p.predict(12.0, 18.0).unwrap();
+        let (x, y) = p.predict(12.0, 18.0, 0.0).unwrap();
         assert!(x > 314.0 && y.abs() < 0.1, "runs on ahead: {x}");
         // Staying put: no guess, sample after sample (the filter alone guesses
         // back, then on past where the pen is).
         let mut q = p.clone();
         for k in 0..4 {
             q.push(248.0 + 8.0 * k as f64, 300.0, 0.0);
-            assert_eq!(q.predict(12.0, 18.0), None, "still, sample {k}");
+            assert_eq!(q.predict(12.0, 18.0, 0.0), None, "still, sample {k}");
         }
         // Turning back or down, the guess goes the new way at once.
         for (x, y) in [(290.0, 0.0), (300.0, 10.0)] {
             let mut q = p.clone();
             q.push(248.0, x, y);
-            let (gx, gy) = q.predict(12.0, 18.0).unwrap();
+            let (gx, gy) = q.predict(12.0, 18.0, 0.0).unwrap();
             assert!(
                 gx <= 300.0 && (gy - y) * y >= 0.0,
                 "to ({x}, {y}): ({gx}, {gy})"
@@ -284,7 +361,7 @@ mod tests {
         for k in 1..=3 {
             let x = 300.0 + 2.0 * k as f32;
             q.push(240.0 + 8.0 * k as f64, x, 0.0);
-            let guess = q.predict(12.0, 18.0);
+            let guess = q.predict(12.0, 18.0, 0.0);
             assert!(
                 guess.is_none_or(|(g, _)| g <= x + 2.0 * 1.5 * 1.5 + 1e-3),
                 "{guess:?}"
@@ -296,7 +373,7 @@ mod tests {
             let (x, y) = circle(i as f64 * 8.0);
             c.push(i as f64 * 8.0, x, y);
             if i >= STABLE as usize {
-                assert!(c.predict(12.0, 18.0).is_some(), "sample {i}");
+                assert!(c.predict(12.0, 18.0, 0.0).is_some(), "sample {i}");
             }
         }
     }
