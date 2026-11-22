@@ -316,3 +316,278 @@ fn view_transform_round_trips() {
         );
     }
 }
+
+/// A session after some random use: photos, cells, ink and undo steps.
+fn used_session(rng: &mut Rng) -> Session {
+    let mut s = Session::new();
+    for _ in 0..rng.below(30) {
+        match rng.below(9) {
+            0 => s.set_source(random_source(rng)),
+            1 | 2 => {
+                let _ = s.add_comparison(random_source(rng));
+            }
+            3 => {
+                let id = some_cell(rng, &s);
+                let _ = s.enter_fullscreen(id);
+            }
+            4 => {
+                let id = some_cell(rng, &s);
+                let area = *rng.pick(&AREAS);
+                let _ = s.apply_drop(id, area);
+            }
+            5 => {
+                let (a, b) = (point(rng), point(rng));
+                s.current_mut().erase(a, b, (1.5, 1.5), rng.chance(0.5));
+            }
+            6 => s.current_mut().clear(),
+            _ => draw(rng, s.current_mut()),
+        }
+    }
+    s
+}
+
+/// Pointers to every number in `v`.
+fn numbers(v: &serde_json::Value, at: String, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Number(_) => out.push(at),
+        serde_json::Value::Array(a) => {
+            for (i, x) in a.iter().enumerate() {
+                numbers(x, format!("{at}/{i}"), out);
+            }
+        }
+        serde_json::Value::Object(o) => {
+            for (k, x) in o {
+                numbers(
+                    x,
+                    format!("{at}/{}", k.replace('~', "~0").replace('/', "~1")),
+                    out,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Pointers to every array in `v`.
+fn arrays(v: &serde_json::Value, at: String, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Array(a) => {
+            out.push(at.clone());
+            for (i, x) in a.iter().enumerate() {
+                arrays(x, format!("{at}/{i}"), out);
+            }
+        }
+        serde_json::Value::Object(o) => {
+            for (k, x) in o {
+                arrays(
+                    x,
+                    format!("{at}/{}", k.replace('~', "~0").replace('/', "~1")),
+                    out,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Damage that leaves valid JSON of the right shape: a digit changed by a
+/// disk error, an id from elsewhere in the file, an element lost or doubled.
+fn damage_session(rng: &mut Rng, v: &mut serde_json::Value) {
+    let mut ids = vec![];
+    numbers(v, String::new(), &mut ids);
+    let values: Vec<serde_json::Value> = ids.iter().filter_map(|p| v.pointer(p).cloned()).collect();
+    for _ in 0..=rng.below(2) {
+        if rng.chance(0.7) {
+            let mut at = vec![];
+            numbers(v, String::new(), &mut at);
+            if at.is_empty() {
+                continue;
+            }
+            let p = rng.pick(&at).clone();
+            let with = match rng.below(4) {
+                0 if !values.is_empty() => rng.pick(&values).clone(),
+                1 => serde_json::json!(*rng.pick(&[0.0, -1.0, 0.5, 1e30, -1e30, 2.0, 255.0, 4.0])),
+                2 => serde_json::json!(*rng.pick(&[0u64, 1, 2, 3, 7, 99, u64::MAX])),
+                _ => {
+                    let old = v.pointer(&p).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    serde_json::json!(old + *rng.pick(&[1.0, -1.0, 10.0, 0.25]))
+                }
+            };
+            *v.pointer_mut(&p).unwrap() = with;
+        } else {
+            let mut at = vec![];
+            arrays(v, String::new(), &mut at);
+            let p = rng.pick(&at).clone();
+            let a = v.pointer_mut(&p).unwrap().as_array_mut().unwrap();
+            if a.is_empty() {
+                continue;
+            }
+            let i = rng.below(a.len());
+            if rng.chance(0.5) {
+                a.remove(i);
+            } else {
+                let x = a[i].clone();
+                a.insert(i, x);
+            }
+        }
+    }
+}
+
+/// Everything the window does with a session, in one go.
+fn exercise(rng: &mut Rng, s: &mut Session) {
+    let _ = s.current();
+    let ids: Vec<u64> = s.cells().iter().map(Cell::id).collect();
+    for step in 0..30 {
+        match rng.below(12) {
+            0 => draw(rng, s.current_mut()),
+            1 => {
+                let (a, b) = (point(rng), point(rng));
+                s.current_mut().erase(a, b, (2.0, 2.0), rng.chance(0.5));
+            }
+            2 => {
+                s.current_mut().undo();
+            }
+            3 => {
+                let id = *rng.pick(&ids.iter().chain([&1, &2]).copied().collect::<Vec<_>>());
+                if let Some(i) = s.instance_mut(id) {
+                    draw(rng, i);
+                    i.undo();
+                }
+            }
+            4 => {
+                let _ = s.add_comparison(random_source(rng));
+            }
+            5 => {
+                let id = some_cell(rng, s);
+                s.remove_cell(id);
+            }
+            6 => {
+                let id = some_cell(rng, s);
+                let area = *rng.pick(&AREAS);
+                let _ = s.apply_drop(id, area);
+            }
+            7 => {
+                if !s.exit_fullscreen() {
+                    let id = some_cell(rng, s);
+                    let _ = s.enter_fullscreen(id);
+                }
+            }
+            8 => s.forget_photo(rng.below(5) as u64 + 100),
+            9 => s.set_source(random_source(rng)),
+            10 => {
+                s.enter_compare();
+                let id = some_cell(rng, s);
+                s.select_cell(id);
+            }
+            _ => s.exit_compare(),
+        }
+        let i = s.current();
+        let _ = i.visible_strokes().count();
+        let _ = (
+            step,
+            i.transform
+                .image_to_screen(800.0, 600.0, 1000.0, 500.0, Point::default()),
+        );
+    }
+}
+
+/// The layout invariants, every instance with an id of its own (ink goes to
+/// the picture it was drawn on) and the photo shown present.
+fn sound(s: &Session, seed: u64) {
+    check(s, seed, 0, "load");
+    let mut ids: Vec<u64> = [s.live.id]
+        .into_iter()
+        .chain(s.photos.values().map(|i| i.id))
+        .chain(s.cells.iter().map(Cell::id))
+        .collect();
+    assert!(
+        ids.iter().all(|&id| id < s.next_id),
+        "seed {seed}: next id {} taken",
+        s.next_id
+    );
+    ids.sort();
+    let n = ids.len();
+    ids.dedup();
+    assert_eq!(ids.len(), n, "seed {seed}: two pictures share an id");
+    if let Source::Photo(id) = s.current_source {
+        assert!(
+            s.photos.contains_key(&id),
+            "seed {seed}: photo {id} shown but missing"
+        );
+    }
+    for (key, i) in &s.photos {
+        assert_eq!(
+            i.source,
+            Source::Photo(*key),
+            "seed {seed}: photo filed wrongly"
+        );
+    }
+    for i in s
+        .cells
+        .iter()
+        .map(|c| &c.instance)
+        .chain([&s.live])
+        .chain(s.photos.values())
+    {
+        let t = i.transform;
+        assert!(
+            (MIN_ZOOM..=MAX_ZOOM).contains(&t.zoom) && t.pan_x.is_finite() && t.pan_y.is_finite(),
+            "seed {seed}: {t:?}"
+        );
+        for stroke in &i.strokes {
+            assert!(
+                stroke.width.is_finite() && stroke.width > 0.0,
+                "seed {seed}"
+            );
+            assert!(
+                stroke
+                    .points
+                    .iter()
+                    .all(|p| p.x.is_finite() && p.y.is_finite()),
+                "seed {seed}: a point off the board"
+            );
+        }
+    }
+}
+
+/// A recovery file that is valid JSON of the right shape but holds values
+/// the program never writes (a flipped digit, an id from elsewhere, a lost
+/// or doubled entry) loads as a sound session that the window can then use
+/// without a panic: the photo shown is there, the cells keep the layout
+/// rules, and every picture keeps an id of its own.
+#[test]
+#[ignore = "缺陷 F-13：恢复文件里的会话不做一致性检查，当前照片缺失时首次绘制即 panic，重复的编号和格子让批注落错画面"]
+fn damaged_recovered_sessions_do_not_panic() {
+    let mut panics = vec![];
+    for seed in seeds(iterations(3000)) {
+        let mut rng = Rng::new(seed);
+        let s = used_session(&mut rng);
+        let mut v = serde_json::to_value(&s).unwrap();
+        damage_session(&mut rng, &mut v);
+        let Ok(mut loaded) = serde_json::from_value::<Session>(v) else {
+            continue;
+        };
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sound(&loaded, seed);
+            exercise(&mut rng, &mut loaded);
+            sound(&loaded, seed);
+        }));
+        std::panic::set_hook(hook);
+        if let Err(e) = outcome {
+            let message = e
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| e.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            panics.push(format!("seed {seed}: {message}"));
+        }
+    }
+    assert!(
+        panics.is_empty(),
+        "{} panics, e.g.\n{}",
+        panics.len(),
+        panics[..panics.len().min(8)].join("\n")
+    );
+}
