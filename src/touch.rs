@@ -993,3 +993,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "fuzz/touch.rs"]
+mod fuzz;
