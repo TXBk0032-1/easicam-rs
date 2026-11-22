@@ -76,8 +76,10 @@ const PREDICT_MAX: f32 = 12.0;
 /// How far smoothed ink may stray from its true curve, in pixels; Direct2D
 /// flattens curves to the same tolerance.
 const INK_TOLERANCE: f32 = 0.25;
-/// Eraser radius, in window pixels.
-const ERASER_PX: f32 = 18.0;
+/// The eraser in DIP on a 1920-pixel screen (the original's
+/// EraserSettings.DefaultEraserSize); it follows the screen's width, not its
+/// DPI nor the zoom.
+const ERASER_DIP: (f32, f32) = (48.0, 72.0);
 /// The smallest touch taken for a palm, shorter and longer side in mm: wider
 /// than a thumb pressed flat, narrower than the side of a fist.
 const PALM_MM: (f32, f32) = (25.0, 35.0);
@@ -367,6 +369,8 @@ struct Ui {
     /// The smallest touch taken for a palm, in window pixels, where the
     /// screen's physical size is known.
     palm: Option<(f32, f32)>,
+    /// The screen's width in pixels.
+    screen_width: f32,
     /// A camera frame arrived since the last render and must be uploaded.
     upload: bool,
     dirty: bool,
@@ -479,6 +483,7 @@ fn ui_main(
             drag: None,
             dragging: None,
             palm: None,
+            screen_width: 1920.0,
             upload: false,
             dirty: false,
             last_snapshot: Instant::now(),
@@ -545,18 +550,30 @@ unsafe fn touch_setup(hwnd: HWND) {
     }
 }
 
-/// The smallest palm in window pixels, from the screen's size in mm as its
-/// EDID gives it; none when the monitor does not say.
-fn palm_px(hwnd: HWND) -> Option<(f32, f32)> {
+/// The screen's width in pixels, and the smallest palm in them, from the
+/// screen's size in mm as its EDID gives it; none when the monitor does not say.
+fn screen_px(hwnd: HWND) -> (f32, Option<(f32, f32)>) {
     unsafe {
         let hdc = GetDC(Some(hwnd));
-        let (mm, px) = (GetDeviceCaps(Some(hdc), HORZSIZE), GetDeviceCaps(Some(hdc), HORZRES));
+        let (mm, px) = (
+            GetDeviceCaps(Some(hdc), HORZSIZE),
+            GetDeviceCaps(Some(hdc), HORZRES),
+        );
         ReleaseDC(Some(hwnd), hdc);
-        (mm > 0 && px > 0).then(|| {
+        let palm = (mm > 0 && px > 0).then(|| {
             let per_mm = px as f32 / mm as f32;
             (PALM_MM.0 * per_mm, PALM_MM.1 * per_mm)
-        })
+        });
+        (if px > 0 { px as f32 } else { 1920.0 }, palm)
     }
+}
+
+/// The eraser in pixels on a screen `width` pixels wide: the original's
+/// EraserSettings.GetEraserSize, its size in DIP times the screen's width over
+/// 1920, divided by 1.2.
+fn eraser_px(width: f32) -> (f32, f32) {
+    let k = width / 1920.0 / 1.2;
+    (ERASER_DIP.0 * k, ERASER_DIP.1 * k)
 }
 
 unsafe fn create_window() -> Result<HWND> {
@@ -1755,7 +1772,8 @@ impl Ui {
             },
             color: self.model.pen_color,
             width: self.model.pen_stroke_px(),
-            eraser: ERASER_PX,
+            eraser: eraser_px(self.screen_width),
+            palm_boost: if self.screen_width < 2000.0 { 1.2 } else { 1.0 },
             dip: self.model.metrics.radius / crate::theme::Metrics::BASE.radius,
             palm: self.palm,
         }
@@ -1873,7 +1891,7 @@ impl Ui {
         let (w, h) = client_size(hwnd);
         self.model.metrics = crate::theme::Metrics::for_window(unsafe { GetDpiForWindow(hwnd) }, w);
         self.model.resize(w as f32, h as f32);
-        self.palm = palm_px(hwnd);
+        (self.screen_width, self.palm) = screen_px(hwnd);
         self.ensure_images();
         if let Renderer::D2d(r) = &mut self.renderer {
             if unsafe { r.resize() }.is_err() {
@@ -1904,6 +1922,7 @@ impl Ui {
             return;
         };
         let moving: Vec<u64> = self.touches.moving().collect();
+        let erasers = self.touches.erasers();
         if let Err(e) = unsafe {
             r.scene(
                 self.current.as_ref(),
@@ -1915,8 +1934,11 @@ impl Ui {
                 self.drag,
                 self.dragging.map(|(_, point)| point),
                 self.countdown,
-                &tips,
-                &moving,
+                Contacts {
+                    tips: &tips,
+                    moving: &moving,
+                    erasers: &erasers,
+                },
             )
         } {
             crate::diagnostic!("render failed: {e}");
@@ -1960,6 +1982,7 @@ impl Ui {
             }
         }
         let mut c = GdiCanvas(hdc);
+        draw_erasers(&mut c, &self.touches.erasers());
         self.model.has_frame = true;
         self.model.draw_base(&mut c);
         for (id, r) in self.model.thumbnail_rects() {
@@ -2247,9 +2270,13 @@ impl D2d {
         drag: Option<(u64, Area, bool)>,
         drag_point: Option<Point>,
         countdown: Option<(Instant, u8)>,
-        tips: &[(u32, Point)],
-        moving: &[u64],
+        contacts: Contacts,
     ) -> Result<()> {
+        let Contacts {
+            tips,
+            moving,
+            erasers,
+        } = contacts;
         unsafe {
             if let Some(f) = live {
                 if !matches!(&self.bitmap,Some((_,w,h))if *w==f.width&&*h==f.height) {
@@ -2366,6 +2393,7 @@ impl D2d {
                 write: &self.write,
                 formats: &mut self.formats,
             };
+            draw_erasers(&mut canvas, erasers);
             model.draw_base(&mut canvas);
             for (id, r) in model.thumbnail_rects() {
                 if let Some((bmp, w, h)) = self.thumbnails.get(&id) {
@@ -2653,6 +2681,46 @@ impl<'a> InkView<'a> {
 }
 
 /// The predicted tip of the stroke `pointer` draws.
+/// What the contacts on the pictures show besides their ink.
+struct Contacts<'a> {
+    /// Where each pen tip writing will be (see `ink_predict`).
+    tips: &'a [(u32, Point)],
+    /// The pictures a gesture is moving.
+    moving: &'a [u64],
+    /// Each eraser, where it is and how wide and high.
+    erasers: &'a [(Point, (f32, f32))],
+}
+
+/// The original's eraser (CornerRadiusRectangleEraserViewBuilder): a pale
+/// rounded block with a soft edge, a bright rim and two grip slots, drawn 30
+/// by 45 and stretched to the eraser, centred on where it is.
+fn draw_erasers(c: &mut dyn Canvas, erasers: &[(Point, (f32, f32))]) {
+    for &(p, (w, h)) in erasers {
+        let (sx, sy) = (w / 30.0, h / 45.0);
+        let k = sx.min(sy);
+        let at = |x: f32, y: f32, rw: f32, rh: f32| {
+            Rect::new(
+                p.x - w * 0.5 + x * sx,
+                p.y - h * 0.5 + y * sy,
+                rw * sx,
+                rh * sy,
+            )
+        };
+        c.fill_round_rect(at(0.0, 0.0, 30.0, 45.0), 5.0 * k, Color(0x3300_0000));
+        c.fill_round_rect(at(1.0, 1.0, 28.0, 43.0), 4.0 * k, Color(0xFFF2_EEEB));
+        c.stroke_round_rect(
+            at(1.333, 1.333, 27.333, 42.333),
+            3.75 * k,
+            Color(0x4CFF_FFFF),
+            0.667 * k,
+        );
+        for x in [9.0, 16.0] {
+            c.fill_round_rect(at(x, 13.667, 5.0, 18.0), 2.5 * k, Color(0x4CFF_FFFF));
+            c.fill_round_rect(at(x + 1.0, 14.667, 3.0, 16.0), 1.5 * k, Color(0x2600_0000));
+        }
+    }
+}
+
 fn tip_of(tips: &[(u32, Point)], pointer: u32) -> Option<Point> {
     tips.iter().find(|(p, _)| *p == pointer).map(|(_, t)| *t)
 }
@@ -3420,6 +3488,53 @@ mod d2d_tests {
         a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
     }
 
+    /// An eraser shows as the original's: a pale block as big as the eraser,
+    /// centred where it is, with two darker grip slots.
+    #[test]
+    fn an_eraser_shows_where_it_is_as_big_as_it_is() {
+        unsafe {
+            let (w, h) = (160u32, 160u32);
+            let mut o = offscreen(D3D_DRIVER_TYPE_WARP, w, h);
+            let mut c = D2dCanvas {
+                ctx: &o.ctx,
+                write: &o.write,
+                formats: &mut o.formats,
+            };
+            // 48 by 72 on a screen 2304 wide, drawn 1.6 times its 30 by 45.
+            let size = eraser_px(2304.0);
+            assert_eq!(size, (48.0, 72.0));
+            o.ctx.BeginDraw();
+            o.ctx.Clear(Some(&D2D1_COLOR_F {
+                r: 0.2,
+                g: 0.2,
+                b: 0.2,
+                a: 1.0,
+            }));
+            draw_erasers(&mut c, &[(Point { x: 60.0, y: 80.0 }, size)]);
+            o.ctx.EndDraw(None, None).unwrap();
+            let px = pixels(&o, w, h);
+            let rgb = |x: u32, y: u32| {
+                let k = ((y * w + x) * 4) as usize;
+                [px[k + 2], px[k + 1], px[k]]
+            };
+            let pale = |x: u32, y: u32| rgb(x, y)[0] > 200;
+            assert_eq!(rgb(44, 108), [0xF2, 0xEE, 0xEB]);
+            let slot = rgb(54, 80);
+            assert!(slot.iter().all(|c| *c < 0xD8), "{slot:?}");
+            assert_eq!(rgb(60, 40), [0x33; 3], "nothing above it");
+            assert_eq!(rgb(110, 80), [0x33; 3], "nor beside it");
+            // The block is 28 by 43 of its 30 by 45, the rest its soft edge.
+            let across = (0..w).filter(|&x| pale(x, 108)).count();
+            let down = (0..h).filter(|&y| pale(44, y)).count();
+            assert!((44..=46).contains(&across), "{across}");
+            assert!((68..=70).contains(&down), "{down}");
+            assert!(
+                rgb(36, 80)[0] < 0x33,
+                "the soft edge darkens what is under it"
+            );
+        }
+    }
+
     /// Ink from its layer looks the same as ink drawn afresh while strokes are
     /// added, undone, erased and cleared and the view changes, in a region
     /// that does not start on a whole pixel.
@@ -3463,8 +3578,9 @@ mod d2d_tests {
             assert!(s.current_mut().undo());
             assert_eq!(check(&s, "undone"), three);
             let middle = s.current().strokes[1].points[30];
-            assert_eq!(s.current_mut().erase_at(middle, 2.0), 1);
-            check(&s, "erased");
+            assert_eq!(s.current_mut().erase(middle, middle, (6.0, 6.0), false), 1);
+            assert_eq!(s.current().strokes.len(), 4);
+            check(&s, "cut in two");
             s.current_mut().transform.set_zoom(0.8);
             check(&s, "zoomed out");
             s.current_mut().clear();

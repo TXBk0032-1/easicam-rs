@@ -74,8 +74,15 @@ fn stroke_id() -> u64 {
 enum Edit {
     /// A stroke was added at the end.
     Added,
-    /// These strokes were erased, with their positions before the erase, in order.
+    /// These strokes were erased, with their positions before the erase, in
+    /// order. Files from before erasing cut strokes keep these.
     Erased(Vec<(usize, Stroke)>),
+    /// The eraser cut these strokes, with their positions before, in order;
+    /// what was left of them is at `added` after, in order.
+    Cut {
+        removed: Vec<(usize, Stroke)>,
+        added: Vec<usize>,
+    },
     /// Every stroke was cleared.
     Cleared(Vec<Stroke>),
 }
@@ -366,6 +373,19 @@ impl Instance {
                 all.append(&mut self.strokes);
                 self.strokes = all;
             }
+            // Without the pieces the rest is as it was, less what was cut.
+            Edit::Cut { removed, added } => {
+                let mut added = added.into_iter().peekable();
+                let mut at = 0;
+                self.strokes.retain(|_| {
+                    at += 1;
+                    added.next_if_eq(&(at - 1)).is_none()
+                });
+                for (at, s) in removed {
+                    let at = at.min(self.strokes.len());
+                    self.strokes.insert(at, s);
+                }
+            }
         }
         true
     }
@@ -373,52 +393,75 @@ impl Instance {
         !self.history.is_empty()
     }
 
-    /// Removes every completed stroke whose segment comes within `radius` image units.
-    pub fn erase_at(&mut self, point: Point, radius: f32) -> usize {
-        let radius = radius.max(0.0);
-        if !self.strokes.iter().any(|s| stroke_hit(s, point, radius)) {
+    /// Erases what an upright box covers moving straight from `from` to `to`,
+    /// `half` its width and height, in image units: the strokes it touches are
+    /// cut, and what lies outside it is kept, as the original's point eraser
+    /// does. With `more` this is part of the cut just before it, when nothing
+    /// came between: one sweep of the eraser is one step to undo. Returns how
+    /// many strokes it cut.
+    pub fn erase(&mut self, from: Point, to: Point, half: (f32, f32), more: bool) -> usize {
+        let ground = Swept::new(from, to, half);
+        let cuts: Vec<(usize, Vec<Stroke>)> = self
+            .strokes
+            .iter()
+            .enumerate()
+            .filter_map(|(at, s)| Some((at, cut(s, &ground)?)))
+            .collect();
+        if cuts.is_empty() {
             return 0;
         }
-        let mut erased = Vec::new();
-        let mut kept = Vec::with_capacity(self.strokes.len());
-        for (at, s) in std::mem::take(&mut self.strokes).into_iter().enumerate() {
-            if stroke_hit(&s, point, radius) {
-                erased.push((at, s));
-            } else {
-                kept.push(s);
-            }
-        }
-        self.strokes = kept;
-        let n = erased.len();
-        self.record(Edit::Erased(erased));
-        n
-    }
-
-    /// [`Self::erase_at`] as part of the erase just before it, when nothing
-    /// came between: one sweep of the eraser is one step to undo.
-    pub fn erase_more(&mut self, point: Point, radius: f32) -> usize {
-        let Some(Edit::Erased(_)) = self.history.last() else {
-            return self.erase_at(point, radius);
+        let n = cuts.len();
+        // Strokes the cut before took out, by where they were, and where what
+        // it left of them is now.
+        let last = self
+            .history
+            .pop_if(|e| more && matches!(e, Edit::Cut { .. }));
+        let (mut removed, before) = match last {
+            Some(Edit::Cut { removed, added }) => (removed, added),
+            _ => (vec![], vec![]),
         };
-        let n = self.erase_at(point, radius);
-        if n > 0
-            && let Some(Edit::Erased(later)) = self.history.pop()
-            && let Some(Edit::Erased(first)) = self.history.last_mut()
-        {
-            // `later` counts positions without the strokes `first` took out.
-            let taken: Vec<usize> = first.iter().map(|(at, _)| *at).collect();
-            for (mut at, s) in later {
-                for &t in &taken {
-                    if t <= at {
-                        at += 1;
-                    } else {
-                        break;
+        let mut before = before.into_iter().peekable();
+        let mut cuts_left = cuts.into_iter().peekable();
+        let (mut taken, mut added) = (Vec::new(), Vec::new());
+        let mut kept = Vec::with_capacity(self.strokes.len() + n);
+        let mut pieces_before = 0;
+        for (at, s) in std::mem::take(&mut self.strokes).into_iter().enumerate() {
+            let piece = before.next_if_eq(&at).is_some();
+            match cuts_left.next_if(|(k, _)| *k == at) {
+                None => {
+                    if piece {
+                        added.push(kept.len());
+                    }
+                    kept.push(s);
+                }
+                Some((_, pieces)) => {
+                    // A piece of the cut before goes for good; anything else is
+                    // put back where it was before that cut.
+                    if !piece {
+                        let mut was = at - pieces_before;
+                        for (r, _) in &removed {
+                            if *r <= was {
+                                was += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        taken.push((was, s));
+                    }
+                    for p in pieces {
+                        added.push(kept.len());
+                        kept.push(p);
                     }
                 }
-                let i = first.partition_point(|(t, _)| *t < at);
-                first.insert(i, (at, s));
             }
+            pieces_before += usize::from(piece);
         }
+        self.strokes = kept;
+        if !taken.is_empty() {
+            removed.extend(taken);
+            removed.sort_by_key(|(at, _)| *at);
+        }
+        self.record(Edit::Cut { removed, added });
         n
     }
 
@@ -434,28 +477,147 @@ impl Instance {
     }
 }
 
-fn stroke_hit(stroke: &Stroke, p: Point, radius: f32) -> bool {
-    let limit = radius + stroke.width.max(0.0) * 0.5;
-    if stroke.points.len() == 1 {
-        return distance(stroke.points[0], p) <= limit;
-    }
-    stroke.points.windows(2).any(|pair| {
-        let (a, b) = (pair[0], pair[1]);
-        let (dx, dy) = (b.x - a.x, b.y - a.y);
-        let denom = dx * dx + dy * dy;
-        let t = if denom == 0.0 {
-            0.0
+/// The ground an upright box covers moving in a straight line: the box at both
+/// ends and all between, as the half-planes `n . p <= d` (unit normals) of its
+/// edges, which run along the axes and along the way it moves.
+struct Swept {
+    planes: [(f64, f64, f64); 6],
+    count: usize,
+}
+
+impl Swept {
+    fn new(from: Point, to: Point, (hx, hy): (f32, f32)) -> Self {
+        let (hx, hy) = (hx.max(0.0) as f64, hy.max(0.0) as f64);
+        let (fx, fy, tx, ty) = (from.x as f64, from.y as f64, to.x as f64, to.y as f64);
+        let mut planes = [(0.0, 0.0, 0.0); 6];
+        planes[..4].copy_from_slice(&[
+            (1.0, 0.0, fx.max(tx) + hx),
+            (-1.0, 0.0, hx - fx.min(tx)),
+            (0.0, 1.0, fy.max(ty) + hy),
+            (0.0, -1.0, hy - fy.min(ty)),
+        ]);
+        let (dx, dy) = (tx - fx, ty - fy);
+        let len = dx.hypot(dy);
+        let count = if len > 1e-9 {
+            let (nx, ny) = (-dy / len, dx / len);
+            let reach = hx * nx.abs() + hy * ny.abs();
+            let d = nx * fx + ny * fy;
+            planes[4] = (nx, ny, d + reach);
+            planes[5] = (-nx, -ny, reach - d);
+            6
         } else {
-            (((p.x - a.x) * dx + (p.y - a.y) * dy) / denom).clamp(0.0, 1.0)
+            4
         };
-        distance(
-            Point {
-                x: a.x + t * dx,
-                y: a.y + t * dy,
-            },
-            p,
-        ) <= limit
-    })
+        Self { planes, count }
+    }
+
+    /// The part of the segment from `a` to `b` that comes within `ra` (at `a`)
+    /// to `rb` (at `b`, straight between) of the ground, as how far along it
+    /// starts and ends; corners count a little more than that.
+    fn clip(&self, a: Point, b: Point, ra: f32, rb: f32) -> Option<(f32, f32)> {
+        let (ax, ay, ra) = (a.x as f64, a.y as f64, ra as f64);
+        let (dx, dy, dr) = (b.x as f64 - ax, b.y as f64 - ay, rb as f64 - ra);
+        let (mut t0, mut t1) = (0.0f64, 1.0f64);
+        for &(nx, ny, d) in &self.planes[..self.count] {
+            // Inside this edge while along + t * slope <= 0.
+            let along = nx * ax + ny * ay - d - ra;
+            let slope = nx * dx + ny * dy - dr;
+            if slope == 0.0 {
+                if along > 0.0 {
+                    return None;
+                }
+            } else if slope > 0.0 {
+                t1 = t1.min(-along / slope);
+            } else {
+                t0 = t0.max(-along / slope);
+            }
+            if t0 > t1 {
+                return None;
+            }
+        }
+        Some((t0 as f32, t1 as f32))
+    }
+}
+
+/// Pieces of a cut stroke shorter than this (image units) go with the rest.
+const SHORTEST_PIECE: f32 = 0.5;
+/// The eraser touching ink for less than this (image units) misses it: a
+/// piece it left, whose end lies on its edge, stays as it is while it rests
+/// there, and rounding leaves no slivers.
+const GRAZE: f32 = 0.01;
+
+/// What is left of `stroke` once the eraser has covered `ground`: none when it
+/// does not touch the stroke's ink, else the pieces outside it, maybe none.
+fn cut(stroke: &Stroke, ground: &Swept) -> Option<Vec<Stroke>> {
+    let points = &stroke.points;
+    let pressure = |k: usize| stroke.pressure.get(k).or(stroke.pressure.last()).copied();
+    let radius = |p: Option<f32>| stroke.width.max(0.0) * 0.5 * p.map_or(1.0, pressure_scale);
+    match points.len() {
+        0 => return None,
+        1 => {
+            let r = radius(pressure(0));
+            return ground.clip(points[0], points[0], r, r).map(|_| vec![]);
+        }
+        _ => {}
+    }
+    let finish = |pieces: &mut Vec<Stroke>, piece: &mut Vec<(Point, Option<f32>)>| {
+        let piece = std::mem::take(piece);
+        let length: f32 = piece.windows(2).map(|w| distance(w[0].0, w[1].0)).sum();
+        if piece.len() >= 2 && length >= SHORTEST_PIECE {
+            pieces.push(Stroke {
+                points: piece.iter().map(|(p, _)| *p).collect(),
+                pressure: piece.iter().filter_map(|(_, p)| *p).collect(),
+                color: stroke.color,
+                width: stroke.width,
+                id: stroke_id(),
+            });
+        }
+    };
+    let (mut pieces, mut piece) = (Vec::new(), Vec::new());
+    let mut touched = false;
+    for k in 0..points.len() - 1 {
+        let (a, b, pa, pb) = (points[k], points[k + 1], pressure(k), pressure(k + 1));
+        let at = |t: f32| {
+            let p = Point {
+                x: a.x + (b.x - a.x) * t,
+                y: a.y + (b.y - a.y) * t,
+            };
+            (p, pa.zip(pb).map(|(pa, pb)| pa + (pb - pa) * t))
+        };
+        let len = distance(a, b);
+        let hit = ground
+            .clip(a, b, radius(pa), radius(pb))
+            .and_then(|(t0, t1)| {
+                if len <= GRAZE {
+                    return Some((0.0, 1.0));
+                }
+                let t0 = if t0 * len < GRAZE { 0.0 } else { t0 };
+                let t1 = if (1.0 - t1) * len < GRAZE { 1.0 } else { t1 };
+                ((t1 - t0) * len >= GRAZE).then_some((t0, t1))
+            });
+        if piece.is_empty() && hit.is_none_or(|(t0, _)| t0 > 0.0) {
+            piece.push((a, pa));
+        }
+        match hit {
+            None => piece.push((b, pb)),
+            Some((t0, t1)) => {
+                touched = true;
+                if t0 > 0.0 {
+                    piece.push(at(t0));
+                }
+                finish(&mut pieces, &mut piece);
+                if t1 < 1.0 {
+                    piece.push(at(t1));
+                    piece.push((b, pb));
+                }
+            }
+        }
+    }
+    if !touched {
+        return None;
+    }
+    finish(&mut pieces, &mut piece);
+    Some(pieces)
 }
 fn distance(a: Point, b: Point) -> f32 {
     ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
@@ -905,11 +1067,29 @@ mod tests {
             }
         }
     }
+    fn at(x: f32, y: f32) -> Point {
+        Point { x, y }
+    }
+
+    /// Erase with the box resting at (`x`, `y`).
+    fn erase_at(i: &mut Instance, x: f32, y: f32, half: f32, more: bool) -> usize {
+        i.erase(at(x, y), at(x, y), (half, half), more)
+    }
+
+    /// Where each stroke starts and ends along x.
+    fn spans(i: &Instance) -> Vec<(f32, f32)> {
+        let x = |p: &Point| (p.x * 1000.0).round() / 1000.0;
+        i.strokes
+            .iter()
+            .map(|s| (x(&s.points[0]), x(s.points.last().unwrap())))
+            .collect()
+    }
+
     #[test]
     fn clear_and_erase_are_undoable() {
         let mut i = Instance::new(1, Source::Live);
         stroke(&mut i, 0.0);
-        assert_eq!(i.erase_at(Point { x: 5.0, y: 0.0 }, 1.0), 1);
+        assert_eq!(erase_at(&mut i, 5.0, 0.0, 10.0, false), 1);
         assert!(i.strokes.is_empty());
         assert!(i.undo());
         assert_eq!(i.strokes.len(), 1);
@@ -926,16 +1106,16 @@ mod tests {
             stroke(&mut i, k as f32 * 100.0);
         }
         let all = i.strokes.clone();
-        assert_eq!(i.erase_at(Point { x: 205.0, y: 0.0 }, 1.0), 1);
+        assert_eq!(erase_at(&mut i, 205.0, 0.0, 20.0, false), 1);
         // One wide sweep takes 1, 3 and 4 but not 0.
-        assert_eq!(i.erase_at(Point { x: 305.0, y: 0.0 }, 200.0), 3);
+        assert_eq!(erase_at(&mut i, 305.0, 0.0, 205.0, false), 3);
         assert_eq!(i.strokes, all[..1]);
         assert!(i.undo());
         assert_eq!(i.strokes, [&all[..2], &all[3..]].concat());
         assert!(i.undo());
         assert_eq!(i.strokes, all);
         // Missing the ink records nothing to undo.
-        assert_eq!(i.erase_at(Point { x: 5.0, y: 50.0 }, 1.0), 0);
+        assert_eq!(erase_at(&mut i, 5.0, 50.0, 1.0, false), 0);
         i.clear();
         stroke(&mut i, 900.0);
         assert!(i.undo() && i.strokes.is_empty());
@@ -945,6 +1125,112 @@ mod tests {
             assert!(i.undo());
         }
         assert!(i.strokes.is_empty() && !i.can_undo());
+    }
+
+    /// A stroke 2 wide along y = 0 from x = 0 to 100, a point every 10.
+    fn line(i: &mut Instance, pressure: Option<f32>) {
+        i.pen_begin(0, at(0.0, 0.0), 0xff00ff00, 2.0, pressure);
+        for k in 1..=10 {
+            i.pen_append(0, at(k as f32 * 10.0, 0.0), pressure);
+        }
+        i.pen_end(0);
+    }
+
+    #[test]
+    fn the_eraser_cuts_away_only_the_ink_it_covers() {
+        // Resting on the middle, the box 10 wide takes the line within 5 of
+        // it and the ink's 1 on each side: 44 to 56.
+        let mut i = Instance::new(1, Source::Live);
+        line(&mut i, None);
+        let whole = i.strokes[0].clone();
+        assert_eq!(erase_at(&mut i, 50.0, 0.0, 5.0, false), 1);
+        assert_eq!(spans(&i), [(0.0, 44.0), (56.0, 100.0)]);
+        let (a, b) = (&i.strokes[0], &i.strokes[1]);
+        assert_eq!(a.points.len(), 6);
+        assert_eq!(b.points[1], at(60.0, 0.0));
+        assert!(a.pressure.is_empty() && b.pressure.is_empty());
+        assert!((a.color, a.width) == (whole.color, whole.width) && a.id != b.id);
+        // Undo puts the very stroke back.
+        assert!(i.undo());
+        assert_eq!(i.strokes, [whole]);
+
+        // Moving down across it, a box 4 wide takes 17 to 23.
+        assert_eq!(
+            i.erase(at(20.0, -30.0), at(20.0, 30.0), (2.0, 2.0), false),
+            1
+        );
+        assert_eq!(spans(&i), [(0.0, 17.0), (23.0, 100.0)]);
+        // Diagonally, the band it sweeps crosses the line 4 + 1.41 either side
+        // of 50, the box's corners leading.
+        let _ = i.undo();
+        assert_eq!(
+            i.erase(at(30.0, -20.0), at(70.0, 20.0), (2.0, 2.0), false),
+            1
+        );
+        let r = 4.0 + 2f32.sqrt();
+        let got = spans(&i);
+        assert!((got[0].1 - (50.0 - r)).abs() < 1e-3 && (got[1].0 - (50.0 + r)).abs() < 1e-3);
+        // Along the line it takes everything it passes over, here the start.
+        let _ = i.undo();
+        assert_eq!(i.erase(at(-20.0, 0.0), at(30.0, 0.0), (3.0, 3.0), false), 1);
+        assert_eq!(spans(&i), [(34.0, 100.0)]);
+
+        // Ink under the pen's weight is wider, so more of it goes; the pieces
+        // keep their pressure, the cut where it was.
+        let mut i = Instance::new(1, Source::Live);
+        line(&mut i, Some(1.0));
+        assert_eq!(erase_at(&mut i, 50.0, 0.0, 5.0, false), 1);
+        assert_eq!(spans(&i), [(0.0, 43.25), (56.75, 100.0)]);
+        assert!(i.strokes.iter().all(|s| s.pressure.len() == s.points.len()));
+        assert!(i.strokes[0].pressure.iter().all(|p| *p == 1.0));
+
+        // Thick ink is erased where the eraser covers its edge.
+        let mut i = Instance::new(1, Source::Live);
+        i.pen_begin(0, at(0.0, 0.0), 1, 20.0, None);
+        i.pen_append(0, at(100.0, 0.0), None);
+        i.pen_end(0);
+        assert_eq!(erase_at(&mut i, 50.0, 12.0, 4.0, false), 1);
+        assert_eq!(i.strokes.len(), 2);
+        assert_eq!(erase_at(&mut i, 50.0, 30.0, 4.0, false), 0);
+    }
+
+    #[test]
+    fn cut_strokes_stay_in_their_place_and_dots_go_whole() {
+        let mut i = Instance::new(1, Source::Live);
+        stroke(&mut i, 0.0);
+        line(&mut i, None);
+        i.pen_begin(0, at(200.0, 0.0), 1, 2.0, None);
+        i.pen_end(0);
+        stroke(&mut i, 300.0);
+        let all = i.strokes.clone();
+        // The line is under the rest at both ends: its pieces are too.
+        assert_eq!(erase_at(&mut i, 60.0, 0.0, 5.0, false), 1);
+        assert_eq!(
+            spans(&i),
+            [
+                (0.0, 10.0),
+                (0.0, 54.0),
+                (66.0, 100.0),
+                (200.0, 200.0),
+                (300.0, 310.0)
+            ]
+        );
+        // The dot goes whole once the eraser covers its ink.
+        assert_eq!(erase_at(&mut i, 204.0, 0.0, 2.0, false), 0);
+        assert_eq!(erase_at(&mut i, 202.5, 0.0, 2.0, false), 1);
+        assert_eq!(i.strokes.len(), 4);
+        // Erasing a piece's end leaves the others where they are.
+        assert_eq!(erase_at(&mut i, 2.0, 0.0, 3.0, false), 2);
+        assert_eq!(
+            spans(&i),
+            [(6.0, 10.0), (6.0, 54.0), (66.0, 100.0), (300.0, 310.0)]
+        );
+        // The eraser resting where it was cuts nothing more.
+        assert_eq!(erase_at(&mut i, 2.0, 0.0, 3.0, true), 0);
+        while i.strokes != all {
+            assert!(i.undo());
+        }
+        assert_eq!(i.strokes, all);
     }
 
     #[test]
@@ -1002,12 +1288,14 @@ mod tests {
             stroke(&mut i, k as f32 * 100.0);
         }
         let all = i.strokes.clone();
-        // A sweep takes 3, then 1, then 4 and 5 together, then misses.
-        assert_eq!(i.erase_at(Point { x: 305.0, y: 0.0 }, 1.0), 1);
-        assert_eq!(i.erase_more(Point { x: 105.0, y: 0.0 }, 1.0), 1);
-        assert_eq!(i.erase_more(Point { x: 450.0, y: 0.0 }, 60.0), 2);
-        assert_eq!(i.erase_more(Point { x: 5.0, y: 90.0 }, 1.0), 0);
-        assert_eq!(i.strokes, [all[0].clone(), all[2].clone()]);
+        // A sweep cuts 3 in two, then moves left over one of its pieces, all
+        // of 2 and the end of 1, then takes 4 and 5 together, then misses.
+        assert_eq!(erase_at(&mut i, 305.0, 0.0, 1.0, false), 1);
+        assert_eq!(i.strokes.len(), 7);
+        assert_eq!(i.erase(at(305.0, 0.0), at(105.0, 0.0), (1.0, 1.0), true), 3);
+        assert_eq!(erase_at(&mut i, 450.0, 0.0, 60.0, true), 2);
+        assert_eq!(erase_at(&mut i, 5.0, 90.0, 1.0, true), 0);
+        assert_eq!(spans(&i), [(0.0, 10.0), (100.0, 103.0), (307.0, 310.0)]);
         assert!(i.undo());
         assert_eq!(i.strokes, all);
         assert!(i.undo() && i.strokes.len() == 5);
@@ -1015,9 +1303,9 @@ mod tests {
         let mut i = Instance::new(1, Source::Live);
         stroke(&mut i, 0.0);
         stroke(&mut i, 100.0);
-        assert_eq!(i.erase_more(Point { x: 5.0, y: 0.0 }, 1.0), 1);
+        assert_eq!(erase_at(&mut i, 5.0, 0.0, 10.0, true), 1);
         stroke(&mut i, 200.0);
-        assert_eq!(i.erase_more(Point { x: 105.0, y: 0.0 }, 1.0), 1);
+        assert_eq!(erase_at(&mut i, 105.0, 0.0, 10.0, true), 1);
         assert!(i.undo());
         assert_eq!(i.strokes.len(), 2);
         assert!(i.undo() && i.undo());
@@ -1043,15 +1331,21 @@ mod tests {
         let mut s = Session::new();
         stroke(s.current_mut(), 1.5);
         stroke(s.current_mut(), 30.0);
-        s.current_mut().erase_at(Point { x: 35.0, y: 0.0 }, 1.0);
+        let first = s.current().strokes[0].points.clone();
+        // The second goes whole and the first is cut in two.
+        assert_eq!(erase_at(s.current_mut(), 35.0, 0.0, 10.0, false), 1);
+        assert_eq!(erase_at(s.current_mut(), 6.0, 0.0, 1.0, false), 1);
         let json = serde_json::to_string(&s).unwrap();
         assert!(json.contains("[1.5,0.0]"), "{json}");
         let mut back: Session = serde_json::from_str(&json).unwrap();
         let (a, b) = (s.current(), back.current());
-        assert_eq!(a.strokes.len(), 1);
-        assert_eq!(b.strokes[0].points, a.strokes[0].points);
+        assert_eq!(a.strokes.len(), 2);
+        assert_eq!(b.strokes[1].points, a.strokes[1].points);
         // Reloaded strokes are new to this run, so cached drawings are not reused.
         assert_ne!(b.strokes[0].id, a.strokes[0].id);
+        assert!(back.current_mut().undo());
+        assert_eq!(back.current().strokes.len(), 1);
+        assert_eq!(back.current().strokes[0].points, first);
         assert!(back.current_mut().undo());
         assert_eq!(back.current().strokes.len(), 2);
         // Files from before kept points as objects and whole copies per step.
@@ -1091,7 +1385,10 @@ mod tests {
         }
         let clone = start.elapsed().as_secs_f64() * 1000.0 / 20.0;
         assert!(bytes < 1_000_000, "{bytes}");
-        println!("busy board: {:.2} MB JSON, clone {clone:.3} ms", bytes as f64 / 1e6);
+        println!(
+            "busy board: {:.2} MB JSON, clone {clone:.3} ms",
+            bytes as f64 / 1e6
+        );
     }
 
     #[test]

@@ -6,7 +6,11 @@
 //! - pen mode: a finger writes, and fingers that land together pan and zoom;
 //! - move mode: one finger pans, more pan and zoom about their centre;
 //! - eraser mode: every finger erases, without gestures;
-//! - in all three a palm-sized touch erases, as wide as the touch.
+//! - in all three a palm-sized touch erases, with an eraser as much bigger
+//!   as the touch is.
+//!
+//! An eraser is an upright box, and it takes away the ink it covers as it
+//! moves, cutting strokes rather than taking them whole.
 //!
 //! Fingers that land apart in the pen mode each write a stroke of their own,
 //! so several people can write at once. Two hands seldom come down at once:
@@ -81,8 +85,11 @@ pub struct Settings {
     pub color: u32,
     /// Ink width.
     pub width: f32,
-    /// Eraser radius.
-    pub eraser: f32,
+    /// Eraser width and height, upright on screen.
+    pub eraser: (f32, f32),
+    /// Palm erasers are this much bigger again (the original makes them 1.2
+    /// times bigger on screens narrower than 2000 pixels).
+    pub palm_boost: f32,
     /// Window pixels per DIP.
     pub dip: f32,
     /// The smallest touch, as (shorter side, longer side), taken for a palm;
@@ -95,8 +102,8 @@ pub struct Settings {
 pub enum Role {
     /// Draws the stroke keyed by its pointer.
     Ink,
-    /// Erases within this radius, in window pixels.
-    Erase(f32),
+    /// Erases with an eraser this wide and high, in window pixels.
+    Erase((f32, f32)),
     /// Moves its picture together with the other gesture contacts on it.
     Gesture,
     /// Rests on the board and does nothing.
@@ -163,13 +170,19 @@ pub fn zoom_about(t: &mut ViewTransform, rect: Rect, from: Point, to: Point, fac
     t.pan_y = to.y - oy - (from.y - oy - t.pan_y) * k;
 }
 
-/// The eraser radius for a touch of `contact` size if it is a palm: enough to
-/// cover the touch, and at least one and a half times the eraser, the
-/// original's smallest palm eraser.
-fn palm(settings: &Settings, contact: Option<(f32, f32)>) -> Option<f32> {
+/// The eraser for a touch of `contact` size if it is a palm: the eraser made
+/// as much bigger as the touch is, by the original's rule (its
+/// EraserGestureSettings with the smallest palm 48 by 52 DIP), and at least
+/// one and a half times as big.
+fn palm(settings: &Settings, contact: Option<(f32, f32)>) -> Option<(f32, f32)> {
     let (short, long) = settings.palm?;
     let (w, h) = contact?;
-    (w.min(h) > short && w.max(h) > long).then(|| (w.max(h) * 0.5).max(settings.eraser * 1.5))
+    if w.min(h) <= short || w.max(h) <= long {
+        return None;
+    }
+    let (w, h) = (w / settings.dip, h / settings.dip);
+    let k = ((w / 48.0).max(h / 52.0 / 1.78) * settings.palm_boost).max(1.5);
+    Some((settings.eraser.0 * k, settings.eraser.1 * k))
 }
 
 impl Touches {
@@ -185,6 +198,16 @@ impl Touches {
     /// The pictures a gesture is moving.
     pub fn moving(&self) -> impl Iterator<Item = u64> + '_ {
         self.gestures.keys().copied()
+    }
+    /// Where each eraser is, and how wide and high, to show it.
+    pub fn erasers(&self) -> Vec<(Point, (f32, f32))> {
+        self.contacts
+            .values()
+            .filter_map(|c| match c.role {
+                Role::Erase(size) => Some((c.last.point, size)),
+                _ => None,
+            })
+            .collect()
     }
     /// The only contact, when there is just one: its pointer, its picture,
     /// where and when it landed, and where it is.
@@ -353,23 +376,18 @@ impl Touches {
                 c.tip.push(s.time, s.point.x, s.point.y);
                 c.arrived = Instant::now();
             }
-            Role::Erase(r) => {
-                // Sweep the whole way, so a fast hand leaves nothing behind.
-                let steps = (dist(from, s.point) / (r * 0.5).max(1.0)).ceil().max(1.0) as usize;
-                for k in 1..=steps {
-                    let t = k as f32 / steps as f32;
-                    let p = Point {
-                        x: from.x + (s.point.x - from.x) * t,
-                        y: from.y + (s.point.y - from.y) * t,
-                    };
-                    let (q, scale) = to_image(&i.transform, &c.region, p);
-                    let n = if c.erased {
-                        i.erase_more(q, r / scale)
-                    } else {
-                        i.erase_at(q, r / scale)
-                    };
-                    c.erased |= n > 0;
-                }
+            Role::Erase((w, h)) => {
+                // All the way it went, so a fast hand leaves nothing behind;
+                // upright on screen is upright in the image turned on its side.
+                let (a, scale) = to_image(&i.transform, &c.region, from);
+                let (b, _) = to_image(&i.transform, &c.region, s.point);
+                let (w, h) = if i.transform.quarter_turns % 2 == 1 {
+                    (h, w)
+                } else {
+                    (w, h)
+                };
+                let n = i.erase(a, b, (w * 0.5 / scale, h * 0.5 / scale), c.erased);
+                c.erased |= n > 0;
             }
             Role::Gesture => self.apply(session, picture),
             Role::Resting => {}
@@ -488,7 +506,8 @@ mod tests {
         tool: Tool::Pen,
         color: 0xFFFF0000,
         width: 4.0,
-        eraser: 18.0,
+        eraser: (40.0, 60.0),
+        palm_boost: 1.0,
         dip: 1.0,
         palm: Some((50.0, 70.0)),
     };
@@ -619,15 +638,55 @@ mod tests {
             tool: Tool::Eraser,
             ..PEN
         };
-        // One finger sweeps fast through the first two lines, another the third.
+        // One finger rests on the third line and another sweeps fast down
+        // through the other two: each takes out what its eraser, 40 wide,
+        // covered, and the ink 2 either side.
         t.down(&mut s, &eraser, r, 5, Device::Touch, at(500.0, 50.0, 0.0));
         t.down(&mut s, &eraser, r, 6, Device::Touch, at(800.0, 300.0, 5.0));
         t.moved(&mut s, &eraser, 5, at(500.0, 250.0, 10.0));
-        assert_eq!(s.current().strokes.len(), 0);
+        assert_eq!(
+            t.erasers(),
+            [
+                (Point { x: 500.0, y: 250.0 }, (40.0, 60.0)),
+                (Point { x: 800.0, y: 300.0 }, (40.0, 60.0))
+            ]
+        );
+        let ends = |s: &Session| -> Vec<(f32, f32)> {
+            let x = |p: &Point| p.x.round();
+            s.current()
+                .strokes
+                .iter()
+                .map(|k| (x(&k.points[0]), x(k.points.last().unwrap())))
+                .collect()
+        };
+        assert_eq!(
+            ends(&s),
+            [
+                (100.0, 478.0),
+                (522.0, 900.0),
+                (100.0, 478.0),
+                (522.0, 900.0),
+                (100.0, 778.0),
+                (822.0, 900.0)
+            ]
+        );
+        // Going on through the third line is the same sweep.
+        t.moved(&mut s, &eraser, 5, at(500.0, 400.0, 20.0));
+        assert_eq!(s.current().strokes.len(), 7);
         t.up(&mut s, 5, false);
         t.up(&mut s, 6, false);
+        assert!(t.erasers().is_empty());
         assert!(s.current_mut().undo());
-        assert_eq!(s.current().strokes.len(), 2, "the sweep comes back at once");
+        assert_eq!(
+            ends(&s),
+            [
+                (100.0, 900.0),
+                (100.0, 900.0),
+                (100.0, 778.0),
+                (822.0, 900.0)
+            ],
+            "the sweep comes back at once"
+        );
     }
 
     #[test]
@@ -646,9 +705,25 @@ mod tests {
         palm.point.y = 90.0;
         palm.time = 1100.0;
         t.moved(&mut s, &PEN, 2, palm);
-        assert_eq!(t.role(2), Some(Role::Erase(45.0)));
+        assert_eq!(t.role(2), Some(Role::Erase((60.0, 90.0))));
         assert_eq!(s.current().pending().count(), 0);
-        assert!(s.current().strokes.is_empty());
+        assert_eq!(s.current().strokes.len(), 2, "cut where it went");
+        // Bigger the bigger the touch, at least half again the eraser, a
+        // little bigger on small screens, counting in DIP.
+        assert_eq!(
+            super::palm(&PEN, Some((120.0, 150.0))),
+            Some((100.0, 150.0))
+        );
+        let small = Settings {
+            palm_boost: 1.2,
+            dip: 2.0,
+            ..PEN
+        };
+        let (w, h) = super::palm(&small, Some((240.0, 300.0))).unwrap();
+        assert!(
+            (w - 120.0).abs() < 1e-3 && (h - 180.0).abs() < 1e-3,
+            "{w} {h}"
+        );
         // Too late to become one: it keeps writing.
         let mut late = at(300.0, 300.0, 2000.0);
         t.down(&mut s, &PEN, r, 3, Device::Touch, late);
@@ -692,8 +767,8 @@ mod tests {
         let mut flipped = at(250.0, 100.0, 50.0);
         flipped.eraser = true;
         t.down(&mut s, &PEN, r, 3, Device::Pen, flipped);
-        assert_eq!(t.role(3), Some(Role::Erase(18.0)));
-        assert!(s.current().strokes.is_empty());
+        assert_eq!(t.role(3), Some(Role::Erase((40.0, 60.0))));
+        assert_eq!(s.current().strokes.len(), 2);
     }
 
     #[test]
