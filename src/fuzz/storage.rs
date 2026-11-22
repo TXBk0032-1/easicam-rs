@@ -226,7 +226,10 @@ fn huge_retention_does_not_panic_when_the_session_ends() {
     let settings = catch_unwind(AssertUnwindSafe(|| store.settings()));
     let _ = fs::remove_dir_all(root);
     assert!(ended.is_ok(), "finish_session panicked");
-    assert!(settings.is_ok(), "settings() panicked: the lock is poisoned");
+    assert!(
+        settings.is_ok(),
+        "settings() panicked: the lock is poisoned"
+    );
 }
 
 /// Recovery data is written whatever its size, but read only up to 16 MiB:
@@ -245,7 +248,9 @@ fn recovery_that_was_saved_can_be_loaded_after_a_crash() {
     let loaded = reopened.load_recovery::<String>();
     let _ = fs::remove_dir_all(root);
     assert_eq!(
-        loaded.map(|p| p.map(|s| s.len())).map_err(|e| e.to_string()),
+        loaded
+            .map(|p| p.map(|s| s.len()))
+            .map_err(|e| e.to_string()),
         Ok(Some(payload.len()))
     );
 }
@@ -312,7 +317,13 @@ fn imported_photos_keep_a_picture_extension() {
         .write_to(&mut jpeg, ImageFormat::Jpeg)
         .unwrap();
     let mut wrong = vec![];
-    for name in ["scan.jfif", "phone.jpe", "noextension", "photo.JPG", "x.tif"] {
+    for name in [
+        "scan.jfif",
+        "phone.jpe",
+        "noextension",
+        "photo.JPG",
+        "x.tif",
+    ] {
         let source = root.join(name);
         fs::write(&source, jpeg.get_ref()).unwrap();
         let photo = store.import_photo(&source).unwrap();
@@ -336,7 +347,9 @@ fn imported_photos_keep_a_picture_extension() {
 fn odd_source_names_import_as_exact_copies() {
     let root = scratch("names");
     let store = Store::at(root.join("config"), settings_in(&root)).unwrap();
-    let deep = (0..6).fold(root.join("src"), |p, i| p.join(format!("{i}-{}", "长".repeat(30))));
+    let deep = (0..6).fold(root.join("src"), |p, i| {
+        p.join(format!("{i}-{}", "长".repeat(30)))
+    });
     fs::create_dir_all(&deep).unwrap();
     let mut sources = vec![];
     for name in [

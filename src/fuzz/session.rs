@@ -41,7 +41,13 @@ fn point(rng: &mut Rng) -> Point {
 
 fn draw(rng: &mut Rng, i: &mut Instance) {
     let pressure = rng.chance(0.3).then(|| rng.f32_in(0.0, 1.0));
-    i.pen_begin(9, point(rng), 0xFF00_0000 | rng.below(255) as u32, 2.0, pressure);
+    i.pen_begin(
+        9,
+        point(rng),
+        0xFF00_0000 | rng.below(255) as u32,
+        2.0,
+        pressure,
+    );
     for _ in 0..rng.below(6) {
         let pressure = rng.chance(0.5).then(|| rng.f32_in(0.0, 1.0));
         i.pen_append(9, point(rng), pressure);
@@ -296,7 +302,11 @@ fn view_transform_round_trips() {
         let screen = t.image_to_screen(iw, ih, sw, sh, p);
         let back = t.screen_to_image(iw, ih, sw, sh, screen);
         // f32 rounding of the screen point, seen through the scale.
-        let (rw, rh) = if t.quarter_turns % 2 == 0 { (iw, ih) } else { (ih, iw) };
+        let (rw, rh) = if t.quarter_turns % 2 == 0 {
+            (iw, ih)
+        } else {
+            (ih, iw)
+        };
         let scale = (sw / rw).min(sh / rh) * t.zoom;
         let magnitude = screen.x.abs() + screen.y.abs() + sw + sh;
         let tolerance = 8.0 * f32::EPSILON * magnitude / scale + 1e-4 * (iw + ih);
