@@ -16,8 +16,8 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows::Win32::Media::DirectShow::{
     CameraControl_Flags_Auto, CameraControl_Flags_Manual, CameraControl_Focus, IAMCameraControl,
-    IAMVideoProcAmp, VideoProcAmp_Brightness, VideoProcAmp_Contrast, VideoProcAmp_Flags_Auto,
-    VideoProcAmp_Flags_Manual,
+    IAMVideoProcAmp, VideoProcAmp_Brightness, VideoProcAmp_Contrast, VideoProcAmp_Flags_Manual,
+    VideoProcAmp_Saturation, VideoProcAmp_Sharpness, VideoProcAmpProperty,
 };
 use windows::Win32::Media::KernelStreaming::KSCATEGORY_VIDEO_CAMERA;
 use windows::Win32::Media::MediaFoundation::IMFMediaSource;
@@ -70,24 +70,27 @@ pub fn focus(source: &IMFMediaSource, auto: bool) -> Result<()> {
     }
 }
 
-pub fn auto_brightness(source: &IMFMediaSource) -> Result<()> {
+/// 4419's "auto" for a picture setting (VideoProcAmpController
+/// .SetAutoVideoProcAmpParameter): the device default, set as a manual value.
+/// UVC has no automatic brightness; the picture follows the light through the
+/// camera's auto exposure.
+unsafe fn procamp_default(amp: &IAMVideoProcAmp, property: VideoProcAmpProperty) -> Result<()> {
     unsafe {
-        let amp: IAMVideoProcAmp = source.cast()?;
         let (mut min, mut max, mut delta, mut default, mut caps) = (0, 0, 0, 0, 0);
         amp.GetRange(
-            VideoProcAmp_Brightness.0,
+            property.0,
             &mut min,
             &mut max,
             &mut delta,
             &mut default,
             &mut caps,
         )?;
-        amp.Set(
-            VideoProcAmp_Brightness.0,
-            default,
-            VideoProcAmp_Flags_Auto.0,
-        )
+        amp.Set(property.0, default, VideoProcAmp_Flags_Manual.0)
     }
+}
+
+pub fn auto_brightness(source: &IMFMediaSource) -> Result<()> {
+    unsafe { procamp_default(&source.cast()?, VideoProcAmp_Brightness) }
 }
 
 pub fn picture_mode(source: &IMFMediaSource, pid: u16, mode: PictureMode) -> Result<()> {
@@ -107,30 +110,17 @@ pub fn picture_mode(source: &IMFMediaSource, pid: u16, mode: PictureMode) -> Res
                     VideoProcAmp_Flags_Manual.0,
                 )
             }
-            PictureMode::Image | PictureMode::Dynamic => {
-                let (mut min, mut max, mut delta, mut default, mut caps) = (0, 0, 0, 0, 0);
-                amp.GetRange(
-                    VideoProcAmp_Brightness.0,
-                    &mut min,
-                    &mut max,
-                    &mut delta,
-                    &mut default,
-                    &mut caps,
-                )?;
-                amp.Set(
-                    VideoProcAmp_Brightness.0,
-                    default,
-                    VideoProcAmp_Flags_Auto.0,
-                )?;
-                amp.GetRange(
-                    VideoProcAmp_Contrast.0,
-                    &mut min,
-                    &mut max,
-                    &mut delta,
-                    &mut default,
-                    &mut caps,
-                )?;
-                amp.Set(VideoProcAmp_Contrast.0, default, VideoProcAmp_Flags_Auto.0)
+            // GeneralSeewoCameraController.SwitchToImageMode / SwitchToDynamicMode.
+            PictureMode::Image => {
+                procamp_default(&amp, VideoProcAmp_Brightness)?;
+                procamp_default(&amp, VideoProcAmp_Contrast)?;
+                procamp_default(&amp, VideoProcAmp_Sharpness)?;
+                procamp_default(&amp, VideoProcAmp_Saturation)
+            }
+            PictureMode::Dynamic => {
+                procamp_default(&amp, VideoProcAmp_Brightness)?;
+                procamp_default(&amp, VideoProcAmp_Contrast)?;
+                procamp_default(&amp, VideoProcAmp_Sharpness)
             }
         }
     }
