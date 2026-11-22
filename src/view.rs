@@ -1023,6 +1023,13 @@ impl Ui {
             let _ = tx.send(c);
         }
     }
+    /// What the 画面调节 popup shows after the camera reopens: opening applies
+    /// 4419's start settings (auto exposure and focus, default picture).
+    fn picture_reset(&mut self) {
+        self.auto_brightness = true;
+        self.picture = crate::ui::PictureKind::Image;
+        self.focus_auto = true;
+    }
     fn show(&mut self, hwnd: HWND) {
         if self.visible {
             return;
@@ -1662,9 +1669,7 @@ impl Ui {
                         self.toast(hwnd, format!("设置保存失败：{e}"));
                     }
                     self.frozen = false;
-                    self.auto_brightness = true;
-                    self.picture = crate::ui::PictureKind::Image;
-                    self.focus_auto = true;
+                    self.picture_reset();
                     self.control(DeviceCommand::SelectCamera(link));
                 }
                 if !self.session.comparison_active {
@@ -1677,6 +1682,7 @@ impl Ui {
                 if let Err(e) = self.store.save_settings(s) {
                     self.toast(hwnd, format!("设置保存失败：{e}"));
                 }
+                self.picture_reset();
                 self.control(DeviceCommand::Resolution(w, h));
             }
             SetHighFrameRate(high) => {
@@ -1710,6 +1716,7 @@ impl Ui {
                 if let Err(e) = self.store.save_settings(s) {
                     self.toast(hwnd, format!("设置保存失败：{e}"));
                 }
+                self.picture_reset();
                 self.control(DeviceCommand::PreferHighFrameRate(pref));
             }
             BrightnessDown => {

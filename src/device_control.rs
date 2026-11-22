@@ -15,11 +15,17 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
 };
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows::Win32::Media::DirectShow::{
-    CameraControl_Flags_Auto, CameraControl_Flags_Manual, CameraControl_Focus, IAMCameraControl,
-    IAMVideoProcAmp, VideoProcAmp_Brightness, VideoProcAmp_Contrast, VideoProcAmp_Flags_Manual,
-    VideoProcAmp_Saturation, VideoProcAmp_Sharpness, VideoProcAmpProperty,
+    CameraControl_Exposure, CameraControl_Flags_Auto, CameraControl_Flags_Manual,
+    CameraControl_Focus, IAMCameraControl, IAMVideoProcAmp, VideoProcAmp_Brightness,
+    VideoProcAmp_Contrast, VideoProcAmp_Flags_Manual, VideoProcAmp_Saturation,
+    VideoProcAmp_Sharpness, VideoProcAmpProperty,
 };
-use windows::Win32::Media::KernelStreaming::KSCATEGORY_VIDEO_CAMERA;
+use windows::Win32::Media::KernelStreaming::{
+    IKsControl, KSCATEGORY_VIDEO_CAMERA, KSIDENTIFIER, KSIDENTIFIER_0, KSIDENTIFIER_0_0,
+    KSPROPERTY_TYPE_SET, KSPROPERTY_VIDEOPROCAMP_FLAGS_MANUAL,
+    KSPROPERTY_VIDEOPROCAMP_POWERLINE_FREQUENCY, KSPROPERTY_VIDEOPROCAMP_S,
+    PROPSETID_VIDCAP_VIDEOPROCAMP,
+};
 use windows::Win32::Media::MediaFoundation::IMFMediaSource;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, WriteFile,
@@ -72,8 +78,8 @@ pub fn focus(source: &IMFMediaSource, auto: bool) -> Result<()> {
 
 /// 4419's "auto" for a picture setting (VideoProcAmpController
 /// .SetAutoVideoProcAmpParameter): the device default, set as a manual value.
-/// UVC has no automatic brightness; the picture follows the light through the
-/// camera's auto exposure.
+/// UVC has no automatic brightness; the picture follows the light through auto
+/// exposure, which [`start_preview`] turns on.
 unsafe fn procamp_default(amp: &IAMVideoProcAmp, property: VideoProcAmpProperty) -> Result<()> {
     unsafe {
         let (mut min, mut max, mut delta, mut default, mut caps) = (0, 0, 0, 0, 0);
@@ -91,6 +97,77 @@ unsafe fn procamp_default(amp: &IAMVideoProcAmp, property: VideoProcAmpProperty)
 
 pub fn auto_brightness(source: &IMFMediaSource) -> Result<()> {
     unsafe { procamp_default(&source.cast()?, VideoProcAmp_Brightness) }
+}
+
+/// What 4419 sets before every preview starts (CameraController.SetAuto, then the
+/// power line frequency): auto exposure and focus, picture settings at their
+/// defaults, 50 Hz anti-flicker. Each setting is tried on its own; the names of
+/// the ones the device refused come back.
+pub fn start_preview(source: &IMFMediaSource) -> Vec<&'static str> {
+    let mut failed = Vec::new();
+    unsafe {
+        match source.cast::<IAMCameraControl>() {
+            Ok(control) => {
+                for (property, name) in [
+                    (CameraControl_Exposure, "exposure"),
+                    (CameraControl_Focus, "focus"),
+                ] {
+                    if control
+                        .Set(property.0, 0, CameraControl_Flags_Auto.0)
+                        .is_err()
+                    {
+                        failed.push(name);
+                    }
+                }
+            }
+            Err(_) => failed.push("camera control"),
+        }
+        match source.cast::<IAMVideoProcAmp>() {
+            Ok(amp) => {
+                for (property, name) in [
+                    (VideoProcAmp_Brightness, "brightness"),
+                    (VideoProcAmp_Contrast, "contrast"),
+                    (VideoProcAmp_Saturation, "saturation"),
+                    (VideoProcAmp_Sharpness, "sharpness"),
+                ] {
+                    if procamp_default(&amp, property).is_err() {
+                        failed.push(name);
+                    }
+                }
+            }
+            Err(_) => failed.push("video proc amp"),
+        }
+        if powerline_50hz(source).is_err() {
+            failed.push("power line frequency");
+        }
+    }
+    failed
+}
+
+/// KSPROPERTY_VIDEOPROCAMP_POWERLINE_FREQUENCY = 1 (50 Hz), as 4419's
+/// VideoCapturePlayer.SetFreq sends with the default PowerlineFrequency of 50.
+unsafe fn powerline_50hz(source: &IMFMediaSource) -> Result<()> {
+    unsafe {
+        let ks: IKsControl = source.cast()?;
+        let mut s = KSPROPERTY_VIDEOPROCAMP_S {
+            Property: KSIDENTIFIER {
+                Anonymous: KSIDENTIFIER_0 {
+                    Anonymous: KSIDENTIFIER_0_0 {
+                        Set: PROPSETID_VIDCAP_VIDEOPROCAMP,
+                        Id: KSPROPERTY_VIDEOPROCAMP_POWERLINE_FREQUENCY.0 as u32,
+                        Flags: KSPROPERTY_TYPE_SET,
+                    },
+                },
+            },
+            Value: 1,
+            Flags: KSPROPERTY_VIDEOPROCAMP_FLAGS_MANUAL as u32,
+            Capabilities: KSPROPERTY_VIDEOPROCAMP_FLAGS_MANUAL as u32,
+        };
+        let len = size_of::<KSPROPERTY_VIDEOPROCAMP_S>() as u32;
+        let mut returned = 0;
+        let p = &mut s as *mut KSPROPERTY_VIDEOPROCAMP_S;
+        ks.KsProperty(p.cast(), len, p.cast(), len, &mut returned)
+    }
 }
 
 pub fn picture_mode(source: &IMFMediaSource, pid: u16, mode: PictureMode) -> Result<()> {

@@ -180,6 +180,10 @@ impl Camera {
             };
             let (native, native_type) = &natives[i];
             reader.SetCurrentMediaType(STREAM, None, native_type)?;
+            let refused = device_control::start_preview(&source);
+            if !refused.is_empty() {
+                crate::diagnostic!("camera refused at start: {}", refused.join(", "));
+            }
 
             let current = select_yuy2_output(&reader, native.width, native.height)?;
             let (width, height, stride) = yuy2_layout(&current)?;
