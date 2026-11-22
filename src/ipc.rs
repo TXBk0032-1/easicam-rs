@@ -239,3 +239,7 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 }
+
+#[cfg(test)]
+#[path = "fuzz/ipc.rs"]
+mod fuzz;
