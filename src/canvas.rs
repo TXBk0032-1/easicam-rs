@@ -557,3 +557,7 @@ mod tests {
         assert!(!r.contains(15.0, 12.0));
     }
 }
+
+#[cfg(test)]
+#[path = "fuzz/canvas.rs"]
+mod fuzz;
