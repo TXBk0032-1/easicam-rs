@@ -3509,3 +3509,7 @@ mod tests {
         assert!(m.popup_fade_active());
     }
 }
+
+#[cfg(test)]
+#[path = "fuzz/ui.rs"]
+mod fuzz;
