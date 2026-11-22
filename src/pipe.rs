@@ -335,3 +335,7 @@ fn idle_watch(conn: ThreadHandle, activity: Receiver<Duration>, closing: &Atomic
         }
     }
 }
+
+#[cfg(test)]
+#[path = "fuzz/pipe.rs"]
+mod fuzz;
