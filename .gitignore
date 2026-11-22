@@ -9,3 +9,6 @@
 *.pdb
 *.exe
 *.dmp
+
+# Release installers (scripts/release.ps1)
+/dist/
