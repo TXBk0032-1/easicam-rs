@@ -78,7 +78,6 @@ fn choice_is_always_a_streamable_format() {
 /// A format that reports no size cannot be opened (the decoder refuses a
 /// 0x0 output), so it is never chosen while one with a size exists.
 #[test]
-#[ignore = "缺陷 F-12：choose_format 会选中报告 0×0 的格式，即使还有可用格式"]
 fn a_format_without_a_size_is_not_chosen_over_one_with() {
     let f = [
         Format {

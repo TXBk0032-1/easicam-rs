@@ -90,7 +90,7 @@ pub const RESERVED_RESOLUTIONS: &[(u32, u32)] = &[
 ///
 /// MJPEG before YUY2. Within a subtype, only formats of at least 24 fps and at most
 /// 1080p qualify; the largest wins, then the faster. If nothing qualifies, the fastest
-/// MJPEG/YUY2 format is used. `None` if the device offers neither subtype.
+/// MJPEG/YUY2 format is used. `None` if the device offers neither subtype with a size.
 pub fn choose_format(formats: &[Format]) -> Option<usize> {
     let rank = |f: &Format| (f.area(), f.millifps());
     for sub in [Subtype::Mjpeg, Subtype::Yuy2] {
@@ -100,6 +100,7 @@ pub fn choose_format(formats: &[Format]) -> Option<usize> {
             .filter(|(_, f)| {
                 f.subtype == sub
                     && f.millifps() >= MIN_PREVIEW_MILLIFPS
+                    && f.area() > 0
                     && f.area() <= MAX_PREVIEW_AREA
             })
             .max_by_key(|(_, f)| rank(f));
@@ -110,7 +111,8 @@ pub fn choose_format(formats: &[Format]) -> Option<usize> {
     formats
         .iter()
         .enumerate()
-        .filter(|(_, f)| f.subtype != Subtype::Other)
+        // A format without a size cannot be opened.
+        .filter(|(_, f)| f.subtype != Subtype::Other && f.area() > 0)
         // Fastest; among equals prefer MJPEG, then the smaller frame.
         .max_by_key(|(_, f)| {
             (
