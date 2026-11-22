@@ -171,7 +171,8 @@ fn smooth_n<const N: usize>(pts: &[[f32; N]], tolerance: f32) -> Vec<[f32; N]> {
     }
     let n = kept.len();
     // Past either end the curve continues straight on.
-    let ahead = |a: [f32; N], b: [f32; N]| -> [f32; N] { std::array::from_fn(|i| 2.0 * a[i] - b[i]) };
+    let ahead =
+        |a: [f32; N], b: [f32; N]| -> [f32; N] { std::array::from_fn(|i| 2.0 * a[i] - b[i]) };
     let at = |i: isize| -> [f32; N] {
         if i < 0 {
             ahead(kept[0], kept[1])
@@ -187,12 +188,7 @@ fn smooth_n<const N: usize>(pts: &[[f32; N]], tolerance: f32) -> Vec<[f32; N]> {
     let mut out = Vec::with_capacity(n * 2);
     out.push(kept[0]);
     for i in 0..n - 1 {
-        let (p0, p1, p2, p3) = (
-            at(i as isize - 1),
-            kept[i],
-            kept[i + 1],
-            at(i as isize + 2),
-        );
+        let (p0, p1, p2, p3) = (at(i as isize - 1), kept[i], kept[i + 1], at(i as isize + 2));
         // The span as a cubic Bezier; by Wang's formula this many chords stay
         // within the tolerance of it.
         let b1: [f32; N] = std::array::from_fn(|k| p1[k] + (p2[k] - p0[k]) / 6.0);
@@ -418,8 +414,16 @@ mod tests {
         // The polyline keeps to the curve it stands for, whose corners round off.
         let ext = |a: Pt, b: Pt| (2.0 * a.0 - b.0, 2.0 * a.1 - b.1);
         for i in 0..pts.len() - 1 {
-            let p0 = if i == 0 { ext(pts[0], pts[1]) } else { pts[i - 1] };
-            let p3 = if i + 2 < pts.len() { pts[i + 2] } else { ext(pts[3], pts[2]) };
+            let p0 = if i == 0 {
+                ext(pts[0], pts[1])
+            } else {
+                pts[i - 1]
+            };
+            let p3 = if i + 2 < pts.len() {
+                pts[i + 2]
+            } else {
+                ext(pts[3], pts[2])
+            };
             let a = |p: Pt| [p.0, p.1];
             for k in 0..=200 {
                 let [x, y] = catmull_rom(a(p0), a(pts[i]), a(pts[i + 1]), a(p3), k as f32 / 200.0);
@@ -455,10 +459,7 @@ mod tests {
             (10.0, 0.0),
             (10.1, 0.0),
         ];
-        assert_eq!(
-            smooth(&dense, 0.25),
-            [(0.0, 0.0), (5.0, 0.0), (10.1, 0.0)]
-        );
+        assert_eq!(smooth(&dense, 0.25), [(0.0, 0.0), (5.0, 0.0), (10.1, 0.0)]);
         assert_eq!(smooth(&dense[..3], 0.25), [(0.0, 0.0), (0.1, 0.0)]);
     }
 

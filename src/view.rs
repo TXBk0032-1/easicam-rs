@@ -22,8 +22,8 @@ use crate::render_canvas::{D2dCanvas, GdiCanvas};
 use crate::resident::Msg;
 use crate::session::{Area, Instance, Point, Session, Source, Stroke, ViewTransform};
 use crate::state::Event;
-use crate::touch::{Device, Region, Sample, Tool, Touches};
 use crate::storage::{Pixels, Recovery, SavedPhoto, Store};
+use crate::touch::{Device, Region, Sample, Tool, Touches};
 use crate::ui::{Command, Mode, Model};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -559,7 +559,9 @@ fn ui_main(
 /// screen edge do not open the system panels while the window covers it.
 unsafe fn touch_setup(hwnd: HWND) {
     use windows::Win32::UI::Controls::*;
-    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    use windows::Win32::UI::Shell::PropertiesSystem::{
+        IPropertyStore, SHGetPropertyStoreForWindow,
+    };
     unsafe {
         let off = windows::core::BOOL(0);
         for kind in [
@@ -2965,8 +2967,13 @@ const MOVING_MARGIN: f32 = 0.25;
 
 /// The box `m` takes `r` to.
 fn map_rect(m: &Matrix3x2, r: Rect) -> Rect {
-    let corners = [(r.x, r.y), (r.right(), r.y), (r.x, r.bottom()), (r.right(), r.bottom())]
-        .map(|(x, y)| (x * m.M11 + y * m.M21 + m.M31, x * m.M12 + y * m.M22 + m.M32));
+    let corners = [
+        (r.x, r.y),
+        (r.right(), r.y),
+        (r.x, r.bottom()),
+        (r.right(), r.bottom()),
+    ]
+    .map(|(x, y)| (x * m.M11 + y * m.M21 + m.M31, x * m.M12 + y * m.M22 + m.M32));
     let (mut lo, mut hi) = (corners[0], corners[0]);
     for (x, y) in corners {
         lo = (lo.0.min(x), lo.1.min(y));
@@ -3038,7 +3045,12 @@ fn union(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
 }
 impl InkLayer {
     fn area(&self) -> Rect {
-        Rect::new(self.origin.0, self.origin.1, self.size.0 as f32, self.size.1 as f32)
+        Rect::new(
+            self.origin.0,
+            self.origin.1,
+            self.size.0 as f32,
+            self.size.1 as f32,
+        )
     }
     /// How to draw this layer now that a gesture moved `i`, if it still holds
     /// all the ink in sight: `Some(None)` when it has not moved.
@@ -3054,7 +3066,11 @@ impl InkLayer {
         if region != r
             || size != image
             || (was.quarter_turns, was.mirror) != (t.quarter_turns, t.mirror)
-            || !i.strokes.iter().map(|s| s.id).eq(self.drawn.iter().copied())
+            || !i
+                .strokes
+                .iter()
+                .map(|s| s.id)
+                .eq(self.drawn.iter().copied())
         {
             return None;
         }
@@ -3062,7 +3078,9 @@ impl InkLayer {
             return Some(None);
         }
         let m = invert(&self.matrix)? * *now;
-        let sight = self.ink.and_then(|b| overlap(map_rect(now, b).inflate(2.0), r));
+        let sight = self
+            .ink
+            .and_then(|b| overlap(map_rect(now, b).inflate(2.0), r));
         sight
             .is_none_or(|sight| holds(map_rect(&m, self.area()).inflate(0.5), sight))
             .then_some(Some(m))
@@ -3425,7 +3443,10 @@ fn pointer_point(hwnd: HWND, info: &POINTER_INFO) -> Point {
     });
     if let Some((device, display)) = rects {
         let span = |a: i32, b: i32| (b - a) as f64;
-        let (dw, dh) = (span(device.left, device.right), span(device.top, device.bottom));
+        let (dw, dh) = (
+            span(device.left, device.right),
+            span(device.top, device.bottom),
+        );
         if dw > 0.0 && dh > 0.0 {
             let him = info.ptHimetricLocation;
             let fx = display.left as f64
@@ -3450,7 +3471,11 @@ fn pointer_point(hwnd: HWND, info: &POINTER_INFO) -> Point {
 /// The samples of pointer `id` in its current message, oldest first; with
 /// `history`, those Windows merged into it come before it. Also its device
 /// and flags.
-fn pointer_samples(hwnd: HWND, id: u32, history: bool) -> Option<(Device, Vec<Sample>, POINTER_FLAGS)> {
+fn pointer_samples(
+    hwnd: HWND,
+    id: u32,
+    history: bool,
+) -> Option<(Device, Vec<Sample>, POINTER_FLAGS)> {
     let mut kind = POINTER_INPUT_TYPE::default();
     unsafe { GetPointerType(id, &mut kind) }.ok()?;
     /// All of `first`'s merged entries when asked for, newest first.
@@ -3479,21 +3504,32 @@ fn pointer_samples(hwnd: HWND, id: u32, history: bool) -> Option<(Device, Vec<Sa
     let (device, mut samples, flags) = if kind == PT_PEN {
         let mut pen = POINTER_PEN_INFO::default();
         unsafe { GetPointerPenInfo(id, &mut pen) }.ok()?;
-        let all = entries(pen, pen.pointerInfo.historyCount, history, |n, out| unsafe {
-            GetPointerPenInfoHistory(id, n, Some(out)).is_ok()
-        });
+        let all = entries(
+            pen,
+            pen.pointerInfo.historyCount,
+            history,
+            |n, out| unsafe { GetPointerPenInfoHistory(id, n, Some(out)).is_ok() },
+        );
         let samples = all.iter().map(|p| Sample {
-            pressure: (p.penMask & PEN_MASK_PRESSURE != 0).then(|| (p.pressure as f32 / 1024.0).min(1.0)),
+            pressure: (p.penMask & PEN_MASK_PRESSURE != 0)
+                .then(|| (p.pressure as f32 / 1024.0).min(1.0)),
             eraser: p.penFlags & (PEN_FLAG_INVERTED | PEN_FLAG_ERASER) != 0,
             ..sample(&p.pointerInfo, &all[0].pointerInfo)
         });
-        (Device::Pen, samples.collect::<Vec<_>>(), pen.pointerInfo.pointerFlags)
+        (
+            Device::Pen,
+            samples.collect::<Vec<_>>(),
+            pen.pointerInfo.pointerFlags,
+        )
     } else if kind == PT_TOUCH {
         let mut touch = POINTER_TOUCH_INFO::default();
         unsafe { GetPointerTouchInfo(id, &mut touch) }.ok()?;
-        let all = entries(touch, touch.pointerInfo.historyCount, history, |n, out| unsafe {
-            GetPointerTouchInfoHistory(id, n, Some(out)).is_ok()
-        });
+        let all = entries(
+            touch,
+            touch.pointerInfo.historyCount,
+            history,
+            |n, out| unsafe { GetPointerTouchInfoHistory(id, n, Some(out)).is_ok() },
+        );
         let samples = all.iter().map(|t| {
             let c = t.rcContact;
             Sample {
@@ -3504,7 +3540,11 @@ fn pointer_samples(hwnd: HWND, id: u32, history: bool) -> Option<(Device, Vec<Sa
                 ..sample(&t.pointerInfo, &all[0].pointerInfo)
             }
         });
-        (Device::Touch, samples.collect::<Vec<_>>(), touch.pointerInfo.pointerFlags)
+        (
+            Device::Touch,
+            samples.collect::<Vec<_>>(),
+            touch.pointerInfo.pointerFlags,
+        )
     } else {
         let mut info = POINTER_INFO::default();
         unsafe { GetPointerInfo(id, &mut info) }.ok()?;
@@ -3512,7 +3552,11 @@ fn pointer_samples(hwnd: HWND, id: u32, history: bool) -> Option<(Device, Vec<Sa
             GetPointerInfoHistory(id, n, Some(out)).is_ok()
         });
         let samples = all.iter().map(|i| sample(i, &all[0]));
-        (Device::Mouse, samples.collect::<Vec<_>>(), info.pointerFlags)
+        (
+            Device::Mouse,
+            samples.collect::<Vec<_>>(),
+            info.pointerFlags,
+        )
     };
     samples.reverse();
     Some((device, samples, flags))
@@ -3755,7 +3799,11 @@ mod d2d_tests {
     }
 
     fn max_difference(a: &[u8], b: &[u8]) -> u8 {
-        a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .unwrap_or(0)
     }
 
     /// An eraser shows as the original's: a pale block as big as the eraser,
@@ -3932,7 +3980,14 @@ mod d2d_tests {
                 i.pen_begin(0, Point { x: 20.0, y }, 0xFFFF0000, 6.0, None);
                 for n in 1..=60 {
                     let x = 20.0 + n as f32 * 10.0;
-                    i.pen_append(0, Point { x, y: y + 20.0 * (n as f32 * 0.3).sin() }, None);
+                    i.pen_append(
+                        0,
+                        Point {
+                            x,
+                            y: y + 20.0 * (n as f32 * 0.3).sin(),
+                        },
+                        None,
+                    );
                 }
                 i.pen_end(0);
             }
@@ -4071,8 +4126,15 @@ mod d2d_tests {
                 .map(|p| crate::canvas::smooth(p, INK_TOLERANCE))
                 .collect();
             let count = |sets: &[Vec<(f32, f32)>]| sets.iter().map(Vec::len).sum::<usize>();
-            println!("points: {} sampled, {} smoothed", count(&screen), count(&smoothed));
-            for (label, sets) in [("stroke raw points", &screen), ("stroke smoothed points", &smoothed)] {
+            println!(
+                "points: {} sampled, {} smoothed",
+                count(&screen),
+                count(&smoothed)
+            );
+            for (label, sets) in [
+                ("stroke raw points", &screen),
+                ("stroke smoothed points", &smoothed),
+            ] {
                 time(label, 120, || {
                     o.ctx.BeginDraw();
                     o.ctx.Clear(None);
@@ -4123,7 +4185,14 @@ mod d2d_tests {
                         };
                         let moving = ink == Ink::Gesture;
                         layers
-                            .update(&mut c, Some(&o.target), shown, rect, (1920.0, 1080.0), moving)
+                            .update(
+                                &mut c,
+                                Some(&o.target),
+                                shown,
+                                rect,
+                                (1920.0, 1080.0),
+                                moving,
+                            )
                             .unwrap();
                     }
                     o.ctx.BeginDraw();
@@ -4145,9 +4214,7 @@ mod d2d_tests {
                     };
                     match ink {
                         Ink::Direct => draw_ink(&mut c, shown, rect, 1920.0, 1080.0, &[]),
-                        Ink::Cached | Ink::Moving | Ink::Gesture => {
-                            layers.draw(&o.ctx, shown.id)
-                        }
+                        Ink::Cached | Ink::Moving | Ink::Gesture => layers.draw(&o.ctx, shown.id),
                         Ink::None => {}
                     }
                     if ui {
@@ -4160,8 +4227,18 @@ mod d2d_tests {
             run("toolbar", true, Ink::None, false);
             run("ink: every stroke each frame", false, Ink::Direct, false);
             run("ink: from its layer", false, Ink::Cached, false);
-            run("ink: layer redrawn (panning before)", false, Ink::Moving, false);
-            run("ink: layer moved along (panning)", false, Ink::Gesture, false);
+            run(
+                "ink: layer redrawn (panning before)",
+                false,
+                Ink::Moving,
+                false,
+            );
+            run(
+                "ink: layer moved along (panning)",
+                false,
+                Ink::Gesture,
+                false,
+            );
             run("video upload + draw (1080p)", false, Ink::None, true);
             run("all, ink from its layer", true, Ink::Cached, true);
         }

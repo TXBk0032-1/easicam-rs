@@ -552,8 +552,15 @@ mod tests {
         assert_eq!(t.role(1), Some(Role::Ink));
         assert_eq!(s.current().pending().count(), 1);
         t.down(&mut s, &PEN, r, 2, Device::Touch, at(600.0, 250.0, 60.0));
-        assert_eq!((t.role(1), t.role(2)), (Some(Role::Gesture), Some(Role::Gesture)));
-        assert_eq!(s.current().pending().count(), 0, "the first finger's dot is dropped");
+        assert_eq!(
+            (t.role(1), t.role(2)),
+            (Some(Role::Gesture), Some(Role::Gesture))
+        );
+        assert_eq!(
+            s.current().pending().count(),
+            0,
+            "the first finger's dot is dropped"
+        );
         // Spread to twice the distance while sliding right by 50.
         let under = image_under(&s, &r, Point { x: 500.0, y: 250.0 });
         t.moved(&mut s, &PEN, 1, at(350.0, 250.0, 80.0));
@@ -579,7 +586,12 @@ mod tests {
         t.moved(&mut s, &PEN, 1, at(110.0, 104.0, 20.0));
         // Landing together, but the first has written far already.
         for k in 1..10 {
-            t.moved(&mut s, &PEN, 1, at(110.0 + 10.0 * k as f32, 104.0, 20.0 + k as f64));
+            t.moved(
+                &mut s,
+                &PEN,
+                1,
+                at(110.0 + 10.0 * k as f32, 104.0, 20.0 + k as f64),
+            );
         }
         t.down(&mut s, &PEN, r, 2, Device::Touch, at(700.0, 300.0, 40.0));
         // And one landing well after.
@@ -610,13 +622,34 @@ mod tests {
             tool: Tool::Move,
             ..PEN
         };
-        t.down(&mut s, &settings, r, 1, Device::Touch, at(100.0, 100.0, 0.0));
+        t.down(
+            &mut s,
+            &settings,
+            r,
+            1,
+            Device::Touch,
+            at(100.0, 100.0, 0.0),
+        );
         t.moved(&mut s, &settings, 1, at(130.0, 90.0, 10.0));
         let v = s.current().transform;
         assert_eq!((v.pan_x, v.pan_y, v.zoom), (30.0, -10.0, 1.0));
         // Three fingers pinching in to half their spread.
-        t.down(&mut s, &settings, r, 2, Device::Touch, at(330.0, 90.0, 500.0));
-        t.down(&mut s, &settings, r, 3, Device::Touch, at(230.0, 290.0, 500.0));
+        t.down(
+            &mut s,
+            &settings,
+            r,
+            2,
+            Device::Touch,
+            at(330.0, 90.0, 500.0),
+        );
+        t.down(
+            &mut s,
+            &settings,
+            r,
+            3,
+            Device::Touch,
+            at(230.0, 290.0, 500.0),
+        );
         t.moved(&mut s, &settings, 2, at(280.0, 90.0, 510.0));
         t.moved(&mut s, &settings, 3, at(230.0, 190.0, 510.0));
         t.moved(&mut s, &settings, 1, at(180.0, 90.0, 510.0));
@@ -794,8 +827,15 @@ mod tests {
         let mut pen = at(450.0, 150.0, 1800.0);
         pen.pressure = Some(0.5);
         t.down(&mut s, &PEN, r, 4, Device::Pen, pen);
-        assert_eq!((t.role(2), t.role(3)), (Some(Role::Resting), Some(Role::Resting)));
-        assert_eq!(t.role(1), Some(Role::Ink), "the finger writing before goes on");
+        assert_eq!(
+            (t.role(2), t.role(3)),
+            (Some(Role::Resting), Some(Role::Resting))
+        );
+        assert_eq!(
+            t.role(1),
+            Some(Role::Ink),
+            "the finger writing before goes on"
+        );
         pen.point.x = 480.0;
         t.moved(&mut s, &PEN, 4, pen);
         t.moved(&mut s, &PEN, 2, at(520.0, 220.0, 1820.0));
@@ -804,15 +844,25 @@ mod tests {
         }
         let strokes = &s.current().strokes;
         assert_eq!(strokes.len(), 2, "the pen's and the finger's");
-        assert!(strokes.iter().all(|k| k.points[0].y != 200.0 && k.points[0].y != 230.0));
+        assert!(
+            strokes
+                .iter()
+                .all(|k| k.points[0].y != 200.0 && k.points[0].y != 230.0)
+        );
         assert_eq!(s.current().transform, ViewTransform::default());
     }
 
     /// Mean distance of `points` from their centre.
     fn spread_of(points: &[(f32, f32)]) -> f32 {
         let n = points.len() as f32;
-        let (cx, cy) = points.iter().fold((0.0, 0.0), |(x, y), p| (x + p.0 / n, y + p.1 / n));
-        points.iter().map(|p| (p.0 - cx).hypot(p.1 - cy)).sum::<f32>() / n
+        let (cx, cy) = points
+            .iter()
+            .fold((0.0, 0.0), |(x, y), p| (x + p.0 / n, y + p.1 / n));
+        points
+            .iter()
+            .map(|p| (p.0 - cx).hypot(p.1 - cy))
+            .sum::<f32>()
+            / n
     }
 
     #[test]
@@ -824,11 +874,25 @@ mod tests {
         let ys = [200.0, 250.0, 300.0];
         for (k, y) in ys.into_iter().enumerate() {
             let k32 = k as u32;
-            t.down(&mut s, &PEN, r, k32, Device::Touch, at(300.0, y, 40.0 * k as f64));
+            t.down(
+                &mut s,
+                &PEN,
+                r,
+                k32,
+                Device::Touch,
+                at(300.0, y, 40.0 * k as f64),
+            );
         }
         for (k, y) in ys.into_iter().enumerate() {
             let k32 = 3 + k as u32;
-            t.down(&mut s, &PEN, r, k32, Device::Touch, at(700.0, y, 120.0 + 40.0 * k as f64));
+            t.down(
+                &mut s,
+                &PEN,
+                r,
+                k32,
+                Device::Touch,
+                at(700.0, y, 120.0 + 40.0 * k as f64),
+            );
         }
         for id in 0..6 {
             assert_eq!(t.role(id), Some(Role::Gesture), "finger {id}");
@@ -837,7 +901,10 @@ mod tests {
         // Both hands spread out, one finger after another as their messages
         // come; the picture zooms by how far apart they are in all.
         let hands = |left: f32, right: f32| -> Vec<(f32, f32)> {
-            ys.iter().map(|y| (left, *y)).chain(ys.iter().map(|y| (right, *y))).collect()
+            ys.iter()
+                .map(|y| (left, *y))
+                .chain(ys.iter().map(|y| (right, *y)))
+                .collect()
         };
         let (before, after) = (hands(300.0, 700.0), hands(150.0, 850.0));
         let under = image_under(&s, &r, Point { x: 500.0, y: 250.0 });
@@ -848,7 +915,10 @@ mod tests {
         let expected = spread_of(&after) / spread_of(&before);
         assert!((zoom - expected).abs() < 1e-3, "{zoom} vs {expected}");
         let now = image_under(&s, &r, Point { x: 500.0, y: 250.0 });
-        assert!(dist(now, under) < 1e-2, "the centre stays put: {now:?} vs {under:?}");
+        assert!(
+            dist(now, under) < 1e-2,
+            "the centre stays put: {now:?} vs {under:?}"
+        );
         // Fingers lifting one by one move nothing, nor write.
         for id in [5, 0, 3, 1] {
             t.up(&mut s, id, false);
@@ -888,7 +958,10 @@ mod tests {
         t.down(&mut s, &PEN, r, 2, Device::Touch, at(320.0, 300.0, 900.0));
         t.down(&mut s, &PEN, r, 3, Device::Touch, at(700.0, 250.0, 950.0));
         assert_eq!(t.role(1), Some(Role::Ink));
-        assert_eq!((t.role(2), t.role(3)), (Some(Role::Gesture), Some(Role::Gesture)));
+        assert_eq!(
+            (t.role(2), t.role(3)),
+            (Some(Role::Gesture), Some(Role::Gesture))
+        );
     }
 
     #[test]
@@ -912,7 +985,10 @@ mod tests {
                 let before = to_image(&v, &region, from).0;
                 zoom_about(&mut v, rect, from, to, 1.7);
                 let after = to_image(&v, &region, to).0;
-                assert!(dist(before, after) < 1e-2, "{turns} {mirror}: {before:?} {after:?}");
+                assert!(
+                    dist(before, after) < 1e-2,
+                    "{turns} {mirror}: {before:?} {after:?}"
+                );
             }
         }
     }

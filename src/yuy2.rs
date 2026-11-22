@@ -97,7 +97,12 @@ pub fn row(path: Path, src: &[u8], dst: &mut [u8], k: Coeffs) {
 
 fn scalar(src: &[u8], dst: &mut [u8], k: Coeffs) {
     let [luma, bias, rv, gu, gv, bu] = [k.luma, k.bias, k.rv, k.gu, k.gv, k.bu].map(i32::from);
-    for (pair, out) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<8>().0) {
+    for (pair, out) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<8>().0)
+    {
         let u = pair[1] as i32 - 128;
         let v = pair[3] as i32 - 128;
         let r = rv * v + 128;
@@ -173,11 +178,25 @@ mod x86 {
             unsafe {
                 let v = _mm_loadu_si128(src.as_ptr().add(i * 16).cast());
                 let (p03, p47) = convert!(
-                    v, k, _mm_set1_epi16, _mm_set1_epi32, _mm_and_si128,
-                    _mm_srli_epi16, _mm_sub_epi16, _mm_mullo_epi16, _mm_mulhi_epi16,
-                    _mm_unpacklo_epi16, _mm_unpackhi_epi16, _mm_unpacklo_epi32,
-                    _mm_unpackhi_epi32, _mm_madd_epi16, _mm_add_epi32, _mm_srai_epi32,
-                    _mm_shuffle_epi32, _mm_packs_epi32, _mm_packus_epi16
+                    v,
+                    k,
+                    _mm_set1_epi16,
+                    _mm_set1_epi32,
+                    _mm_and_si128,
+                    _mm_srli_epi16,
+                    _mm_sub_epi16,
+                    _mm_mullo_epi16,
+                    _mm_mulhi_epi16,
+                    _mm_unpacklo_epi16,
+                    _mm_unpackhi_epi16,
+                    _mm_unpacklo_epi32,
+                    _mm_unpackhi_epi32,
+                    _mm_madd_epi16,
+                    _mm_add_epi32,
+                    _mm_srai_epi32,
+                    _mm_shuffle_epi32,
+                    _mm_packs_epi32,
+                    _mm_packus_epi16
                 );
                 let out = dst.as_mut_ptr().add(i * 32);
                 _mm_storeu_si128(out.cast(), p03);
@@ -201,12 +220,25 @@ mod x86 {
                 // Lane 0 holds pixels 0-7 and lane 1 pixels 8-15, so `a` is
                 // pixels 0-3 and 8-11 and `b` pixels 4-7 and 12-15.
                 let (a, b) = convert!(
-                    v, k, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_and_si256,
-                    _mm256_srli_epi16, _mm256_sub_epi16, _mm256_mullo_epi16,
-                    _mm256_mulhi_epi16, _mm256_unpacklo_epi16, _mm256_unpackhi_epi16,
-                    _mm256_unpacklo_epi32, _mm256_unpackhi_epi32, _mm256_madd_epi16,
-                    _mm256_add_epi32, _mm256_srai_epi32, _mm256_shuffle_epi32,
-                    _mm256_packs_epi32, _mm256_packus_epi16
+                    v,
+                    k,
+                    _mm256_set1_epi16,
+                    _mm256_set1_epi32,
+                    _mm256_and_si256,
+                    _mm256_srli_epi16,
+                    _mm256_sub_epi16,
+                    _mm256_mullo_epi16,
+                    _mm256_mulhi_epi16,
+                    _mm256_unpacklo_epi16,
+                    _mm256_unpackhi_epi16,
+                    _mm256_unpacklo_epi32,
+                    _mm256_unpackhi_epi32,
+                    _mm256_madd_epi16,
+                    _mm256_add_epi32,
+                    _mm256_srai_epi32,
+                    _mm256_shuffle_epi32,
+                    _mm256_packs_epi32,
+                    _mm256_packus_epi16
                 );
                 let out = dst.as_mut_ptr().add(i * 64);
                 _mm256_storeu_si256(out.cast(), _mm256_permute2x128_si256::<0x20>(a, b));
@@ -258,7 +290,12 @@ mod tests {
     fn plain_path_keeps_the_known_colours() {
         let k = Coeffs::new(false, false);
         let mut out = [0u8; 16];
-        row(Path::Scalar, &[16, 128, 235, 128, 81, 90, 81, 240], &mut out, k);
+        row(
+            Path::Scalar,
+            &[16, 128, 235, 128, 81, 90, 81, 240],
+            &mut out,
+            k,
+        );
         assert_eq!(&out[..8], &[0, 0, 0, 255, 255, 255, 255, 255]);
         assert!(out[8] <= 2 && out[9] <= 2 && out[10] >= 253);
     }

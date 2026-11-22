@@ -32,9 +32,9 @@ mod synthetic;
 use std::f32::consts::TAU;
 use std::thread::sleep;
 use std::time::Duration;
+use synthetic::{Device, app_at, in_contact, info};
 use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, HORZRES, HORZSIZE, ReleaseDC};
-use synthetic::{Device, app_at, in_contact, info};
 use windows::Win32::UI::Controls::{POINTER_TYPE_INFO, POINTER_TYPE_INFO_0};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -127,7 +127,11 @@ fn pen(p: &Pen, frame: usize) -> Option<POINTER_TYPE_INFO> {
         (true, false) => PEN_FLAG_INVERTED,
         (true, true) => PEN_FLAG_INVERTED | PEN_FLAG_ERASER,
     };
-    let pressure = if touching { (p.pressure)(progress).clamp(0.0, 1.0) } else { 0.0 };
+    let pressure = if touching {
+        (p.pressure)(progress).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     Some(POINTER_TYPE_INFO {
         r#type: PT_PEN,
         Anonymous: POINTER_TYPE_INFO_0 {
@@ -170,7 +174,12 @@ fn play(touches: &[Touch], pens: Option<&Pen>) -> bool {
             .map(|(id, t)| touch(id as u32, t, frame))
             .collect();
         let tip = pens.and_then(|p| pen(p, frame));
-        if let Some(away) = contacts.iter().chain(&tip).map(located).find(|p| !app_at(*p)) {
+        if let Some(away) = contacts
+            .iter()
+            .chain(&tip)
+            .map(located)
+            .find(|p| !app_at(*p))
+        {
             // Dropping the devices ends their contacts.
             eprintln!("stopped: the app is not at ({}, {})", away.x, away.y);
             return false;
@@ -198,16 +207,28 @@ fn main() {
     let (cx, cy) = (number(1, sw / 2), number(2, sh / 2));
     let per_mm = unsafe {
         let hdc = GetDC(None);
-        let (mm, px) = (GetDeviceCaps(Some(hdc), HORZSIZE), GetDeviceCaps(Some(hdc), HORZRES));
+        let (mm, px) = (
+            GetDeviceCaps(Some(hdc), HORZSIZE),
+            GetDeviceCaps(Some(hdc), HORZRES),
+        );
         ReleaseDC(None, hdc);
-        if mm > 0 { px as f32 / mm as f32 } else { 96.0 / 25.4 }
+        if mm > 0 {
+            px as f32 / mm as f32
+        } else {
+            96.0 / 25.4
+        }
     };
     let finger = (8.0 * per_mm, 9.0 * per_mm);
     let palm = (50.0 * per_mm, 70.0 * per_mm);
     // Gestures scale with the screen.
     let u = sh as f32 / 10.0;
     let line = move |y: f32, wave: f32, turns: f32| -> Path {
-        Box::new(move |t| (cx - 3.0 * u + 6.0 * u * t, cy + y * u + wave * u * (TAU * turns * t).sin()))
+        Box::new(move |t| {
+            (
+                cx - 3.0 * u + 6.0 * u * t,
+                cy + y * u + wave * u * (TAU * turns * t).sin(),
+            )
+        })
     };
     let still = move |x: f32, y: f32| -> Path { Box::new(move |_| (cx + x * u, cy + y * u)) };
     let finger_on = |from, to, path| Touch {
@@ -221,8 +242,12 @@ fn main() {
         Some("tap") => play(&[finger_on(0, 3, still(0.0, 0.0))], None),
         Some("write") => play(&[finger_on(0, 60, line(0.0, 0.6, 1.5))], None),
         Some("pinch") => {
-            let side = move |s: f32| -> Path { Box::new(move |t| (cx + s * (1.0 + 1.5 * t) * u, cy)) };
-            play(&[finger_on(0, 40, side(-1.0)), finger_on(0, 40, side(1.0))], None)
+            let side =
+                move |s: f32| -> Path { Box::new(move |t| (cx + s * (1.0 + 1.5 * t) * u, cy)) };
+            play(
+                &[finger_on(0, 40, side(-1.0)), finger_on(0, 40, side(1.0))],
+                None,
+            )
         }
         Some(g @ ("hands" | "hands-late")) => {
             // Fingers 0.3 apart on each hand, the hands 4 apart, moving to 7
@@ -253,7 +278,10 @@ fn main() {
             play(&fingers, None)
         }
         Some("apart") => play(
-            &[finger_on(0, 80, line(-1.0, 0.0, 0.0)), finger_on(38, 80, line(1.0, 0.3, 2.0))],
+            &[
+                finger_on(0, 80, line(-1.0, 0.0, 0.0)),
+                finger_on(38, 80, line(1.0, 0.3, 2.0)),
+            ],
             None,
         ),
         Some("pen") => play(
@@ -271,7 +299,12 @@ fn main() {
             Some(&Pen {
                 from: HOVER,
                 to: HOVER + 60,
-                path: Box::new(move |t| (cx - 3.5 * u + 7.0 * u * t, cy + 0.5 * u * (TAU * 2.0 * t).sin())),
+                path: Box::new(move |t| {
+                    (
+                        cx - 3.5 * u + 7.0 * u * t,
+                        cy + 0.5 * u * (TAU * 2.0 * t).sin(),
+                    )
+                }),
                 pressure: Box::new(|_| 0.5),
                 eraser: true,
             }),
@@ -286,7 +319,13 @@ fn main() {
         Some(g @ ("wipe" | "palm-wipe")) => {
             let down: Path = Box::new(move |t| (cx, cy - 2.0 * u + 4.0 * u * t));
             let size = if g == "wipe" { finger } else { palm };
-            play(&[Touch { size, ..finger_on(0, 300, down) }], None)
+            play(
+                &[Touch {
+                    size,
+                    ..finger_on(0, 300, down)
+                }],
+                None,
+            )
         }
         Some("cancel") => play(
             &[Touch {
@@ -296,7 +335,11 @@ fn main() {
             None,
         ),
         Some("hand") => play(
-            &[finger_on(0, 90, Box::new(move |t| (cx + 1.5 * u + 0.2 * u * t, cy + u)))],
+            &[finger_on(
+                0,
+                90,
+                Box::new(move |t| (cx + 1.5 * u + 0.2 * u * t, cy + u)),
+            )],
             Some(&Pen {
                 from: 20,
                 to: 90,
@@ -308,7 +351,11 @@ fn main() {
         Some("rest") => play(
             &[Touch {
                 size: palm,
-                ..finger_on(60, 120, Box::new(move |t| (cx - 2.0 * u + u * t, cy + 0.2 * u)))
+                ..finger_on(
+                    60,
+                    120,
+                    Box::new(move |t| (cx - 2.0 * u + u * t, cy + 0.2 * u)),
+                )
             }],
             Some(&Pen {
                 from: HOVER,

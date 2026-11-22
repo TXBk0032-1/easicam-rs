@@ -326,7 +326,12 @@ impl GdiCanvas {
     }
 }
 impl GdiCanvas {
-    fn fill_contours(&mut self, contours: &[Vec<(f32, f32)>], color: Color, mode: CREATE_POLYGON_RGN_MODE) {
+    fn fill_contours(
+        &mut self,
+        contours: &[Vec<(f32, f32)>],
+        color: Color,
+        mode: CREATE_POLYGON_RGN_MODE,
+    ) {
         self.shape(color, None, |hdc| unsafe {
             let previous = SetPolyFillMode(hdc, mode);
             if BeginPath(hdc).as_bool() {
