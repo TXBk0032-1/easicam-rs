@@ -483,3 +483,7 @@ mod tests {
         assert_eq!(backoff_delay(1_000, false), secs(900));
     }
 }
+
+#[cfg(test)]
+#[path = "fuzz/state.rs"]
+mod fuzz;
