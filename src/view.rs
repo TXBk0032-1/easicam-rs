@@ -46,7 +46,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Performance::QueryPerformanceFrequency;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GMMP_USE_DISPLAY_POINTS, GetMouseMovePointsEx, MOUSEMOVEPOINT, ReleaseCapture, SetCapture,
@@ -3274,9 +3274,10 @@ fn pointer_samples(hwnd: HWND, id: u32, history: bool) -> Option<(Device, Vec<Sa
         }
         vec![first]
     }
-    let sample = |info: &POINTER_INFO| Sample {
+    let now = qpc_ms();
+    let sample = |info: &POINTER_INFO, newest: &POINTER_INFO| Sample {
         point: pointer_point(hwnd, info),
-        time: pointer_ms(info),
+        time: pointer_ms(info, newest, now),
         ..Default::default()
     };
     let (device, mut samples, flags) = if kind == PT_PEN {
@@ -3288,7 +3289,7 @@ fn pointer_samples(hwnd: HWND, id: u32, history: bool) -> Option<(Device, Vec<Sa
         let samples = all.iter().map(|p| Sample {
             pressure: (p.penMask & PEN_MASK_PRESSURE != 0).then(|| (p.pressure as f32 / 1024.0).min(1.0)),
             eraser: p.penFlags & (PEN_FLAG_INVERTED | PEN_FLAG_ERASER) != 0,
-            ..sample(&p.pointerInfo)
+            ..sample(&p.pointerInfo, &all[0].pointerInfo)
         });
         (Device::Pen, samples.collect::<Vec<_>>(), pen.pointerInfo.pointerFlags)
     } else if kind == PT_TOUCH {
@@ -3304,7 +3305,7 @@ fn pointer_samples(hwnd: HWND, id: u32, history: bool) -> Option<(Device, Vec<Sa
                 // ignores it on some boards. Pens draw with pressure.
                 contact: (t.touchMask & TOUCH_MASK_CONTACTAREA != 0)
                     .then(|| ((c.right - c.left) as f32, (c.bottom - c.top) as f32)),
-                ..sample(&t.pointerInfo)
+                ..sample(&t.pointerInfo, &all[0].pointerInfo)
             }
         });
         (Device::Touch, samples.collect::<Vec<_>>(), touch.pointerInfo.pointerFlags)
@@ -3314,22 +3315,60 @@ fn pointer_samples(hwnd: HWND, id: u32, history: bool) -> Option<(Device, Vec<Sa
         let all = entries(info, info.historyCount, history, |n, out| unsafe {
             GetPointerInfoHistory(id, n, Some(out)).is_ok()
         });
-        (Device::Mouse, all.iter().map(sample).collect::<Vec<_>>(), info.pointerFlags)
+        let samples = all.iter().map(|i| sample(i, &all[0]));
+        (Device::Mouse, samples.collect::<Vec<_>>(), info.pointerFlags)
     };
     samples.reverse();
     Some((device, samples, flags))
 }
 
 /// A pointer sample's device time in ms: the high-resolution counter when the
-/// driver fills it, else the message tick.
-fn pointer_ms(info: &POINTER_INFO) -> f64 {
+/// driver fills it. Otherwise the newest of a message's samples came `now`
+/// and the others as much earlier as their message ticks say: ticks alone
+/// are often 15.6 ms apart, and samples a pen sends 8 ms apart would share
+/// one, which the pen tip's predictor drops.
+fn pointer_ms(info: &POINTER_INFO, newest: &POINTER_INFO, now: f64) -> f64 {
     if info.PerformanceCount != 0 {
         let mut freq = 0i64;
         if unsafe { QueryPerformanceFrequency(&mut freq) }.is_ok() && freq > 0 {
             return info.PerformanceCount as f64 * 1000.0 / freq as f64;
         }
     }
-    info.dwTime as f64
+    now - newest.dwTime.wrapping_sub(info.dwTime) as f64
+}
+
+/// The high-resolution counter in ms, the clock drivers stamp samples with.
+fn qpc_ms() -> f64 {
+    let (mut t, mut freq) = (0i64, 0i64);
+    unsafe {
+        let _ = QueryPerformanceCounter(&mut t);
+        let _ = QueryPerformanceFrequency(&mut freq);
+    }
+    t as f64 * 1000.0 / freq.max(1) as f64
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+
+    #[test]
+    fn samples_without_the_counter_are_timed_by_arrival_and_ticks() {
+        let at = |tick: u32, count: u64| POINTER_INFO {
+            dwTime: tick,
+            PerformanceCount: count,
+            ..Default::default()
+        };
+        // The newest came now, the others as much earlier as their ticks say.
+        let newest = at(1000, 0);
+        assert_eq!(pointer_ms(&newest, &newest, 5000.0), 5000.0);
+        assert_eq!(pointer_ms(&at(992, 0), &newest, 5000.0), 4992.0);
+        assert_eq!(pointer_ms(&at(u32::MAX - 4, 0), &at(3, 0), 100.0), 92.0);
+        // A driver's counter is the time.
+        let mut freq = 0i64;
+        unsafe { QueryPerformanceFrequency(&mut freq) }.unwrap();
+        let t = pointer_ms(&at(0, freq as u64 * 2), &newest, 5000.0);
+        assert!((t - 2000.0).abs() < 1e-6, "{t}");
+    }
 }
 
 /// Direct2D drawn offscreen: ink checks and the frame cost benchmark.
