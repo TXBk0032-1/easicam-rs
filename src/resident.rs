@@ -17,9 +17,12 @@ use std::time::Instant;
 pub trait Platform {
     /// Perform one effect. Never called with `ScheduleRetry` or `CancelRetry`.
     fn perform(&mut self, effect: Effect);
-    /// Completes after previously queued camera release work has finished.
-    fn wait_for_release(&mut self) -> bool {
-        true
+    /// Answer `reply` with [`Command::Pong`] once the camera release queued
+    /// before has finished. It must not wait for that here: the loop keeps
+    /// answering pings meanwhile, or the launcher takes the resident process
+    /// for hung and kills it.
+    fn after_release(&mut self, reply: Sender<Command>) {
+        let _ = reply.send(Command::Pong);
     }
 }
 
@@ -94,9 +97,7 @@ impl<P: Platform> Resident<P> {
                     Command::Hide => self.apply(Event::Hide),
                     Command::Release => {
                         self.apply(Event::Release);
-                        if self.platform.wait_for_release() {
-                            let _ = req.reply.send(Command::Pong);
-                        }
+                        self.platform.after_release(req.reply);
                     }
                     Command::Quit => break,
                 },

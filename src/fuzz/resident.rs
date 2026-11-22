@@ -17,9 +17,12 @@ impl Platform for Slow {
     fn perform(&mut self, effect: Effect) {
         let _ = self.effects.send(effect);
     }
-    fn wait_for_release(&mut self) -> bool {
-        thread::sleep(self.release);
-        true
+    fn after_release(&mut self, reply: Sender<Command>) {
+        let release = self.release;
+        thread::spawn(move || {
+            thread::sleep(release);
+            let _ = reply.send(Command::Pong);
+        });
     }
 }
 
@@ -30,13 +33,12 @@ fn request(cmd: Command) -> (Request, Receiver<Command>) {
 
 /// The old application's launcher asks for the camera (Release), and a
 /// moment later the teacher clicks the desktop icon: the launcher pings.
-/// The loop is waiting for the capture thread to close the camera (up to
-/// 3 s in `LivePlatform::wait_for_release`), so the ping goes unanswered
-/// for longer than `PING_TIMEOUT`; the launcher then takes the resident
-/// process for hung, kills it and starts a new one, which throws the
-/// session away (only the last recovery snapshot is left).
+/// The loop used to wait for the capture thread to close the camera (up to
+/// 3 s), so the ping went unanswered for longer than `PING_TIMEOUT`; the
+/// launcher then took the resident process for hung, killed it and started
+/// a new one, which threw the session away (only the last recovery snapshot
+/// was left). Now the capture thread answers the release itself.
 #[test]
-#[ignore = "缺陷 F-10：释放摄像头期间常驻进程不回应 ping，启动器会把它当成卡死杀掉"]
 fn ping_is_answered_while_the_camera_is_released() {
     let (inbox_tx, inbox) = channel();
     let (effects, _seen) = channel();

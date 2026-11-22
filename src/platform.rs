@@ -6,6 +6,7 @@
 //! tagged with the activation epoch, so a stale result is ignored by the state machine.
 
 use crate::device_control::PictureMode;
+use crate::ipc::Command;
 use crate::mf::{self, Camera, MfThread, Read};
 use crate::pool::FramePool;
 use crate::resident::{Msg, Platform};
@@ -25,7 +26,8 @@ enum Cmd {
     Start,
     Stop,
     Quit,
-    ReleaseBarrier(Sender<()>),
+    /// Answer Pong once everything queued before has been done.
+    ReleaseBarrier(Sender<Command>),
     Control(DeviceCommand),
 }
 
@@ -113,12 +115,10 @@ impl LivePlatform {
 }
 
 impl Platform for LivePlatform {
-    fn wait_for_release(&mut self) -> bool {
-        let (reply, completed) = channel();
-        self.capture.send(Cmd::ReleaseBarrier(reply)).is_ok()
-            && completed
-                .recv_timeout(std::time::Duration::from_secs(3))
-                .is_ok()
+    fn after_release(&mut self, reply: Sender<Command>) {
+        // The capture thread closes the camera in order; without it there is
+        // no answer, and the pipe gives up on the release.
+        let _ = self.capture.send(Cmd::ReleaseBarrier(reply));
     }
     fn perform(&mut self, effect: Effect) {
         let cmd = match effect {
@@ -194,7 +194,7 @@ impl Capture {
             match cmd {
                 Some(Cmd::Quit) => break,
                 Some(Cmd::ReleaseBarrier(reply)) => {
-                    let _ = reply.send(());
+                    let _ = reply.send(Command::Pong);
                 }
                 Some(Cmd::Control(command)) => {
                     self.control(command, &mut streaming, &mut awaiting_first);

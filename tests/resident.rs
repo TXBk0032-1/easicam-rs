@@ -48,21 +48,17 @@ fn sync(tx: &Sender<Msg>) {
 #[test]
 fn release_reply_waits_for_platform_confirmation() {
     struct Barrier {
-        entered: Sender<()>,
-        completed: std::sync::mpsc::Receiver<()>,
+        entered: Sender<Sender<Command>>,
     }
     impl Platform for Barrier {
         fn perform(&mut self, _: Effect) {}
-        fn wait_for_release(&mut self) -> bool {
-            self.entered.send(()).unwrap();
-            self.completed.recv().is_ok()
+        fn after_release(&mut self, reply: Sender<Command>) {
+            self.entered.send(reply).unwrap();
         }
     }
     let (entered, entering) = channel();
-    let (complete, completed) = channel();
     let (inbox, messages) = channel();
-    let handle =
-        thread::spawn(move || Resident::new(Barrier { entered, completed }).run(&messages));
+    let handle = thread::spawn(move || Resident::new(Barrier { entered }).run(&messages));
     let (reply, answer) = channel();
     inbox
         .send(Msg::Pipe(Request {
@@ -70,12 +66,14 @@ fn release_reply_waits_for_platform_confirmation() {
             reply,
         }))
         .unwrap();
-    entering.recv_timeout(Duration::from_secs(1)).unwrap();
+    let complete = entering.recv_timeout(Duration::from_secs(1)).unwrap();
+    // The loop still answers pings while the camera is being released.
+    sync(&inbox);
     assert!(
         answer.try_recv().is_err(),
         "release acknowledged before the device barrier"
     );
-    complete.send(()).unwrap();
+    complete.send(Command::Pong).unwrap();
     assert_eq!(
         answer.recv_timeout(Duration::from_secs(1)).unwrap(),
         Command::Pong
