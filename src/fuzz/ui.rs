@@ -34,10 +34,9 @@ fn finite(r: &Rect) -> bool {
 /// point that is not a number, and the layout stays finite.
 ///
 /// Seed 1 found a form (调节 or 设置) open in a window narrower than the
-/// form and its margins: placing it clamps between a margin and a smaller
-/// maximum, which panics.
+/// form and its margins: placing it clamped between a margin and a smaller
+/// maximum, which panicked.
 #[test]
-#[ignore = "缺陷 F-15：窗口窄于表单加边距时打开调节或设置表单，布局里的 clamp 因上限小于下限而 panic"]
 fn random_input_never_breaks_the_model() {
     for seed in seeds(iterations(600)) {
         let mut rng = Rng::new(seed);

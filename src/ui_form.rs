@@ -370,9 +370,10 @@ impl Model {
             .max(0.1);
         let w = FORM_WIDTH * k;
         let h = units_h * k;
+        // A window narrower than the form and its margins keeps the left one.
         let x = (anchor.x + anchor.w / 2.0 - w / 2.0).clamp(
             self.metrics.side_margin,
-            (window_w - w - self.metrics.side_margin).max(0.0),
+            (window_w - w - self.metrics.side_margin).max(self.metrics.side_margin),
         );
         let rect = Rect::new(x, (bottom - h).max(0.0), w, h);
 
