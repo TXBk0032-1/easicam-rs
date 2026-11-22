@@ -17,6 +17,7 @@
 //! - `pen`: a pen writes, pressing harder and harder;
 //! - `eraser`: a pen's eraser end sweeps across;
 //! - `palm`: a palm sweeps across;
+//! - `wipe`, `palm-wipe`: a finger or a palm moves slowly down, for 2.4 s;
 //! - `cancel`: a finger writes and the digitizer cancels it (Windows 11
 //!   passes a synthetic cancel on as a plain lift, so its stroke stays);
 //! - `hand`: a hand touches the board, then the pen in it writes;
@@ -282,6 +283,11 @@ fn main() {
             }],
             None,
         ),
+        Some(g @ ("wipe" | "palm-wipe")) => {
+            let down: Path = Box::new(move |t| (cx, cy - 2.0 * u + 4.0 * u * t));
+            let size = if g == "wipe" { finger } else { palm };
+            play(&[Touch { size, ..finger_on(0, 300, down) }], None)
+        }
         Some("cancel") => play(
             &[Touch {
                 cancel: true,
@@ -314,7 +320,7 @@ fn main() {
         ),
         _ => {
             eprintln!(
-                "usage: touch_inject <tap|write|pinch|hands|hands-late|apart|pen|eraser|palm|cancel|hand|rest> [x y]"
+                "usage: touch_inject <tap|write|pinch|hands|hands-late|apart|pen|eraser|palm|wipe|palm-wipe|cancel|hand|rest> [x y]"
             );
             std::process::exit(2);
         }
