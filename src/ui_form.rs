@@ -566,7 +566,8 @@ fn faded(c: Color) -> Color {
     Color(((c.a() as u32) / 2) << 24 | (c.0 & 0xFF_FFFF))
 }
 
-/// Image.Adjust.* drawn as strokes: rotate arrows, minus and plus.
+/// Image.Adjust.*: the original rotate arrows, and minus and plus drawn as
+/// strokes.
 fn draw_glyph(c: &mut dyn Canvas, glyph: Glyph, r: Rect, color: Color, k: f32) {
     let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
     let stroke = 1.6 * k;
@@ -579,33 +580,20 @@ fn draw_glyph(c: &mut dyn Canvas, glyph: Glyph, r: Rect, color: Color, k: f32) {
             }
         }
         Glyph::RotateLeft | Glyph::RotateRight => {
-            // A 270° arc open at the top, arrowhead at the open end.
-            let radius = 7.0 * k;
-            let dir = if glyph == Glyph::RotateLeft {
-                1.0
+            // The original's icons, 20 DIP square.
+            let icon = if glyph == Glyph::RotateLeft {
+                Icon::RotateLeft
             } else {
-                -1.0
+                Icon::RotateRight
             };
-            let start = -std::f32::consts::FRAC_PI_2 + dir * 0.45;
-            let sweep = dir * 1.6 * std::f32::consts::PI;
-            let pts: Vec<_> = (0..=24)
-                .map(|i| {
-                    let a = start + sweep * i as f32 / 24.0;
-                    (cx + radius * a.cos(), cy + radius * a.sin())
-                })
-                .collect();
-            c.polyline(&pts, color, stroke);
-            let (ex, ey) = pts[0];
-            let head = 4.0 * k;
-            c.polyline(
-                &[
-                    (ex - dir * head, ey - head * 0.9),
-                    (ex, ey),
-                    (ex - dir * head * 1.1, ey + head * 0.6),
-                ],
-                color,
-                stroke,
-            );
+            let side = 20.0 * k;
+            let square = Rect {
+                x: cx - side / 2.0,
+                y: cy - side / 2.0,
+                w: side,
+                h: side,
+            };
+            icon.draw(c, square, color, color, stroke);
         }
     }
 }

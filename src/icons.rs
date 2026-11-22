@@ -2,6 +2,10 @@
 //! Source keys and reproducible export are recorded in assets/seewo/manifest.json.
 
 use crate::canvas::{Canvas, Color, Rect};
+/// The image menu's icons; only some are drawn so far.
+#[allow(dead_code)]
+#[path = "seewo_popup_icons.rs"]
+mod popup;
 #[path = "seewo_icons.rs"]
 mod seewo;
 #[derive(Debug, Clone, Copy)]
@@ -29,6 +33,8 @@ pub enum Icon {
     Collapse,
     Import,
     EmptyAlbumArrow,
+    RotateLeft,
+    RotateRight,
     /// Drawn by an extension: `(canvas, box, colour, stroke width)`.
     Custom(fn(&mut dyn Canvas, Rect, Color, f32)),
 }
@@ -61,6 +67,8 @@ impl Icon {
             Icon::Collapse => &seewo::COLLAPSE,
             Icon::Import => &seewo::IMPORT,
             Icon::EmptyAlbumArrow => &seewo::EMPTY_ALBUM_ARROW,
+            Icon::RotateLeft => &popup::ROTATE_LEFT,
+            Icon::RotateRight => &popup::ROTATE_RIGHT,
             Icon::Custom(f) => return f(c, r, color, stroke),
         };
         let scale = (r.w / vector.width).min(r.h / vector.height);
