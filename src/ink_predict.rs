@@ -401,3 +401,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "fuzz/ink_predict.rs"]
+mod fuzz;
