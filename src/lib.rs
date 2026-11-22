@@ -28,6 +28,9 @@ pub mod ui;
 pub mod whiteboard;
 pub mod yuy2;
 
+#[cfg(test)]
+mod test_rng;
+
 #[macro_export]
 macro_rules! diagnostic {
     ($($argument:tt)*) => {{

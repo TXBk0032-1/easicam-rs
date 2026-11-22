@@ -1421,3 +1421,7 @@ mod tests {
         assert_eq!(s.add_comparison(Source::Live), Err(SessionError::Full));
     }
 }
+
+#[cfg(test)]
+#[path = "fuzz/session.rs"]
+mod fuzz;
