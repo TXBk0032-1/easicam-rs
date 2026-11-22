@@ -302,7 +302,7 @@ fn view_transform_round_trips() {
         let screen = t.image_to_screen(iw, ih, sw, sh, p);
         let back = t.screen_to_image(iw, ih, sw, sh, screen);
         // f32 rounding of the screen point, seen through the scale.
-        let (rw, rh) = if t.quarter_turns % 2 == 0 {
+        let (rw, rh) = if t.quarter_turns.is_multiple_of(2) {
             (iw, ih)
         } else {
             (ih, iw)

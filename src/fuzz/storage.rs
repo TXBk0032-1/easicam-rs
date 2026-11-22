@@ -30,6 +30,9 @@ fn tiny_frame(shade: u8) -> Pixels {
     }
 }
 
+/// A damage applied to one state file, with its name in the report.
+type Damage = (&'static str, fn(&[u8]) -> Vec<u8>);
+
 const STATE_FILES: [&str; 4] = [
     "settings.json",
     "managed-photos.json",
@@ -177,7 +180,7 @@ fn damaged_state_files_never_panic() {
 #[ignore = "缺陷 F-01：状态文件损坏（空文件、全零、截断、带 BOM）时存储拒绝打开，程序启动不了"]
 fn damaged_state_files_fall_back_instead_of_blocking_startup() {
     let (template, files) = template();
-    let damages: [(&str, fn(&[u8]) -> Vec<u8>); 4] = [
+    let damages: [Damage; 4] = [
         ("空文件", |_| vec![]),
         ("全零", |b| vec![0; b.len()]),
         ("截断一半", |b| b[..b.len() / 2].to_vec()),
