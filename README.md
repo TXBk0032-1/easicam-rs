@@ -23,6 +23,12 @@
 - **异常恢复**：意外退出后，当天再次打开可恢复上次的批注与布局。
 - **发送白板**：照片可发送到希沃白板。
 
+## 安装
+
+从发布页下载 `EasiCam-Setup-<版本>.exe` 运行即可。默认为所有用户安装到 `Program Files\EasiCam`，需要管理员权限；不能取得管理员权限时，可在命令行加 `/CURRENTUSER`，只为当前用户安装。安装时可选择创建桌面快捷方式和登录时在后台启动。
+
+升级时直接运行新版安装包，它会先让正在运行的常驻进程正常退出。卸载不会删除设置、日志和照片（位置见 [照片、设置与恢复](#照片设置与恢复)）。安装包暂未签名，Windows 可能提示“未知发布者”。
+
 ## 构建与启动
 
 项目使用 **Rust 1.100.0 / Edition 2024**，通过 `rust-toolchain.toml` 固定工具链版本。在 Windows 安装 rustup 和 Visual Studio C++ 构建工具后执行：
@@ -90,6 +96,15 @@ cargo fmt --check
   ```
 
 - 设计与原版行为参考：[`docs/specs/doc-camera-design.md`](docs/specs/doc-camera-design.md)、[`docs/reference/4419-behavior.md`](docs/reference/4419-behavior.md)。
+- 日常构建和测试不需要安装包。CI（`.github/workflows/ci.yml`）在每次推送时只做格式、clippy、测试和 release 编译。
+
+### 发版
+
+安装包只在发版时构建，用的是 [Inno Setup 6](https://jrsoftware.org/isinfo.php)（`winget install JRSoftware.InnoSetup`），脚本在 `packaging/easicam.iss`。
+
+1. 在 `Cargo.toml` 中更新版本号，并提交。
+2. 本地出包：运行 `.\scripts\release.ps1`。它依次检查工作区是否干净、格式、clippy 和测试，然后编译 release 版，生成 `dist\EasiCam-Setup-<版本>.exe`，并打印 SHA-256。
+3. 推送标签 `v<版本>` 后，`.github/workflows/release.yml` 会在 CI 上做同样的事，并把安装包发布为 GitHub Release（预发布）。
 
 ## 验收状态
 
