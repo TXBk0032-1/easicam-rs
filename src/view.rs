@@ -774,6 +774,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     with_ui(|ui| match msg {
                         WM_POINTERDOWN => ui.pointer_down(hwnd, id, device, last),
                         WM_POINTERUP => ui.pointer_up(hwnd, id, last, canceled),
+                        // A contact the digitizer gives up on may say so on
+                        // an update rather than on lifting.
+                        _ if canceled => ui.pointer_up(hwnd, id, last, true),
                         _ => {
                             for s in samples {
                                 ui.pointer_move(hwnd, id, s);
