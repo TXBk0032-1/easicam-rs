@@ -12,7 +12,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAX_RECOVERY_BYTES: u64 = 16 * 1024 * 1024;
+/// The largest settings, photo registry or session marker read.
+const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
+/// The largest recovery file written or read: a long day of ink, with the
+/// boards its undo steps keep, can pass the state files' limit by far.
+const MAX_RECOVERY_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: u64 = 100_000_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -327,7 +331,13 @@ impl Store {
             payload,
         };
         let mut state = self.state.lock().map_err(lock_error)?;
-        write_json_atomic(&self.root.join("recovery.json"), &record)?;
+        // Never write what could not be read back after a crash; the last
+        // snapshot that fits stays.
+        write_json_limited(
+            &self.root.join("recovery.json"),
+            &record,
+            MAX_RECOVERY_BYTES,
+        )?;
         self.write_marker(true)?;
         state.recovery_available = true;
         Ok(())
@@ -344,7 +354,9 @@ impl Store {
         if !self.state.lock().map_err(lock_error)?.recovery_available {
             return Ok(None);
         }
-        let Some(record) = read_json::<Recovery<T>>(&self.root.join("recovery.json"))? else {
+        let Some(record) =
+            read_json_limited::<Recovery<T>>(&self.root.join("recovery.json"), MAX_RECOVERY_BYTES)?
+        else {
             return Ok(None);
         };
         if record.activity.date_naive() != Local::now().date_naive() {
@@ -796,6 +808,10 @@ fn persist_registry(root: &Path, registry: &Registry) -> io::Result<()> {
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    read_json_limited(path, MAX_STATE_BYTES)
+}
+
+fn read_json_limited<T: DeserializeOwned>(path: &Path, limit: u64) -> io::Result<Option<T>> {
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -806,7 +822,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
             ));
         }
     };
-    if file.metadata()?.len() > MAX_RECOVERY_BYTES {
+    if file.metadata()?.len() > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "storage JSON exceeds size limit",
@@ -851,6 +867,12 @@ fn set_aside(path: &Path, error: &io::Error) {
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    write_json_limited(path, value, MAX_STATE_BYTES)
+}
+
+/// Write `value` to a temporary file and replace `path` with it, unless it
+/// comes to more than `limit` bytes, which [`read_json_limited`] refuses.
+fn write_json_limited<T: Serialize>(path: &Path, value: &T, limit: u64) -> io::Result<()> {
     let temp = temp_path(path);
     let result = (|| {
         let file = OpenOptions::new()
@@ -861,6 +883,12 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
         serde_json::to_writer(&mut writer, value)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         writer.flush()?;
+        if writer.get_ref().metadata()?.len() > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "storage JSON exceeds size limit",
+            ));
+        }
         // The rename reaches the disk before the data otherwise: a power cut
         // then leaves the state file empty or full of zeros.
         writer.get_ref().sync_all()?;

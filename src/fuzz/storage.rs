@@ -253,15 +253,15 @@ fn huge_retention_does_not_panic_when_the_session_ends() {
     );
 }
 
-/// Recovery data is written whatever its size, but read only up to 16 MiB:
-/// a long day of ink (and the undo steps that keep whole boards) saves
-/// fine every 500 ms and is then thrown away after the crash it was for.
+/// Recovery data was written whatever its size but read only up to 16 MiB,
+/// the state files' limit: a long day of ink (and the undo steps that keep
+/// whole boards) saved fine every 500 ms and was then thrown away after the
+/// crash it was for.
 #[test]
-#[ignore = "缺陷 F-06：恢复数据写入无上限、读取上限 16 MiB，超过后崩溃恢复整份丢失"]
 fn recovery_that_was_saved_can_be_loaded_after_a_crash() {
     let root = scratch("recovery");
     let store = Store::at(root.join("config"), settings_in(&root)).unwrap();
-    let payload = "x".repeat(MAX_RECOVERY_BYTES as usize + 1);
+    let payload = "x".repeat(MAX_STATE_BYTES as usize + 1);
     store.save_recovery(&payload).unwrap();
     drop(store);
     // The process died: the marker still says unclean.
