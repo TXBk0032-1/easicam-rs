@@ -164,7 +164,7 @@ struct SavedSession {
 }
 enum Job {
     Save(u64, Pixels, u8, bool, bool),
-    Import(u64, PathBuf),
+    Import(u64, Vec<PathBuf>),
     Load(u64, SavedPhoto),
     Thumbnail(u64, SavedPhoto),
     Delete(u64, u64),
@@ -184,6 +184,24 @@ enum WorkResult {
     Notice(u64, String),
     WhiteboardReady(u64, io::Result<()>),
 }
+/// What to tell the user once an import has tried every chosen image. A
+/// single photo that went in says so itself, through the photo it adds.
+fn import_notice(imported: usize, failed: &[(PathBuf, io::Error)]) -> Option<String> {
+    let Some((path, e)) = failed.first() else {
+        return (imported > 1).then(|| format!("已导入 {imported} 张照片"));
+    };
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    Some(match (imported, failed.len()) {
+        (0, 1) => format!("导入失败：{name}（{e}）"),
+        (0, n) => format!("{n} 张照片都未能导入，如 {name}（{e}）"),
+        (_, 1) => format!("已导入 {imported} 张，{name} 未能导入（{e}）"),
+        (_, n) => format!("已导入 {imported} 张，{n} 张未能导入，如 {name}（{e}）"),
+    })
+}
+
 struct Worker {
     tx: Sender<Job>,
     rx: std::sync::mpsc::Receiver<WorkResult>,
@@ -235,21 +253,35 @@ impl Worker {
                             Some(WorkResult::Photo(generation, true, photo))
                         }
                     }
-                    Job::Import(generation, path) => Some(WorkResult::Photo(
-                        generation,
-                        false,
-                        store.import_photo(&path).and_then(|photo| {
-                            let p = Store::load_pixels(&photo.path)?;
-                            Ok((
-                                photo,
-                                Frame {
-                                    data: p.data,
-                                    width: p.width,
-                                    height: p.height,
-                                },
-                            ))
-                        }),
-                    )),
+                    Job::Import(generation, paths) => {
+                        // Each photo joins the list as soon as it is in; the
+                        // ones that fail are summed up once all were tried.
+                        let mut imported = 0;
+                        let mut failed = vec![];
+                        for (source, result) in store.import_photos(&paths) {
+                            let result = result.and_then(|photo| {
+                                let p = Store::load_pixels(&photo.path)?;
+                                Ok((
+                                    photo,
+                                    Frame {
+                                        data: p.data,
+                                        width: p.width,
+                                        height: p.height,
+                                    },
+                                ))
+                            });
+                            match result {
+                                Ok(photo) => {
+                                    imported += 1;
+                                    let _ =
+                                        out.send(WorkResult::Photo(generation, false, Ok(photo)));
+                                    view.post(WM_APP_WORK);
+                                }
+                                Err(e) => failed.push((source.to_path_buf(), e)),
+                            }
+                        }
+                        import_notice(imported, &failed).map(|s| WorkResult::Notice(generation, s))
+                    }
                     Job::Load(generation, photo) => Some(WorkResult::Loaded(
                         generation,
                         photo.id,
@@ -1564,10 +1596,9 @@ impl Ui {
                 self.session.exit_fullscreen();
             }
             Import => {
-                if let Some(path) = crate::dialogs::open_image(hwnd) {
-                    if !self.worker.submit(Job::Import(self.generation, path)) {
-                        self.toast(hwnd, "正在处理照片，请稍候");
-                    }
+                let paths = crate::dialogs::open_images(hwnd);
+                if !paths.is_empty() && !self.worker.submit(Job::Import(self.generation, paths)) {
+                    self.toast(hwnd, "正在处理照片，请稍候");
                 }
             }
             DeletePhoto(id) => {
@@ -3510,6 +3541,41 @@ fn qpc_ms() -> f64 {
         let _ = QueryPerformanceFrequency(&mut freq);
     }
     t as f64 * 1000.0 / freq.max(1) as f64
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    fn failed(names: &[&str]) -> Vec<(PathBuf, io::Error)> {
+        names
+            .iter()
+            .map(|n| (PathBuf::from(r"C:\图片").join(n), io::Error::other("坏图")))
+            .collect()
+    }
+
+    #[test]
+    fn notice_sums_up_what_went_in_and_what_did_not() {
+        assert_eq!(import_notice(0, &[]), None);
+        assert_eq!(import_notice(1, &[]), None);
+        assert_eq!(import_notice(3, &[]).unwrap(), "已导入 3 张照片");
+        assert_eq!(
+            import_notice(0, &failed(&["a.jpg"])).unwrap(),
+            "导入失败：a.jpg（坏图）"
+        );
+        assert_eq!(
+            import_notice(0, &failed(&["a.jpg", "b.png"])).unwrap(),
+            "2 张照片都未能导入，如 a.jpg（坏图）"
+        );
+        assert_eq!(
+            import_notice(2, &failed(&["a.jpg"])).unwrap(),
+            "已导入 2 张，a.jpg 未能导入（坏图）"
+        );
+        assert_eq!(
+            import_notice(1, &failed(&["a.jpg", "b.png"])).unwrap(),
+            "已导入 1 张，2 张未能导入，如 a.jpg（坏图）"
+        );
+    }
 }
 
 #[cfg(test)]

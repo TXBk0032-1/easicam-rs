@@ -243,6 +243,17 @@ impl Store {
         result
     }
 
+    /// Imports the sources one after another, in order. One that cannot be
+    /// imported yields its error and the rest still follow.
+    pub fn import_photos<'a>(
+        &'a self,
+        sources: &'a [PathBuf],
+    ) -> impl Iterator<Item = (&'a Path, io::Result<SavedPhoto>)> + 'a {
+        sources
+            .iter()
+            .map(|source| (source.as_path(), self.import_photo(source)))
+    }
+
     pub fn list_photos(&self) -> Vec<SavedPhoto> {
         let state = self.state.lock().expect("store lock poisoned");
         let mut photos: Vec<_> = state
@@ -1041,6 +1052,47 @@ mod tests {
         store.finish_session().unwrap();
         assert!(imported.path.exists());
         assert_eq!(store.load_recovery::<Vec<u8>>().unwrap(), None);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn several_imports_register_in_order_and_skip_failures() {
+        let (store, root) = temp_store();
+        fs::create_dir_all(&root).unwrap();
+        let image = |name: &str, width: u32| {
+            let path = root.join(name);
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(width, 1, image::Rgba([9, 9, 9, 255])))
+                .save(&path)
+                .unwrap();
+            path
+        };
+        let broken = root.join("broken.png");
+        fs::write(&broken, b"not an image").unwrap();
+        let sources = [
+            image("one.png", 1),
+            broken.clone(),
+            root.join("missing.png"),
+            image("two.png", 2),
+        ];
+        let results: Vec<_> = store.import_photos(&sources).collect();
+        let tried: Vec<_> = results.iter().map(|(source, _)| *source).collect();
+        assert_eq!(
+            tried,
+            sources.iter().map(PathBuf::as_path).collect::<Vec<_>>()
+        );
+        assert!(results[1].1.is_err() && results[2].1.is_err());
+        let imported: Vec<_> = results
+            .into_iter()
+            .filter_map(|(_, result)| result.ok())
+            .collect();
+        assert_eq!(imported.len(), 2);
+        let listed = store.list_photos();
+        assert_eq!(
+            listed.iter().map(|p| p.id).collect::<Vec<_>>(),
+            imported.iter().map(|p| p.id).collect::<Vec<_>>()
+        );
+        assert_eq!(listed.iter().map(|p| p.width).collect::<Vec<_>>(), [1, 2]);
+        assert!(broken.exists());
         let _ = fs::remove_dir_all(root);
     }
 
