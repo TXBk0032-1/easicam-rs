@@ -830,3 +830,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "fuzz/mf.rs"]
+mod fuzz;
