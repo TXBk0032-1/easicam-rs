@@ -41,6 +41,7 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -371,6 +372,11 @@ struct Ui {
     palm: Option<(f32, f32)>,
     /// The screen's width in pixels.
     screen_width: f32,
+    /// How many times a second the screen showing the window refreshes.
+    refresh_hz: Option<f32>,
+    /// How long a frame takes to draw, from its input to its present, as the
+    /// longest of late (fading).
+    frame_cost: Duration,
     /// A camera frame arrived since the last render and must be uploaded.
     upload: bool,
     dirty: bool,
@@ -484,6 +490,8 @@ fn ui_main(
             dragging: None,
             palm: None,
             screen_width: 1920.0,
+            refresh_hz: None,
+            frame_cost: FRAME_COST,
             upload: false,
             dirty: false,
             last_snapshot: Instant::now(),
@@ -610,6 +618,27 @@ unsafe fn create_window() -> Result<HWND> {
         )
     }
 }
+/// How many times a second the screen showing `hwnd` refreshes.
+fn refresh_hz(hwnd: HWND) -> Option<f32> {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool() {
+            return None;
+        }
+        let mut mode = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let name = windows::core::PCWSTR(info.szDevice.as_ptr());
+        if !EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &mut mode).as_bool() {
+            return None;
+        }
+        (mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency as f32)
+    }
+}
+
 /// A borderless presenter covers the monitor including the taskbar area.
 unsafe fn cover_monitor(hwnd: HWND) {
     unsafe {
@@ -734,15 +763,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_PAINT => {
-                // Wait until the swap chain takes a frame without queueing, then
-                // handle the input that arrived meanwhile: the frame drawn next
-                // carries the newest pen points.
-                with_ui(|ui| ui.wait_frame());
+                // Wait until the swap chain takes a frame without queueing, and
+                // then until just before the screen's next refresh, then handle
+                // the input that arrived meanwhile: the frame drawn next carries
+                // the newest pen points and still makes that refresh.
+                let mut start = None;
+                with_ui(|ui| start = ui.wait_frame());
+                if let Some(at) = start {
+                    wait_handling_input(hwnd, at);
+                }
+                let started = Instant::now();
                 pump_input(hwnd);
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
                 with_ui(|ui| ui.paint(hwnd, hdc));
                 let _ = EndPaint(hwnd, &ps);
+                with_ui(|ui| {
+                    ui.drawn(started.elapsed());
+                });
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
@@ -1892,6 +1930,7 @@ impl Ui {
         self.model.metrics = crate::theme::Metrics::for_window(unsafe { GetDpiForWindow(hwnd) }, w);
         self.model.resize(w as f32, h as f32);
         (self.screen_width, self.palm) = screen_px(hwnd);
+        self.refresh_hz = refresh_hz(hwnd);
         self.ensure_images();
         if let Renderer::D2d(r) = &mut self.renderer {
             if unsafe { r.resize() }.is_err() {
@@ -1946,10 +1985,29 @@ impl Ui {
             self.invalidate(hwnd);
         }
     }
-    fn wait_frame(&mut self) {
-        if let (true, Renderer::D2d(r)) = (self.visible, &mut self.renderer) {
-            r.wait_ready();
+    /// Wait until the swap chain takes a frame without queueing it, and say
+    /// when to draw it: just in time for the screen's next refresh. The
+    /// compositor takes a frame at each refresh, so one drawn straight after
+    /// the last was taken would wait most of a refresh with ever older ink.
+    fn wait_frame(&mut self) -> Option<Instant> {
+        let (true, Renderer::D2d(r)) = (self.visible, &mut self.renderer) else {
+            return None;
+        };
+        r.wait_ready();
+        let next = next_refresh(self.refresh_hz)?;
+        let lead = self.frame_cost + FRAME_MARGIN;
+        let mut wait = next.until;
+        if wait < lead {
+            wait += next.period;
         }
+        Some(Instant::now() + wait.saturating_sub(lead))
+    }
+    /// A frame took `cost` to draw, from its input to its present.
+    fn drawn(&mut self, cost: Duration) {
+        let fading = self.frame_cost.mul_f32(0.97);
+        self.frame_cost = cost
+            .max(fading)
+            .clamp(FRAME_COST, Duration::from_millis(12));
     }
     fn paint(&mut self, hwnd: HWND, hdc: HDC) {
         if matches!(self.renderer, Renderer::D2d(_)) {
@@ -2596,6 +2654,108 @@ fn mouse_trail(hwnd: HWND, lp: LPARAM, replay: bool) -> Vec<(Point, f64)> {
     }
     trail.push((here, time as f64));
     trail
+}
+
+/// The least time a frame is reckoned to take to draw, and how much sooner
+/// than a refresh it must be presented for the compositor to take it then.
+/// Measured with examples/ink_latency on a 60 Hz screen: 3 ms often missed
+/// the refresh and showed a frame a whole refresh late; 9 ms was later all
+/// the time.
+const FRAME_COST: Duration = Duration::from_millis(2);
+const FRAME_MARGIN: Duration = Duration::from_millis(6);
+
+/// When the screen next refreshes, from the compositor's clock.
+struct Refresh {
+    until: Duration,
+    period: Duration,
+}
+
+/// The compositor keeps the primary screen's time; on a screen refreshing
+/// `hz` times a second, a clock that does not match it is none.
+fn next_refresh(hz: Option<f32>) -> Option<Refresh> {
+    let mut t = DWM_TIMING_INFO {
+        cbSize: size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    let (mut now, mut freq) = (0i64, 0i64);
+    unsafe {
+        DwmGetCompositionTimingInfo(HWND::default(), &mut t).ok()?;
+        QueryPerformanceCounter(&mut now).ok()?;
+        QueryPerformanceFrequency(&mut freq).ok()?;
+    }
+    let period = t.qpcRefreshPeriod as i64;
+    // Up to 50 ms a refresh; anything else is no clock to go by.
+    if period <= 0 || freq <= 0 || period > freq / 20 {
+        return None;
+    }
+    let ticks = period - (now - t.qpcVBlank as i64).rem_euclid(period);
+    let secs = |ticks: i64| Duration::from_secs_f64(ticks as f64 / freq as f64);
+    if let Some(hz) = hz
+        && (secs(period).as_secs_f32() * hz - 1.0).abs() > 0.05
+    {
+        return None;
+    }
+    Some(Refresh {
+        until: secs(ticks),
+        period: secs(period),
+    })
+}
+
+thread_local! {
+    /// A high-resolution timer to wait on together with the message queue.
+    static FRAME_TIMER: Option<HANDLE> = unsafe {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+        };
+        let h = CreateWaitableTimerExW(
+            std::ptr::null(),
+            std::ptr::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS,
+        );
+        (!h.is_null()).then_some(HANDLE(h))
+    };
+}
+
+/// Until `at`, handle pointer input as it comes rather than all at once at
+/// the end: each contact then knows when its last sample came, and a pen
+/// that went quiet loses its guess on time.
+fn wait_handling_input(hwnd: HWND, at: Instant) {
+    use windows_sys::Win32::System::Threading::SetWaitableTimer;
+    FRAME_TIMER.with(|timer| {
+        // New input wakes the wait; input left in the queue does not, so a
+        // message the pump leaves behind cannot keep it from sleeping.
+        for _ in 0..64 {
+            let Some(left) = at
+                .checked_duration_since(Instant::now())
+                .filter(|d| *d > Duration::from_micros(100))
+            else {
+                return;
+            };
+            let Some(timer) = timer else {
+                break;
+            };
+            let due = -((left.as_nanos() / 100) as i64);
+            unsafe {
+                if SetWaitableTimer(timer.0, &due, 0, None, std::ptr::null(), 0) == 0 {
+                    break;
+                }
+                let woke = MsgWaitForMultipleObjectsEx(
+                    Some(&[*timer]),
+                    u32::MAX,
+                    QUEUE_STATUS_FLAGS(QS_POINTER | QS_MOUSEMOVE.0 | QS_MOUSEBUTTON.0),
+                    MSG_WAIT_FOR_MULTIPLE_OBJECTS_EX_FLAGS(0),
+                );
+                if woke == WAIT_OBJECT_0 {
+                    return;
+                }
+            }
+            pump_input(hwnd);
+        }
+        if let Some(left) = at.checked_duration_since(Instant::now()) {
+            thread::sleep(left);
+        }
+    });
 }
 
 /// Window messages carrying pointer input, handled before a frame is drawn.
