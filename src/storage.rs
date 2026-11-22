@@ -649,7 +649,13 @@ fn cleanup_expired(
     let Some(days) = retention else {
         return Ok(());
     };
-    let cutoff = today - chrono::Duration::days(days as i64);
+    // A hand-edited or damaged setting may reach past the calendar: then
+    // nothing is old enough.
+    let Some(cutoff) = chrono::TimeDelta::try_days(days as i64)
+        .and_then(|keep| today.checked_sub_signed(keep))
+    else {
+        return Ok(());
+    };
     let photos = std::mem::take(&mut registry.photos);
     let mut keep = Vec::with_capacity(photos.len());
     let mut entries = photos.into_iter();

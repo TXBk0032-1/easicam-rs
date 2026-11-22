@@ -210,13 +210,12 @@ fn damaged_state_files_fall_back_instead_of_blocking_startup() {
     assert!(refused.is_empty(), "存储拒绝打开：\n{}", refused.join("\n"));
 }
 
-/// `retention_days` is not validated: a large value from a hand-edited or
-/// damaged settings.json makes `today - days` overflow chrono's date range,
-/// which panics inside `finish_session` (on the worker, at every window
-/// close) while the state lock is held. The poisoned lock then makes every
-/// later `Store::settings()` panic, on the UI thread too.
+/// A large `retention_days` from a hand-edited or damaged settings.json once
+/// made `today - days` overflow chrono's date range, which panicked inside
+/// `finish_session` (on the worker, at every window close) while the state
+/// lock was held, and the poisoned lock then made every later
+/// `Store::settings()` panic, on the UI thread too.
 #[test]
-#[ignore = "缺陷 F-05：retention_days 过大时会话结束的清理 panic，并毒化存储锁"]
 fn huge_retention_does_not_panic_when_the_session_ends() {
     let root = scratch("retention");
     let settings = Settings {
