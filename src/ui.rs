@@ -281,6 +281,9 @@ struct SidePanel {
     rows: Vec<(Hit, Rect)>,
 }
 
+/// A row of a menu or popup list: what it does, its label and icon, its box.
+type Entry = (Command, &'static str, Icon, Rect);
+
 struct Layout {
     toolbar_top: f32,
     panels: Vec<Rect>,
@@ -292,8 +295,8 @@ struct Layout {
     right_panel: Option<usize>,
     right_separators: Vec<Rect>,
     side: Option<SidePanel>,
-    menu: Option<(Rect, Vec<(Command, &'static str, Icon, Rect)>)>,
-    popup: Option<(Rect, Vec<(Command, &'static str, Icon, Rect)>)>,
+    menu: Option<(Rect, Vec<Entry>)>,
+    popup: Option<(Rect, Vec<Entry>)>,
     /// 画面调节 or 设置.
     form: Option<Form>,
     /// 色板 of the pen.
@@ -1831,7 +1834,7 @@ impl Model {
                         self.current_camera == Some(i),
                     ),
                     Hit::Popup(command) => {
-                        let (icon, text, enabled) = match command {
+                        let action = match command {
                             Command::Compare => {
                                 (Icon::Compare, "对比教学", !self.rows().is_empty())
                             }
@@ -1851,7 +1854,7 @@ impl Model {
                             Command::RestoreLayout => (Icon::Compare, "恢复布局", true),
                             _ => continue,
                         };
-                        self.sidebar_action(c, hit, r, icon, text, enabled, &sm);
+                        self.sidebar_action(c, hit, r, action, &sm);
                     }
                     _ => {}
                 }
@@ -2093,28 +2096,9 @@ impl Model {
 
     /// Menu or list row: icon on the left, label after it.
     fn row(&self, c: &mut dyn Canvas, hit: Hit, r: Rect, icon: Icon, label: &str, active: bool) {
-        self.row_state(c, hit, r, icon, label, active, true);
-    }
-
-    fn row_state(
-        &self,
-        c: &mut dyn Canvas,
-        hit: Hit,
-        r: Rect,
-        icon: Icon,
-        label: &str,
-        active: bool,
-        enabled: bool,
-    ) {
         let m = &self.metrics;
         self.highlight(c, hit, r, active);
-        let color = if !enabled {
-            theme::DISABLED
-        } else if active {
-            theme::CHECKED
-        } else {
-            theme::ICON
-        };
+        let color = if active { theme::CHECKED } else { theme::ICON };
         let s = m.icon * 0.85;
         let ir = Rect::new(r.x + m.panel_pad * 3.0, r.y + (r.h - s) / 2.0, s, s);
         icon.draw(c, ir, color, theme::PANEL.over(Color(0xFFFFFFFF)), m.stroke);
@@ -2131,14 +2115,14 @@ impl Model {
         );
     }
 
+    /// An action button of the sidebar: its icon, label and whether it is
+    /// enabled.
     fn sidebar_action(
         &self,
         c: &mut dyn Canvas,
         hit: Hit,
         r: Rect,
-        icon: Icon,
-        label: &str,
-        enabled: bool,
+        (icon, label, enabled): (Icon, &str, bool),
         sm: &SidebarMetrics,
     ) {
         if enabled {
