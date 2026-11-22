@@ -861,6 +861,9 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
         serde_json::to_writer(&mut writer, value)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         writer.flush()?;
+        // The rename reaches the disk before the data otherwise: a power cut
+        // then leaves the state file empty or full of zeros.
+        writer.get_ref().sync_all()?;
         drop(writer);
         atomic_replace(&temp, path)
     })();
