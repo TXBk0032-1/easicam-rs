@@ -445,3 +445,7 @@ mod tests {
         server.join().unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "fuzz/whiteboard.rs"]
+mod fuzz;
