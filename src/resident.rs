@@ -115,3 +115,7 @@ impl<P: Platform> Resident<P> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "fuzz/resident.rs"]
+mod fuzz;

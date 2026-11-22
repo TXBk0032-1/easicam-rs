@@ -1,0 +1,160 @@
+//! Fault tests for the resident loop: what the launcher's watchdog sees
+//! while the loop is busy, and random message orders against the camera.
+
+use super::*;
+use crate::test_rng::{Rng, iterations, seeds};
+use std::sync::mpsc::channel;
+use std::thread;
+use std::time::Duration;
+
+/// A platform that records effects and whose camera release takes `release`.
+struct Slow {
+    release: Duration,
+    effects: Sender<Effect>,
+}
+
+impl Platform for Slow {
+    fn perform(&mut self, effect: Effect) {
+        let _ = self.effects.send(effect);
+    }
+    fn wait_for_release(&mut self) -> bool {
+        thread::sleep(self.release);
+        true
+    }
+}
+
+fn request(cmd: Command) -> (Request, Receiver<Command>) {
+    let (reply, answer) = channel();
+    (Request { cmd, reply }, answer)
+}
+
+/// The old application's launcher asks for the camera (Release), and a
+/// moment later the teacher clicks the desktop icon: the launcher pings.
+/// The loop is waiting for the capture thread to close the camera (up to
+/// 3 s in `LivePlatform::wait_for_release`), so the ping goes unanswered
+/// for longer than `PING_TIMEOUT`; the launcher then takes the resident
+/// process for hung, kills it and starts a new one, which throws the
+/// session away (only the last recovery snapshot is left).
+#[test]
+#[ignore = "缺陷 F-10：释放摄像头期间常驻进程不回应 ping，启动器会把它当成卡死杀掉"]
+fn ping_is_answered_while_the_camera_is_released() {
+    let (inbox_tx, inbox) = channel();
+    let (effects, _seen) = channel();
+    let worker = thread::spawn(move || {
+        Resident::new(Slow {
+            release: Duration::from_millis(1500),
+            effects,
+        })
+        .run(&inbox)
+    });
+    let (release, released) = request(Command::Release);
+    inbox_tx.send(Msg::Pipe(release)).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    let (ping, pong) = request(Command::Ping);
+    inbox_tx.send(Msg::Pipe(ping)).unwrap();
+    let answered = pong.recv_timeout(crate::watchdog::PING_TIMEOUT);
+    assert_eq!(released.recv().ok(), Some(Command::Pong));
+    let (quit, _) = request(Command::Quit);
+    inbox_tx.send(Msg::Pipe(quit)).unwrap();
+    worker.join().unwrap();
+    assert_eq!(
+        answered.ok(),
+        Some(Command::Pong),
+        "ping not answered in time"
+    );
+}
+
+/// A platform that keeps the camera's state from the effects it gets.
+#[derive(Default)]
+struct Model {
+    active: bool,
+    streaming: bool,
+    window: bool,
+}
+
+struct Recording(std::sync::Arc<std::sync::Mutex<Model>>);
+
+impl Platform for Recording {
+    fn perform(&mut self, effect: Effect) {
+        let mut m = self.0.lock().unwrap();
+        match effect {
+            Effect::ShowWindow => m.window = true,
+            Effect::HideWindow => m.window = false,
+            Effect::ActivateDevice(_) => m.active = true,
+            Effect::DeactivateDevice => {
+                m.active = false;
+                m.streaming = false;
+            }
+            Effect::StartStream => m.streaming = true,
+            Effect::StopStream => m.streaming = false,
+            Effect::ScheduleRetry(_) | Effect::CancelRetry => {
+                panic!("the loop keeps the retry timer itself")
+            }
+        }
+    }
+}
+
+/// Random pipe commands and device events, then Quit or every sender gone:
+/// the loop ends with the window closed, the camera released and no retry
+/// pending, and every ping and release is answered.
+#[test]
+fn the_loop_always_ends_with_the_camera_released() {
+    for seed in seeds(iterations(500)) {
+        let mut rng = Rng::new(seed);
+        let state = std::sync::Arc::new(std::sync::Mutex::new(Model::default()));
+        let (tx, inbox) = channel();
+        let mut answers = vec![];
+        let mut log = vec![];
+        for _ in 0..rng.below(30) {
+            let epoch = rng.below(4) as u32;
+            let msg = match rng.below(8) {
+                0 => Command::Show,
+                1 => Command::Hide,
+                2 => Command::Release,
+                3 => Command::Ping,
+                4 => Command::Pong,
+                _ => {
+                    let event = *rng.pick(&[
+                        Event::DeviceReady(epoch),
+                        Event::DeviceFailed(epoch),
+                        Event::FirstFrame(epoch),
+                        Event::DeviceLost(epoch),
+                    ]);
+                    log.push(format!("{event:?}"));
+                    tx.send(Msg::Event(event)).unwrap();
+                    continue;
+                }
+            };
+            log.push(format!("{msg:?}"));
+            let (req, answer) = request(msg);
+            if matches!(msg, Command::Ping | Command::Release) {
+                answers.push(answer);
+            }
+            tx.send(Msg::Pipe(req)).unwrap();
+        }
+        if rng.chance(0.5) {
+            let (quit, _) = request(Command::Quit);
+            tx.send(Msg::Pipe(quit)).unwrap();
+        }
+        drop(tx);
+        let mut resident = Resident::new(Recording(state.clone()));
+        resident.run(&inbox);
+        let m = state.lock().unwrap();
+        // A failed activation leaves no device behind on the real platform,
+        // which this model does not see; the machine says what is left.
+        assert!(
+            !m.streaming && !m.window && resident.machine.device == crate::state::Device::Off,
+            "seed {seed}: stream {} window {} device {:?} left on after {log:?}",
+            m.streaming,
+            m.window,
+            resident.machine.device
+        );
+        assert!(
+            resident.retry_at.is_none(),
+            "seed {seed}: a retry outlives the loop"
+        );
+        for a in answers {
+            assert_eq!(a.try_recv().ok(), Some(Command::Pong), "seed {seed}");
+        }
+    }
+}
