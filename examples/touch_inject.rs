@@ -10,6 +10,9 @@
 //! - `tap`: a finger taps;
 //! - `write`: a finger writes a wave;
 //! - `pinch`: two fingers land together and spread out to 2.5 times as far;
+//! - `hands`: three fingers of each hand land one after another within 200 ms,
+//!   then the hands move apart;
+//! - `hands-late`: the same, but one finger lands 300 ms before the others;
 //! - `apart`: two fingers land 300 ms apart and write at the same time;
 //! - `pen`: a pen writes, pressing harder and harder;
 //! - `eraser`: a pen's eraser end sweeps across;
@@ -274,6 +277,34 @@ fn main() {
             let side = move |s: f32| -> Path { Box::new(move |t| (cx + s * (1.0 + 1.5 * t) * u, cy)) };
             play(&[finger_on(0, 40, side(-1.0)), finger_on(0, 40, side(1.0))], None)
         }
+        Some(g @ ("hands" | "hands-late")) => {
+            // Fingers 0.3 apart on each hand, the hands 4 apart, moving to 7
+            // apart between frames 60 and 100.
+            let late = g == "hands-late";
+            let mut fingers = Vec::new();
+            for (hand, side) in [-1.0f32, 1.0].into_iter().enumerate() {
+                for k in 0..3usize {
+                    let n = hand * 3 + k;
+                    let from = match (late, n) {
+                        (false, _) => 5 * n,
+                        (true, 0) => 0,
+                        (true, _) => 38 + 5 * n,
+                    };
+                    let to = 104 + 2 * n;
+                    let y = (k as f32 - 1.0) * 0.3;
+                    fingers.push(finger_on(
+                        from,
+                        to,
+                        Box::new(move |t| {
+                            let frame = from as f32 + t * (to - from) as f32;
+                            let m = ((frame - 60.0) / 40.0).clamp(0.0, 1.0);
+                            (cx + side * (2.0 + 1.5 * m) * u, cy + y * u)
+                        }),
+                    ));
+                }
+            }
+            play(&fingers, None)
+        }
         Some("apart") => play(
             &[finger_on(0, 80, line(-1.0, 0.0, 0.0)), finger_on(38, 80, line(1.0, 0.3, 2.0))],
             None,
@@ -337,7 +368,7 @@ fn main() {
         ),
         _ => {
             eprintln!(
-                "usage: touch_inject <tap|write|pinch|apart|pen|eraser|palm|cancel|hand|rest> [x y]"
+                "usage: touch_inject <tap|write|pinch|hands|hands-late|apart|pen|eraser|palm|cancel|hand|rest> [x y]"
             );
             std::process::exit(2);
         }

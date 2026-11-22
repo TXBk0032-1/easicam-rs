@@ -9,7 +9,9 @@
 //! - in all three a palm-sized touch erases, as wide as the touch.
 //!
 //! Fingers that land apart in the pen mode each write a stroke of their own,
-//! so several people can write at once. A pen's eraser end erases, and while
+//! so several people can write at once. Two hands seldom come down at once:
+//! when a gesture starts, fingers that landed shortly before and have not
+//! written yet join it, however many there are. A pen's eraser end erases, and while
 //! a pen writes, touches on its picture are the hand resting on the board,
 //! as are those that came down just before it, even palm-sized ones.
 
@@ -24,6 +26,9 @@ use std::time::{Duration, Instant};
 pub const TOGETHER_MS: f64 = 150.0;
 /// ... unless the first has already written this far (DIP).
 const WRITTEN_DIP: f32 = 24.0;
+/// When a gesture starts, fingers on its picture that landed this soon
+/// before and have not written yet join it: the rest of the hands.
+const HANDS_MS: f64 = 500.0;
 /// How long after landing a touch can still turn out to be a palm
 /// (CloseDurationFromInputStarting in the original).
 pub const PALM_MS: f64 = 200.0;
@@ -217,29 +222,28 @@ impl Touches {
             (Tool::Pen, Device::Touch) if self.gestures.contains_key(&picture) => Role::Gesture,
             (Tool::Pen, Device::Touch) => {
                 // A finger landing with another that has not written yet
-                // starts a gesture with it; that one's stroke is dropped.
-                let partner = self
-                    .contacts
-                    .iter()
-                    .find(|(_, c)| {
-                        c.region.id == picture
-                            && c.device == Device::Touch
-                            && c.role == Role::Ink
-                            && (s.time - c.down.time).abs() <= TOGETHER_MS
-                            && c.travel < WRITTEN_DIP * settings.dip
-                    })
-                    .map(|(k, _)| *k);
-                match partner {
-                    Some(k) => {
-                        if let Some(i) = session.instance_mut(picture) {
-                            i.cancel_stroke(k);
-                        }
-                        if let Some(c) = self.contacts.get_mut(&k) {
+                // starts a gesture with it, and with the other fingers that
+                // came down shortly before and have not written either; what
+                // they drew is dropped.
+                let unwritten = |c: &Contact, within: f64| {
+                    c.region.id == picture
+                        && c.device == Device::Touch
+                        && c.role == Role::Ink
+                        && (s.time - c.down.time).abs() <= within
+                        && c.travel < WRITTEN_DIP * settings.dip
+                };
+                if self.contacts.values().any(|c| unwritten(c, TOGETHER_MS)) {
+                    for (k, c) in &mut self.contacts {
+                        if unwritten(c, HANDS_MS) {
                             c.role = Role::Gesture;
+                            if let Some(i) = session.instance_mut(picture) {
+                                i.cancel_stroke(*k);
+                            }
                         }
-                        Role::Gesture
                     }
-                    None => Role::Ink,
+                    Role::Gesture
+                } else {
+                    Role::Ink
                 }
             }
             (Tool::Pen, _) => Role::Ink,
@@ -720,6 +724,89 @@ mod tests {
         assert_eq!(strokes.len(), 2, "the pen's and the finger's");
         assert!(strokes.iter().all(|k| k.points[0].y != 200.0 && k.points[0].y != 230.0));
         assert_eq!(s.current().transform, ViewTransform::default());
+    }
+
+    /// Mean distance of `points` from their centre.
+    fn spread_of(points: &[(f32, f32)]) -> f32 {
+        let n = points.len() as f32;
+        let (cx, cy) = points.iter().fold((0.0, 0.0), |(x, y), p| (x + p.0 / n, y + p.1 / n));
+        points.iter().map(|p| (p.0 - cx).hypot(p.1 - cy)).sum::<f32>() / n
+    }
+
+    #[test]
+    fn two_hands_zoom_with_all_their_fingers() {
+        let (mut s, r) = board();
+        let mut t = Touches::default();
+        // Three fingers of the left hand, then three of the right, 40 ms
+        // apart: the first two start the gesture and the rest join it.
+        let ys = [200.0, 250.0, 300.0];
+        for (k, y) in ys.into_iter().enumerate() {
+            let k32 = k as u32;
+            t.down(&mut s, &PEN, r, k32, Device::Touch, at(300.0, y, 40.0 * k as f64));
+        }
+        for (k, y) in ys.into_iter().enumerate() {
+            let k32 = 3 + k as u32;
+            t.down(&mut s, &PEN, r, k32, Device::Touch, at(700.0, y, 120.0 + 40.0 * k as f64));
+        }
+        for id in 0..6 {
+            assert_eq!(t.role(id), Some(Role::Gesture), "finger {id}");
+        }
+        assert_eq!(s.current().pending().count(), 0);
+        // Both hands spread out, one finger after another as their messages
+        // come; the picture zooms by how far apart they are in all.
+        let hands = |left: f32, right: f32| -> Vec<(f32, f32)> {
+            ys.iter().map(|y| (left, *y)).chain(ys.iter().map(|y| (right, *y))).collect()
+        };
+        let (before, after) = (hands(300.0, 700.0), hands(150.0, 850.0));
+        let under = image_under(&s, &r, Point { x: 500.0, y: 250.0 });
+        for (id, (x, y)) in after.iter().enumerate() {
+            t.moved(&mut s, &PEN, id as u32, at(*x, *y, 300.0));
+        }
+        let zoom = s.current().transform.zoom;
+        let expected = spread_of(&after) / spread_of(&before);
+        assert!((zoom - expected).abs() < 1e-3, "{zoom} vs {expected}");
+        let now = image_under(&s, &r, Point { x: 500.0, y: 250.0 });
+        assert!(dist(now, under) < 1e-2, "the centre stays put: {now:?} vs {under:?}");
+        // Fingers lifting one by one move nothing, nor write.
+        for id in [5, 0, 3, 1] {
+            t.up(&mut s, id, false);
+        }
+        // The two left slide down together: a pan, no zoom.
+        t.moved(&mut s, &PEN, 2, at(150.0, 310.0, 400.0));
+        t.moved(&mut s, &PEN, 4, at(850.0, 260.0, 400.0));
+        assert!((s.current().transform.zoom - expected).abs() < 1e-3);
+        t.up(&mut s, 2, false);
+        t.up(&mut s, 4, false);
+        assert!(s.current().strokes.is_empty());
+    }
+
+    #[test]
+    fn a_finger_landing_early_joins_the_hands_but_a_writing_one_does_not() {
+        let (mut s, r) = board();
+        let mut t = Touches::default();
+        // Someone is writing.
+        t.down(&mut s, &PEN, r, 9, Device::Touch, at(100.0, 450.0, -400.0));
+        t.moved(&mut s, &PEN, 9, at(200.0, 450.0, 200.0));
+        // One finger comes down 300 ms before the rest and stays put.
+        t.down(&mut s, &PEN, r, 1, Device::Touch, at(300.0, 250.0, 0.0));
+        t.moved(&mut s, &PEN, 1, at(302.0, 251.0, 100.0));
+        t.down(&mut s, &PEN, r, 2, Device::Touch, at(320.0, 300.0, 300.0));
+        assert_eq!(t.role(2), Some(Role::Ink), "nothing landed with it");
+        t.down(&mut s, &PEN, r, 3, Device::Touch, at(700.0, 250.0, 340.0));
+        for id in 1..=3 {
+            assert_eq!(t.role(id), Some(Role::Gesture), "finger {id}");
+        }
+        assert_eq!(t.role(9), Some(Role::Ink));
+        let pending: Vec<u32> = s.current().pending().map(|(id, _)| id).collect();
+        assert_eq!(pending, [9]);
+        // A finger resting since long before stays out of it.
+        let (mut s, r) = board();
+        let mut t = Touches::default();
+        t.down(&mut s, &PEN, r, 1, Device::Touch, at(300.0, 250.0, 0.0));
+        t.down(&mut s, &PEN, r, 2, Device::Touch, at(320.0, 300.0, 900.0));
+        t.down(&mut s, &PEN, r, 3, Device::Touch, at(700.0, 250.0, 950.0));
+        assert_eq!(t.role(1), Some(Role::Ink));
+        assert_eq!((t.role(2), t.role(3)), (Some(Role::Gesture), Some(Role::Gesture)));
     }
 
     #[test]
