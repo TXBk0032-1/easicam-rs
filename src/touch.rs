@@ -177,6 +177,10 @@ impl Touches {
     pub fn role(&self, id: u32) -> Option<Role> {
         self.contacts.get(&id).map(|c| c.role)
     }
+    /// The pictures a gesture is moving.
+    pub fn moving(&self) -> impl Iterator<Item = u64> + '_ {
+        self.gestures.keys().copied()
+    }
     /// The only contact, when there is just one: its pointer, its picture,
     /// where and when it landed, and where it is.
     pub fn only(&self) -> Option<(u32, u64, Point, Instant, Point)> {

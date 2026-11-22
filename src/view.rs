@@ -1900,6 +1900,7 @@ impl Ui {
             self.invalidate(hwnd);
             return;
         };
+        let moving: Vec<u64> = self.touches.moving().collect();
         if let Err(e) = unsafe {
             r.scene(
                 self.current.as_ref(),
@@ -1912,6 +1913,7 @@ impl Ui {
                 self.dragging.map(|(_, point)| point),
                 self.countdown,
                 &tips,
+                &moving,
             )
         } {
             crate::diagnostic!("render failed: {e}");
@@ -2243,6 +2245,7 @@ impl D2d {
         drag_point: Option<Point>,
         countdown: Option<(Instant, u8)>,
         tips: &[(u32, Point)],
+        moving: &[u64],
     ) -> Result<()> {
         unsafe {
             if let Some(f) = live {
@@ -2290,7 +2293,9 @@ impl D2d {
             };
             for (i, r) in &cells {
                 if let Some(size) = image(i.source) {
-                    self.ink.update(&mut c, self.target.as_ref(), i, *r, size)?;
+                    let moving = moving.contains(&i.id);
+                    self.ink
+                        .update(&mut c, self.target.as_ref(), i, *r, size, moving)?;
                 }
             }
             self.ink.retain(|id| cells.iter().any(|(i, _)| i.id == id));
@@ -2664,7 +2669,9 @@ fn draw_ink(c: &mut dyn Canvas, i: &Instance, r: Rect, w: f32, h: f32, tips: &[(
 /// The finished strokes of each picture on screen, drawn once into a bitmap
 /// over its region and reused while the strokes and the view stay the same.
 /// Tessellating a full board takes 10 ms or more; this way a frame only
-/// tessellates the stroke being drawn.
+/// tessellates the stroke being drawn. While a gesture pans or zooms the
+/// picture, the bitmap is moved and scaled along with it instead, and drawn
+/// afresh only when ink it does not hold comes into sight.
 #[derive(Default)]
 struct InkLayers(HashMap<u64, InkLayer>);
 struct InkLayer {
@@ -2675,13 +2682,131 @@ struct InkLayer {
     size: (u32, u32),
     /// What it was drawn for: the view, the region and the picture size.
     view: (ViewTransform, Rect, (f32, f32)),
+    /// Picture to window pixels as it was drawn.
+    matrix: Matrix3x2,
     /// Ids of the strokes on it, oldest first.
     drawn: Vec<u64>,
+    /// Picture pixels its strokes cover, their width included.
+    ink: Option<Rect>,
+    /// Where a gesture moved it since: old window pixels to new ones.
+    moved: Option<Matrix3x2>,
+}
+/// Room the layer keeps on each side while a gesture moves it, as a fraction
+/// of its region: pans this far, and zooming out to two thirds, need no
+/// redraw.
+const MOVING_MARGIN: f32 = 0.25;
+
+/// The box `m` takes `r` to.
+fn map_rect(m: &Matrix3x2, r: Rect) -> Rect {
+    let corners = [(r.x, r.y), (r.right(), r.y), (r.x, r.bottom()), (r.right(), r.bottom())]
+        .map(|(x, y)| (x * m.M11 + y * m.M21 + m.M31, x * m.M12 + y * m.M22 + m.M32));
+    let (mut lo, mut hi) = (corners[0], corners[0]);
+    for (x, y) in corners {
+        lo = (lo.0.min(x), lo.1.min(y));
+        hi = (hi.0.max(x), hi.1.max(y));
+    }
+    Rect::new(lo.0, lo.1, hi.0 - lo.0, hi.1 - lo.1)
+}
+fn overlap(a: Rect, b: Rect) -> Option<Rect> {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    let (right, bottom) = (a.right().min(b.right()), a.bottom().min(b.bottom()));
+    (right > x && bottom > y).then(|| Rect::new(x, y, right - x, bottom - y))
+}
+fn holds(outer: Rect, inner: Rect) -> bool {
+    outer.x <= inner.x
+        && outer.y <= inner.y
+        && outer.right() >= inner.right()
+        && outer.bottom() >= inner.bottom()
+}
+fn invert(m: &Matrix3x2) -> Option<Matrix3x2> {
+    let det = m.M11 * m.M22 - m.M12 * m.M21;
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let (a, b, c, d) = (m.M22 / det, -m.M12 / det, -m.M21 / det, m.M11 / det);
+    Some(Matrix3x2 {
+        M11: a,
+        M12: b,
+        M21: c,
+        M22: d,
+        M31: -(m.M31 * a + m.M32 * c),
+        M32: -(m.M31 * b + m.M32 * d),
+    })
+}
+/// Picture pixels `strokes` cover, their width included.
+fn ink_box(strokes: &[Stroke]) -> Option<Rect> {
+    let mut b: Option<(f32, f32, f32, f32)> = None;
+    for s in strokes {
+        let half = if s.pressure.is_empty() {
+            s.width * 0.5
+        } else {
+            s.width * crate::session::pressure_scale(1.0) * 0.5
+        };
+        for p in &s.points {
+            let e = b.get_or_insert((p.x, p.y, p.x, p.y));
+            *e = (
+                e.0.min(p.x - half),
+                e.1.min(p.y - half),
+                e.2.max(p.x + half),
+                e.3.max(p.y + half),
+            );
+        }
+    }
+    b.map(|(x0, y0, x1, y1)| Rect::new(x0, y0, x1 - x0, y1 - y0))
+}
+fn union(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            Some(Rect::new(
+                x,
+                y,
+                a.right().max(b.right()) - x,
+                a.bottom().max(b.bottom()) - y,
+            ))
+        }
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+impl InkLayer {
+    fn area(&self) -> Rect {
+        Rect::new(self.origin.0, self.origin.1, self.size.0 as f32, self.size.1 as f32)
+    }
+    /// How to draw this layer now that a gesture moved `i`, if it still holds
+    /// all the ink in sight: `Some(None)` when it has not moved.
+    fn follow(
+        &self,
+        i: &Instance,
+        r: Rect,
+        image: (f32, f32),
+        now: &Matrix3x2,
+    ) -> Option<Option<Matrix3x2>> {
+        let (was, region, size) = self.view;
+        let t = &i.transform;
+        if region != r
+            || size != image
+            || (was.quarter_turns, was.mirror) != (t.quarter_turns, t.mirror)
+            || !i.strokes.iter().map(|s| s.id).eq(self.drawn.iter().copied())
+        {
+            return None;
+        }
+        if was == *t {
+            return Some(None);
+        }
+        let m = invert(&self.matrix)? * *now;
+        let sight = self.ink.and_then(|b| overlap(map_rect(now, b).inflate(2.0), r));
+        sight
+            .is_none_or(|sight| holds(map_rect(&m, self.area()).inflate(0.5), sight))
+            .then_some(Some(m))
+    }
 }
 impl InkLayers {
     /// Bring the layer of `i`, shown in `r`, up to date. Strokes added since
     /// are drawn onto it; any other change (undo, erase, a new view) redraws
-    /// it. Call outside a frame; `c.ctx` is left drawing to `target`.
+    /// it, except that while a gesture is `moving` the picture, the layer
+    /// moves along as long as it holds all the ink in sight. Call outside a
+    /// frame; `c.ctx` is left drawing to `target`.
     unsafe fn update(
         &mut self,
         c: &mut D2dCanvas,
@@ -2689,23 +2814,62 @@ impl InkLayers {
         i: &Instance,
         r: Rect,
         image: (f32, f32),
+        moving: bool,
     ) -> Result<()> {
         let view = (i.transform, r, image);
         let old = self.0.get(&i.id);
         if old.is_none() && i.strokes.is_empty() {
             return Ok(());
         }
+        let now = transform_matrix(i, r, image.0, image.1);
+        if moving
+            && let Some(l) = old
+            && let Some(moved) = l.follow(i, r, image, &now)
+        {
+            if let Some(l) = self.0.get_mut(&i.id) {
+                l.moved = moved;
+            }
+            return Ok(());
+        }
+        // Strokes added since go onto it while it covers the whole region.
         let ids = i.strokes.iter().map(|s| s.id);
         let kept = old
-            .filter(|l| l.view == view && ids.take(l.drawn.len()).eq(l.drawn.iter().copied()))
+            .filter(|l| {
+                l.view == view
+                    && l.moved.is_none()
+                    && holds(l.area(), r)
+                    && ids.take(l.drawn.len()).eq(l.drawn.iter().copied())
+            })
             .map(|l| l.drawn.len());
         if kept == Some(i.strokes.len()) {
             return Ok(());
         }
-        let origin = (r.x.floor(), r.y.floor());
+        let ink = match (old, kept) {
+            (Some(l), Some(n)) => union(l.ink, ink_box(&i.strokes[n..])),
+            _ => ink_box(&i.strokes),
+        };
+        // Moving, it holds the ink near the region too, so that the next
+        // frames need not draw it again.
+        let mut area = r;
+        if moving && let Some(b) = ink {
+            let near = Rect::new(
+                r.x - r.w * MOVING_MARGIN,
+                r.y - r.h * MOVING_MARGIN,
+                r.w * (1.0 + 2.0 * MOVING_MARGIN),
+                r.h * (1.0 + 2.0 * MOVING_MARGIN),
+            );
+            let max = unsafe { c.ctx.GetMaximumBitmapSize() } as f32 - 2.0;
+            if let Some(a) = overlap(map_rect(&now, b).inflate(2.0), near)
+                && a.w < max
+                && a.h < max
+            {
+                area = a;
+            }
+        }
+        let origin = (area.x.floor(), area.y.floor());
         let size = (
-            (r.right().ceil() - origin.0).max(1.0) as u32,
-            (r.bottom().ceil() - origin.1).max(1.0) as u32,
+            (area.right().ceil() - origin.0).max(1.0) as u32,
+            (area.bottom().ceil() - origin.1).max(1.0) as u32,
         );
         unsafe {
             let bitmap = match old {
@@ -2759,7 +2923,10 @@ impl InkLayers {
                     origin,
                     size,
                     view,
+                    matrix: now,
                     drawn,
+                    ink,
+                    moved: None,
                 },
             );
         }
@@ -2771,20 +2938,37 @@ impl InkLayers {
             return;
         };
         let (x, y) = l.origin;
+        let rect = D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + l.size.0 as f32,
+            bottom: y + l.size.1 as f32,
+        };
         unsafe {
-            ctx.DrawBitmap(
-                &l.bitmap,
-                Some(&D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + l.size.0 as f32,
-                    bottom: y + l.size.1 as f32,
-                }),
-                1.0,
-                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                None,
-                None,
-            );
+            match l.moved {
+                None => ctx.DrawBitmap(
+                    &l.bitmap,
+                    Some(&rect),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                    None,
+                ),
+                Some(m) => {
+                    let mut was = Matrix3x2::default();
+                    ctx.GetTransform(&mut was);
+                    ctx.SetTransform(&(m * was));
+                    ctx.DrawBitmap(
+                        &l.bitmap,
+                        Some(&rect),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        None,
+                        None,
+                    );
+                    ctx.SetTransform(&was);
+                }
+            }
         }
     }
     /// Let go of layers of pictures no longer on screen.
@@ -3180,10 +3364,22 @@ mod d2d_tests {
     /// given and drawn directly otherwise.
     unsafe fn ink_frame(
         o: &mut Offscreen,
+        layers: Option<&mut InkLayers>,
+        i: &Instance,
+        r: Rect,
+        size: (u32, u32),
+    ) -> Vec<u8> {
+        unsafe { gesture_frame(o, layers, i, r, size, false) }
+    }
+
+    /// The same while a gesture is `moving` the picture.
+    unsafe fn gesture_frame(
+        o: &mut Offscreen,
         mut layers: Option<&mut InkLayers>,
         i: &Instance,
         r: Rect,
         size: (u32, u32),
+        moving: bool,
     ) -> Vec<u8> {
         const IMAGE: (f32, f32) = (640.0, 480.0);
         unsafe {
@@ -3193,7 +3389,8 @@ mod d2d_tests {
                 formats: &mut o.formats,
             };
             if let Some(l) = layers.as_deref_mut() {
-                l.update(&mut c, Some(&o.target), i, r, IMAGE).unwrap();
+                l.update(&mut c, Some(&o.target), i, r, IMAGE, moving)
+                    .unwrap();
             }
             o.ctx.BeginDraw();
             o.ctx.Clear(Some(&D2D1_COLOR_F {
@@ -3318,6 +3515,93 @@ mod d2d_tests {
         }
     }
 
+    /// Pixels where `a` and `b` differ by more than `by` in some channel.
+    fn differing(a: &[u8], b: &[u8], by: u8) -> usize {
+        a.as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<4>().0)
+            .filter(|(x, y)| x.iter().zip(y.iter()).any(|(p, q)| p.abs_diff(*q) > by))
+            .count()
+    }
+
+    /// While a gesture moves a picture, its layer is moved along rather than
+    /// drawn again until ink it does not hold comes into sight; once the
+    /// gesture ends it is drawn afresh.
+    #[test]
+    fn a_moving_layer_follows_the_picture() {
+        unsafe {
+            let size = (400, 300);
+            let mut o = offscreen(D3D_DRIVER_TYPE_WARP, size.0, size.1);
+            let r = Rect::new(0.0, 0.0, 400.0, 300.0);
+            let mut s = Session::new();
+            // Ink across the whole 640x480 picture, zoomed in twice: 1.25
+            // window px per picture px, the middle half in sight.
+            for k in 0..6 {
+                let i = s.current_mut();
+                let y = 40.0 + k as f32 * 80.0;
+                i.pen_begin(0, Point { x: 20.0, y }, 0xFFFF0000, 6.0, None);
+                for n in 1..=60 {
+                    let x = 20.0 + n as f32 * 10.0;
+                    i.pen_append(0, Point { x, y: y + 20.0 * (n as f32 * 0.3).sin() }, None);
+                }
+                i.pen_end(0);
+            }
+            s.current_mut().transform.set_zoom(2.0);
+            let id = s.current().id;
+            let mut layers = InkLayers::default();
+            let drawn_for = |l: &InkLayers| l.0[&id].view.0;
+            let before = gesture_frame(&mut o, Some(&mut layers), s.current(), r, size, false);
+            let start = drawn_for(&layers);
+            let empty = Session::new();
+            let blank = ink_frame(&mut o, None, empty.current(), r, size);
+            let inked = differing(&ink_frame(&mut o, None, s.current(), r, size), &blank, 40);
+            // Zooming in further about the centre scales the layer up.
+            s.current_mut().transform.set_zoom(2.4);
+            let moved = gesture_frame(&mut o, Some(&mut layers), s.current(), r, size, true);
+            assert_eq!(drawn_for(&layers), start, "not drawn again");
+            assert!(layers.0[&id].moved.is_some());
+            let direct = ink_frame(&mut o, None, s.current(), r, size);
+            let off = differing(&moved, &direct, 64);
+            println!(
+                "zoomed: {off} ({} by > 16) of {inked} inked pixels differ; {} from before",
+                differing(&moved, &direct, 16),
+                differing(&moved, &before, 64)
+            );
+            assert!(off * 10 < inked, "{off} of {inked} pixels differ");
+            assert!(differing(&moved, &before, 64) > inked / 4, "it did move");
+            // Panning far brings ink it does not hold into sight: drawn again,
+            // holding the ink around the region too.
+            s.current_mut().transform.pan_x = 150.0;
+            let panned = gesture_frame(&mut o, Some(&mut layers), s.current(), r, size, true);
+            let redrawn = drawn_for(&layers);
+            assert_eq!(redrawn, s.current().transform);
+            assert!(layers.0[&id].size.0 > size.0, "{:?}", layers.0[&id].size);
+            assert!(max_difference(&panned, &ink_frame(&mut o, None, s.current(), r, size)) <= 3);
+            // A little further is within what it holds.
+            s.current_mut().transform.pan_x = 200.0;
+            s.current_mut().transform.pan_y = -40.0;
+            gesture_frame(&mut o, Some(&mut layers), s.current(), r, size, true);
+            assert_eq!(drawn_for(&layers), redrawn);
+            // A stroke finished meanwhile is drawn in at once.
+            let i = s.current_mut();
+            i.pen_begin(0, Point { x: 300.0, y: 250.0 }, 0xFF326ED9, 8.0, None);
+            i.pen_append(0, Point { x: 340.0, y: 260.0 }, None);
+            i.pen_end(0);
+            let added = gesture_frame(&mut o, Some(&mut layers), s.current(), r, size, true);
+            assert_eq!(layers.0[&id].drawn.len(), 7);
+            assert!(max_difference(&added, &ink_frame(&mut o, None, s.current(), r, size)) <= 3);
+            // The gesture over, it is drawn afresh for the region.
+            s.current_mut().transform.pan_x = 210.0;
+            gesture_frame(&mut o, Some(&mut layers), s.current(), r, size, true);
+            let after = gesture_frame(&mut o, Some(&mut layers), s.current(), r, size, false);
+            assert_eq!(drawn_for(&layers), s.current().transform);
+            assert_eq!(layers.0[&id].size, size);
+            assert!(layers.0[&id].moved.is_none());
+            assert!(max_difference(&after, &ink_frame(&mut o, None, s.current(), r, size)) <= 3);
+        }
+    }
+
     /// 40 strokes of 400 samples each across a 1920x1080 picture: a full board.
     fn busy_session() -> Session {
         let mut s = Session::new();
@@ -3421,8 +3705,10 @@ mod d2d_tests {
                 Direct,
                 /// From an up-to-date layer.
                 Cached,
-                /// The layer redrawn every frame, as while panning.
+                /// The layer redrawn every frame, as while panning before.
                 Moving,
+                /// The layer moved along by a gesture.
+                Gesture,
             }
             let mut layers = InkLayers::default();
             let mut moving = session.clone();
@@ -3433,21 +3719,22 @@ mod d2d_tests {
                             .CopyFromMemory(None, frame.as_ptr() as *const _, 1920 * 4)
                             .unwrap();
                     }
-                    let shown = if ink == Ink::Moving {
+                    let shown = if matches!(ink, Ink::Moving | Ink::Gesture) {
                         let t = &mut moving.current_mut().transform;
                         t.pan_x = 1.0 - t.pan_x;
                         moving.current()
                     } else {
                         session.current()
                     };
-                    if matches!(ink, Ink::Cached | Ink::Moving) {
+                    if matches!(ink, Ink::Cached | Ink::Moving | Ink::Gesture) {
                         let mut c = D2dCanvas {
                             ctx: &o.ctx,
                             write: &o.write,
                             formats: &mut o.formats,
                         };
+                        let moving = ink == Ink::Gesture;
                         layers
-                            .update(&mut c, Some(&o.target), shown, rect, (1920.0, 1080.0))
+                            .update(&mut c, Some(&o.target), shown, rect, (1920.0, 1080.0), moving)
                             .unwrap();
                     }
                     o.ctx.BeginDraw();
@@ -3469,7 +3756,9 @@ mod d2d_tests {
                     };
                     match ink {
                         Ink::Direct => draw_ink(&mut c, shown, rect, 1920.0, 1080.0, &[]),
-                        Ink::Cached | Ink::Moving => layers.draw(&o.ctx, shown.id),
+                        Ink::Cached | Ink::Moving | Ink::Gesture => {
+                            layers.draw(&o.ctx, shown.id)
+                        }
                         Ink::None => {}
                     }
                     if ui {
@@ -3482,7 +3771,8 @@ mod d2d_tests {
             run("toolbar", true, Ink::None, false);
             run("ink: every stroke each frame", false, Ink::Direct, false);
             run("ink: from its layer", false, Ink::Cached, false);
-            run("ink: layer redrawn (panning)", false, Ink::Moving, false);
+            run("ink: layer redrawn (panning before)", false, Ink::Moving, false);
+            run("ink: layer moved along (panning)", false, Ink::Gesture, false);
             run("video upload + draw (1080p)", false, Ink::None, true);
             run("all, ink from its layer", true, Ink::Cached, true);
         }
