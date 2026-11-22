@@ -7,7 +7,7 @@ use crate::test_rng::{Rng, iterations, seeds};
 /// Whether every row of the frame lies inside `src` and the picture fits
 /// `out`, worked out row by row in 128-bit arithmetic.
 fn fits(src: usize, row0: usize, stride: i32, w: usize, h: usize, out: usize) -> bool {
-    if w == 0 || w % 2 != 0 || h == 0 || (stride.unsigned_abs() as usize) < 2 * w {
+    if w == 0 || !w.is_multiple_of(2) || h == 0 || (stride.unsigned_abs() as usize) < 2 * w {
         return false;
     }
     if (w as u128) * 4 * (h as u128) > out as u128 {
