@@ -14,9 +14,17 @@
 //! - `pen`: a pen writes, pressing harder and harder;
 //! - `eraser`: a pen's eraser end sweeps across;
 //! - `palm`: a palm sweeps across;
-//! - `cancel`: a finger writes and the digitizer cancels it;
+//! - `cancel`: a finger writes and the digitizer cancels it (Windows 11
+//!   passes a synthetic cancel on as a plain lift, so its stroke stays);
 //! - `hand`: a hand touches the board, then the pen in it writes;
 //! - `rest`: a pen writes while a palm rests on its ink.
+//!
+//! Input goes only where the app's window is: the gesture stops as soon as a
+//! contact would land on anything else.
+//!
+//! Windows refuses to create the synthetic devices (access denied) for a
+//! program started at Low integrity, which is what any exe under a folder
+//! with a Low integrity label runs at; copy it elsewhere then.
 
 use std::f32::consts::TAU;
 use std::thread::sleep;
@@ -34,6 +42,9 @@ use windows::Win32::UI::Input::Pointer::{
     InjectSyntheticPointerInput, POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
     POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_FLAGS, POINTER_INFO,
     POINTER_PEN_INFO, POINTER_TOUCH_INFO,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GetAncestor, GetClassNameW, WindowFromPoint,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, POINTER_INPUT_TYPE,
@@ -171,7 +182,28 @@ fn pen(p: &Pen, frame: usize) -> Option<POINTER_TYPE_INFO> {
     })
 }
 
-fn play(touches: &[Touch], pens: Option<&Pen>) {
+/// Whether the app's window is at `point`.
+fn app_at(point: POINT) -> bool {
+    unsafe {
+        let root = GetAncestor(WindowFromPoint(point), GA_ROOT);
+        let mut name = [0u16; 64];
+        let n = GetClassNameW(root, &mut name).max(0) as usize;
+        String::from_utf16_lossy(&name[..n]) == "EasiCamPresenter"
+    }
+}
+
+fn located(info: &POINTER_TYPE_INFO) -> POINT {
+    unsafe {
+        if info.r#type == PT_PEN {
+            info.Anonymous.penInfo.pointerInfo.ptPixelLocation
+        } else {
+            info.Anonymous.touchInfo.pointerInfo.ptPixelLocation
+        }
+    }
+}
+
+/// Play the gesture; false when it stopped because the app was not there.
+fn play(touches: &[Touch], pens: Option<&Pen>) -> bool {
     let fingers = (!touches.is_empty()).then(|| Device::new(PT_TOUCH, touches.len()));
     let stylus = pens.map(|_| Device::new(PT_PEN, 1));
     let end = touches
@@ -181,24 +213,29 @@ fn play(touches: &[Touch], pens: Option<&Pen>) {
         .max()
         .unwrap_or(0);
     for frame in 0..=end {
-        if let Some(d) = &fingers {
-            let contacts: Vec<_> = touches
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| (t.from..=t.to).contains(&frame))
-                .map(|(id, t)| touch(id as u32, t, frame))
-                .collect();
-            if !contacts.is_empty() {
-                d.send(&contacts);
-            }
+        let contacts: Vec<_> = touches
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| (t.from..=t.to).contains(&frame))
+            .map(|(id, t)| touch(id as u32, t, frame))
+            .collect();
+        let tip = pens.and_then(|p| pen(p, frame));
+        if let Some(away) = contacts.iter().chain(&tip).map(located).find(|p| !app_at(*p)) {
+            // Dropping the devices ends their contacts.
+            eprintln!("stopped: the app is not at ({}, {})", away.x, away.y);
+            return false;
         }
-        if let (Some(d), Some(p)) = (&stylus, pens)
-            && let Some(info) = pen(p, frame)
+        if let Some(d) = &fingers
+            && !contacts.is_empty()
         {
+            d.send(&contacts);
+        }
+        if let (Some(d), Some(info)) = (&stylus, tip) {
             d.send(&[info]);
         }
         sleep(FRAME);
     }
+    true
 }
 
 fn main() {
@@ -230,7 +267,7 @@ fn main() {
         size: finger,
         cancel: false,
     };
-    match args.first().map(String::as_str) {
+    let played = match args.first().map(String::as_str) {
         Some("tap") => play(&[finger_on(0, 3, still(0.0, 0.0))], None),
         Some("write") => play(&[finger_on(0, 60, line(0.0, 0.6, 1.5))], None),
         Some("pinch") => {
@@ -304,5 +341,8 @@ fn main() {
             );
             std::process::exit(2);
         }
+    };
+    if !played {
+        std::process::exit(3);
     }
 }
