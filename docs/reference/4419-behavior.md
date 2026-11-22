@@ -90,3 +90,28 @@
 - `Business` 的图库发送命令：取 `ImagesViewModel.Images` 中选中的项目，先调用 `CommandHelper.CanInsertIntoEasiNote()`，可用时将 `OriginalImagePath` 列表传给 `EC.Communication.SendImageToEasinote`。
 - `Business` 中还有直播拍照后发送的异步链路：先检查接收能力，调用 `CaptureImage()`，成功得到照片路径后发送；返回 `Success` 或 `CmdSuccess` 时报告成功。
 - `API.ICommunication` 定义发送照片列表及激活白板等通信接口。接收协议的具体封装在后续实现计划前继续追踪。
+
+## 8. 守护进程 EasiCameraGuardian
+
+来源：`Main\EasiCameraGuardian.exe`（WinForms，隐藏窗口，互斥量 `EasiCameraGuardian` 保证单实例）。安装后由 `HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run` 开机自启。日志在 `%APPDATA%\Seewo\ECGuardian\Log`。
+
+- 不打开摄像头视频，只打开各型号希沃展台的 HID 接口（VID 0x1FF7；SC06 为 PID 0x0F51、0x0F8D），读按键报告，并通过 Remoting 把 Key1–Key5、灯状态转发给原版。
+- 以下三种情况调用 `StartEasiCamera`：
+  - 实体键 Key3（报告 `BB CC 01 03`，即我们映射的“最小化／恢复”键）；
+  - 希沃白板等程序经 `CommunicationManager.ProjectionKeyPressed` 发来的“展台”请求；
+  - SC13 镜头盖打开（镜头盖关闭时 `StopEasiCamera` 关闭原版窗口）。
+- `StartEasiCamera`：只在 `EasiCamera` 进程不存在（或是上次被它关掉的那个进程）时，启动同目录的 `EasiCamera.exe -call_from_background 1`，并向各型号发送 `SetTouchLedFlash`（`AA BB CC 03 02 01 00 02`）；500 ms 内不重复触发。
+- 原版退出后恢复监听白板请求。
+
+### 与本程序的冲突（待定）
+
+我们的程序常驻时，原版进程不存在，守护进程仍在运行：
+
+- 按展台 Key3：我们显示或最小化／恢复窗口，同时守护进程拉起原版，两者争用摄像头——原版报设备占用，或抢走我们的画面。
+- 在希沃白板点“展台”：打开的是原版，而不是我们。
+- 拉起原版时发送的触控指示灯闪烁命令，也会作用在我们正在控制的设备上。
+
+处理方式取决于以哪个程序为主，尚未决定：
+
+- **以本程序为主**：停用守护进程自启（改的是用户机器的启动项，须由用户决定），白板的“展台”请求改由本程序响应；原版可手动打开，本程序发现原版进程后自动释放摄像头。
+- **以原版为主**：保留守护进程，本程序不再响应 Key3，并在发现原版进程时自动释放摄像头。
