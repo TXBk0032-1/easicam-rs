@@ -313,3 +313,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "fuzz/camera.rs"]
+mod fuzz;
