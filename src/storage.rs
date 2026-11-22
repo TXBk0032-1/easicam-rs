@@ -217,14 +217,15 @@ impl Store {
     /// Copies a supported image into the managed photo tree after validating
     /// that it can be decoded. The user's source file is never registered.
     pub fn import_photo(&self, source: &Path) -> io::Result<SavedPhoto> {
-        let decoded = decode_image(source)?;
-        let extension = source
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .map(str::to_ascii_lowercase)
-            .filter(|ext| matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "bmp"))
-            .unwrap_or_else(|| "img".to_owned());
-        let (id, photo_root, path, created) = self.new_photo_path(&extension)?;
+        let (decoded, format) = decode_image_as(source)?;
+        // Named for what it holds: a JPEG saved as .jfif, .jpe or with no
+        // extension stays a picture to Explorer and EasiNote.
+        let extension = match format {
+            ImageFormat::Png => "png",
+            ImageFormat::Bmp => "bmp",
+            _ => "jpg",
+        };
+        let (id, photo_root, path, created) = self.new_photo_path(extension)?;
         let width = decoded.width();
         let height = decoded.height();
         let temp = temp_path(&path);
@@ -652,10 +653,21 @@ fn image_to_pixels(image: DynamicImage) -> Pixels {
     }
 }
 fn decode_image(path: &Path) -> io::Result<DynamicImage> {
-    let reader = image::ImageReader::open(path)
-        .map_err(image_error)?
-        .with_guessed_format()
-        .map_err(image_error)?;
+    decode_image_as(path).map(|(image, _)| image)
+}
+
+/// Decode by what the file holds, not by its name, and say what that was.
+fn decode_image_as(path: &Path) -> io::Result<(DynamicImage, ImageFormat)> {
+    let open = || {
+        image::ImageReader::open(path)
+            .map_err(image_error)?
+            .with_guessed_format()
+            .map_err(image_error)
+    };
+    let reader = open()?;
+    let format = reader
+        .format()
+        .ok_or_else(|| image_error("unsupported image format"))?;
     let (width, height) = reader.into_dimensions().map_err(image_error)?;
     if width == 0 || height == 0 || width as u64 * height as u64 > MAX_IMAGE_PIXELS {
         return Err(io::Error::new(
@@ -663,7 +675,8 @@ fn decode_image(path: &Path) -> io::Result<DynamicImage> {
             "image dimensions exceed storage limit",
         ));
     }
-    image::open(path).map_err(image_error)
+    let image = open()?.decode().map_err(image_error)?;
+    Ok((image, format))
 }
 
 fn cleanup_expired(

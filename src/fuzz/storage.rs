@@ -324,12 +324,11 @@ fn photos_behind_a_junction_are_deleted_or_the_delete_fails() {
     assert!(problems.is_empty(), "{}", problems.join("；"));
 }
 
-/// Pictures imported through “所有文件” keep a name the managed tree cannot
-/// type: anything but jpg/jpeg/png/bmp becomes `.img`, which Explorer, the
-/// export dialog and EasiNote then do not know as a picture. The format
-/// was already found from the content.
+/// Pictures imported through “所有文件” were decoded by their name, not
+/// their content: a JPEG named .jpe or .jfif failed to import, and one with
+/// no or another extension was stored as `.img`, which Explorer, the export
+/// dialog and EasiNote do not know as a picture. A PNG named .jpg failed too.
 #[test]
-#[ignore = "缺陷 F-09：jfif/jpe/无扩展名等图片导入后存成 .img"]
 fn imported_photos_keep_a_picture_extension() {
     let root = scratch("extension");
     let store = Store::at(root.join("config"), settings_in(&root)).unwrap();
@@ -354,7 +353,8 @@ fn imported_photos_keep_a_picture_extension() {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_owned();
-        if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "bmp") {
+        // Every one of them holds a JPEG.
+        if ext != "jpg" {
             wrong.push(format!("{name} → .{ext}"));
         }
     }
