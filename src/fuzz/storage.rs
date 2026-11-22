@@ -40,6 +40,10 @@ const STATE_FILES: [&str; 4] = [
     "recovery.json",
 ];
 
+fn files_of(files: &[(&str, Vec<u8>)], name: &str) -> Vec<u8> {
+    files.iter().find(|(n, _)| *n == name).unwrap().1.clone()
+}
+
 /// A store with settings, three photos and recovery data, and the bytes of
 /// its state files as the store wrote them.
 fn template() -> (PathBuf, Vec<(&'static str, Vec<u8>)>) {
@@ -172,12 +176,12 @@ fn damaged_state_files_never_panic() {
 /// A power cut while a state file is replaced can leave it empty or full of
 /// zeros (the data is not flushed before the rename), and an editor may add
 /// a BOM. The store should then start from defaults (or an empty registry)
-/// rather than refuse to open: `Store::read_settings` failing stops the
-/// resident process before any window (the launcher shows nothing), and
-/// `Store::open` failing shows “无法打开照片存储” and exits, until the user
-/// finds and deletes the file by hand.
+/// rather than refuse to open: `Store::read_settings` failing stopped the
+/// resident process before any window (the launcher showed nothing), and
+/// `Store::open` failing showed “无法打开照片存储” and exited, until the user
+/// found and deleted the file by hand. The damaged file is kept aside, and a
+/// damaged session marker still offers recovery.
 #[test]
-#[ignore = "缺陷 F-01：状态文件损坏（空文件、全零、截断、带 BOM）时存储拒绝打开，程序启动不了"]
 fn damaged_state_files_fall_back_instead_of_blocking_startup() {
     let (template, files) = template();
     let damages: [Damage; 4] = [
@@ -200,8 +204,23 @@ fn damaged_state_files_fall_back_instead_of_blocking_startup() {
                 };
                 fs::write(config.join(name), bytes).unwrap();
             }
-            if let Err(e) = startup_settings(&config).and_then(|s| Store::at(&config, s)) {
-                refused.push(format!("{damaged}（{label}）：{e}"));
+            match startup_settings(&config).and_then(|s| Store::at(&config, s)) {
+                Err(e) => refused.push(format!("{damaged}（{label}）：{e}")),
+                Ok(store) => {
+                    // The damaged file is kept for a look, not lost.
+                    let kept = fs::read_dir(&config).unwrap().flatten().any(|e| {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        name.starts_with(&format!("{damaged}.damaged-"))
+                            && fs::read(e.path()).unwrap() == apply(&files_of(&files, damaged))
+                    });
+                    if !kept {
+                        refused.push(format!("{damaged}（{label}）：损坏的文件没有留存"));
+                    }
+                    if *damaged == "session.json" && !store.state.lock().unwrap().recovery_available
+                    {
+                        refused.push(format!("{damaged}（{label}）：不再提供恢复"));
+                    }
+                }
             }
             let _ = fs::remove_dir_all(case);
         }

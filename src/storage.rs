@@ -120,10 +120,16 @@ impl Store {
         // A removable/unwritable photo directory must not prevent opening the
         // window and choosing another location. Saving creates it on demand.
         let registry =
-            read_json::<Registry>(&root.join("managed-photos.json"))?.unwrap_or_default();
-        let recovery_available = read_json::<SessionMarker>(&root.join("session.json"))?
-            .map(|marker| marker.unclean)
-            .unwrap_or(false);
+            read_state_json::<Registry>(&root.join("managed-photos.json"))?.unwrap_or_default();
+        // A marker cut short by a power cut was being written while the
+        // program ran: the session it belongs to did not end cleanly.
+        let recovery_available = match read_json::<SessionMarker>(&root.join("session.json")) {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                set_aside(&root.join("session.json"), &e);
+                true
+            }
+            marker => marker?.map(|marker| marker.unclean).unwrap_or(false),
+        };
         let store = Self {
             root: Arc::new(root),
             state: Arc::new(Mutex::new(StoreState {
@@ -575,17 +581,24 @@ fn migrate_readable_config(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 fn startup_settings(root: &Path) -> io::Result<Settings> {
-    if let Some(settings) = read_json::<Settings>(&root.join("settings.json"))? {
+    if let Some(settings) = read_state_json::<Settings>(&root.join("settings.json"))? {
         return Ok(settings);
     }
     let mut settings = Settings::default();
     // A fixed D: drive is not necessarily writable by a normal user.
     // Only choose a default photo location after checking actual write access.
-    for path in [
-        settings.photo_dir.clone(),
-        user_pictures_dir().join("展台照片"),
-        root.join("photos"),
-    ] {
+    let candidates = if cfg!(test) {
+        // Tests start from damaged settings too; they must not create
+        // folders in the real photo locations.
+        vec![root.join("photos")]
+    } else {
+        vec![
+            settings.photo_dir.clone(),
+            user_pictures_dir().join("展台照片"),
+            root.join("photos"),
+        ]
+    };
+    for path in candidates {
         if writable_directory(&path).is_ok() {
             settings.photo_dir = path;
             break;
@@ -651,8 +664,8 @@ fn cleanup_expired(
     };
     // A hand-edited or damaged setting may reach past the calendar: then
     // nothing is old enough.
-    let Some(cutoff) = chrono::TimeDelta::try_days(days as i64)
-        .and_then(|keep| today.checked_sub_signed(keep))
+    let Some(cutoff) =
+        chrono::TimeDelta::try_days(days as i64).and_then(|keep| today.checked_sub_signed(keep))
     else {
         return Ok(());
     };
@@ -804,6 +817,37 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// [`read_json`] for a state file the store can start without: one that
+/// does not parse (left empty or full of zeros by a power cut, cut short, or
+/// given a BOM by an editor) is moved aside, kept for a look, and treated as
+/// missing, so the program still starts.
+fn read_state_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    match read_json(path) {
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            set_aside(path, &e);
+            Ok(None)
+        }
+        other => other,
+    }
+}
+
+/// Rename a damaged state file to `<name>.damaged-<id>` next to it.
+fn set_aside(path: &Path, error: &io::Error) {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let aside = path.with_file_name(format!("{name}.damaged-{}", unique_id()));
+    let moved = fs::rename(path, &aside);
+    if !cfg!(test) {
+        crate::diagnostic!(
+            "{} unreadable ({error}); {}",
+            path.display(),
+            match moved {
+                Ok(()) => format!("set aside as {}", aside.display()),
+                Err(e) => format!("could not set it aside: {e}"),
+            }
+        );
+    }
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
