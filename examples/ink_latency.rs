@@ -23,8 +23,11 @@
 //! and the digitizer's delay come on top of it.
 //!
 //! Each run writes a line of its own, 40 pixels below the one before: `runs`
-//! (5 by default) runs of each kind are 20 lines. It needs to run at medium
-//! integrity (see `synthetic`).
+//! (5 by default) runs of each kind are 20 lines. `--frames` also lists the
+//! pictures around each turn: milliseconds from it, and pixels of ink past
+//! it. `--unstamped` sends the samples without the high-resolution time
+//! digitizers' samples carry, as some drivers and the mouse do. It needs to
+//! run at medium integrity (see `synthetic`).
 
 mod synthetic;
 
@@ -351,10 +354,19 @@ struct Seen {
     most: usize,
     /// Milliseconds between one picture of the screen and the next.
     frames: Vec<f64>,
+    /// Each picture from shortly before the mark on: milliseconds from the
+    /// mark, and pixels past the turn that were ink.
+    around: Vec<(f64, usize)>,
 }
 
 /// One run.
-fn run(shared: &Shared, case: Case, turn: (f32, f32), freq: f64) -> Result<Seen, String> {
+fn run(
+    shared: &Shared,
+    case: Case,
+    turn: (f32, f32),
+    freq: f64,
+    stamped: bool,
+) -> Result<Seen, String> {
     let (frames, mark) = samples(case, turn);
     let strip = Strip {
         left: turn.0 as i32 + STRIP_GAP,
@@ -392,8 +404,14 @@ fn run(shared: &Shared, case: Case, turn: (f32, f32), freq: f64) -> Result<Seen,
             if !app_at(at) {
                 return Err(format!("the app is not at ({}, {})", at.x, at.y));
             }
-            sent.push(now());
-            pen.send(std::slice::from_ref(f));
+            // Stamped as the input stack stamps a digitizer's samples.
+            let mut f = *f;
+            let t = now();
+            if stamped {
+                f.Anonymous.penInfo.pointerInfo.PerformanceCount = t as u64;
+            }
+            sent.push(t);
+            pen.send(std::slice::from_ref(&f));
         } else {
             sent.push(now());
         }
@@ -414,6 +432,11 @@ fn run(shared: &Shared, case: Case, turn: (f32, f32), freq: f64) -> Result<Seen,
         .max()
         .unwrap_or(0);
     let frames = seen.windows(2).map(|w| ms(w[1].0 - w[0].0)).collect();
+    let around = seen
+        .iter()
+        .map(|(t, n)| (ms(t - marked), *n))
+        .filter(|(t, _)| (-40.0..120.0).contains(t))
+        .collect();
     // The picture after the last one with ink past the turn; the last one
     // of all, once the pen has lifted, has none.
     let cleared = seen
@@ -424,11 +447,17 @@ fn run(shared: &Shared, case: Case, turn: (f32, f32), freq: f64) -> Result<Seen,
         cleared,
         most,
         frames,
+        around,
     })
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // `--frames` lists the pictures around each turn.
+    let trace = args.iter().any(|a| a == "--frames");
+    // `--unstamped` sends samples without the time a digitizer's carry.
+    let stamped = !args.iter().any(|a| a == "--unstamped");
+    args.retain(|a| !a.starts_with("--"));
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -457,9 +486,17 @@ fn main() {
         for _ in 0..runs {
             let turn = (cx + 150.0, top + 40.0 * line as f32);
             line += 1;
-            match run(&shared, case, turn, freq) {
+            match run(&shared, case, turn, freq, stamped) {
                 Ok(seen) => {
                     frames.extend(seen.frames);
+                    if trace {
+                        let list: Vec<String> = seen
+                            .around
+                            .iter()
+                            .map(|(t, n)| format!("{t:.1}:{n}"))
+                            .collect();
+                        println!("          {}", list.join(" "));
+                    }
                     match seen.cleared {
                         Some(ms) => {
                             println!(
