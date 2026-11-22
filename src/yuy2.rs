@@ -339,3 +339,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "fuzz/yuy2.rs"]
+mod fuzz;
