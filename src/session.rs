@@ -736,13 +736,12 @@ impl Session {
         self.photos.values_mut().find(|i| i.id == id)
     }
     pub fn current_mut(&mut self) -> &mut Instance {
-        if self.comparison_active {
-            if let Some(i) = self
+        if self.comparison_active
+            && let Some(i) = self
                 .active_cell
                 .and_then(|id| self.cells.iter().position(|c| c.id() == id))
-            {
-                return &mut self.cells[i].instance;
-            }
+        {
+            return &mut self.cells[i].instance;
         }
         self.single_mut()
     }

@@ -437,10 +437,10 @@ impl Drop for ComApartment {
 }
 fn with_ui(f: impl FnOnce(&mut Ui)) {
     UI.with(|c| {
-        if let Ok(mut g) = c.try_borrow_mut() {
-            if let Some(ui) = g.as_mut() {
-                f(ui);
-            }
+        if let Ok(mut g) = c.try_borrow_mut()
+            && let Some(ui) = g.as_mut()
+        {
+            f(ui);
         }
     });
 }
@@ -1363,12 +1363,10 @@ impl Ui {
             if !self.images.contains_key(&id)
                 && !self.loading.contains(&id)
                 && !self.failed_images.contains(&id)
+                && let Some(p) = self.photos.iter().find(|p| p.id == id)
+                && self.worker.submit(Job::Load(self.generation, p.clone()))
             {
-                if let Some(p) = self.photos.iter().find(|p| p.id == id) {
-                    if self.worker.submit(Job::Load(self.generation, p.clone())) {
-                        self.loading.insert(id);
-                    }
-                }
+                self.loading.insert(id);
             }
         }
         let visible: BTreeSet<_> = self
@@ -1382,15 +1380,12 @@ impl Ui {
             if !self.thumbnails.contains_key(&id)
                 && !self.loading_thumbnails.contains(&id)
                 && !self.failed_images.contains(&id)
+                && let Some(p) = self.photos.iter().find(|p| p.id == id)
+                && self
+                    .worker
+                    .submit(Job::Thumbnail(self.generation, p.clone()))
             {
-                if let Some(p) = self.photos.iter().find(|p| p.id == id) {
-                    if self
-                        .worker
-                        .submit(Job::Thumbnail(self.generation, p.clone()))
-                    {
-                        self.loading_thumbnails.insert(id);
-                    }
-                }
+                self.loading_thumbnails.insert(id);
             }
         }
     }
@@ -1617,16 +1612,13 @@ impl Ui {
                 }
             }
             ExportPhoto => {
-                if let Some(id) = self.model.selected_photo {
-                    if let Some(p) = self.photos.iter().find(|p| p.id == id) {
-                        if let Some(to) = crate::dialogs::save_image(hwnd, &p.path) {
-                            let _ = self.worker.submit(Job::Export(
-                                self.generation,
-                                p.path.clone(),
-                                to,
-                            ));
-                        }
-                    }
+                if let Some(id) = self.model.selected_photo
+                    && let Some(p) = self.photos.iter().find(|p| p.id == id)
+                    && let Some(to) = crate::dialogs::save_image(hwnd, &p.path)
+                {
+                    let _ = self
+                        .worker
+                        .submit(Job::Export(self.generation, p.path.clone(), to));
                 }
             }
             OpenPhotoFolder => {
@@ -1972,11 +1964,11 @@ impl Ui {
         (self.screen_width, self.palm) = screen_px(hwnd);
         self.refresh_hz = refresh_hz(hwnd);
         self.ensure_images();
-        if let Renderer::D2d(r) = &mut self.renderer {
-            if unsafe { r.resize() }.is_err() {
-                self.renderer = Renderer::Gdi;
-                self.renderer = Renderer::create(hwnd);
-            }
+        if let Renderer::D2d(r) = &mut self.renderer
+            && unsafe { r.resize() }.is_err()
+        {
+            self.renderer = Renderer::Gdi;
+            self.renderer = Renderer::create(hwnd);
         }
         self.invalidate(hwnd);
     }
@@ -2097,19 +2089,19 @@ impl Ui {
             self.drag,
             self.countdown,
         );
-        if let (Some((id, _, _)), Some((_, point))) = (self.drag, self.dragging) {
-            if let Some(cell) = self.session.cells().iter().find(|cell| cell.id() == id) {
-                let frame = match cell.instance.source {
-                    Source::Live => self.current.as_ref(),
-                    Source::Photo(id) => self.images.get(&id),
-                };
-                if let Some(frame) = frame {
-                    let r = drag_thumbnail_rect(point);
-                    unsafe {
-                        gdi_thumbnail(hdc, frame, r);
-                    }
-                    c.stroke_round_rect(r, 3.0, Color(0xFFFFFFFF), 2.0);
+        if let (Some((id, _, _)), Some((_, point))) = (self.drag, self.dragging)
+            && let Some(cell) = self.session.cells().iter().find(|cell| cell.id() == id)
+        {
+            let frame = match cell.instance.source {
+                Source::Live => self.current.as_ref(),
+                Source::Photo(id) => self.images.get(&id),
+            };
+            if let Some(frame) = frame {
+                let r = drag_thumbnail_rect(point);
+                unsafe {
+                    gdi_thumbnail(hdc, frame, r);
                 }
+                c.stroke_round_rect(r, 3.0, Color(0xFFFFFFFF), 2.0);
             }
         }
     }
@@ -2507,25 +2499,25 @@ impl D2d {
             model.draw_thumbnail_overlays(&mut canvas);
             model.draw_top(&mut canvas);
             draw_overlay(&mut canvas, model, session, drag, countdown);
-            if let (Some((id, _, _)), Some(point)) = (drag, drag_point) {
-                if let Some(cell) = session.cells().iter().find(|cell| cell.id() == id) {
-                    let texture = match cell.instance.source {
-                        Source::Live => self.bitmap.as_ref(),
-                        Source::Photo(id) => self.photos.get(&id),
-                    };
-                    if let Some((bmp, w, h)) = texture {
-                        let r = drag_thumbnail_rect(point);
-                        let dest = fit_rect(*w, *h, r);
-                        self.ctx.DrawBitmap(
-                            bmp,
-                            Some(&crate::render_canvas::rect(dest)),
-                            0.9,
-                            D2D1_INTERPOLATION_MODE_LINEAR,
-                            None,
-                            None,
-                        );
-                        canvas.stroke_round_rect(r, 3.0, Color(0xFFFFFFFF), 2.0);
-                    }
+            if let (Some((id, _, _)), Some(point)) = (drag, drag_point)
+                && let Some(cell) = session.cells().iter().find(|cell| cell.id() == id)
+            {
+                let texture = match cell.instance.source {
+                    Source::Live => self.bitmap.as_ref(),
+                    Source::Photo(id) => self.photos.get(&id),
+                };
+                if let Some((bmp, w, h)) = texture {
+                    let r = drag_thumbnail_rect(point);
+                    let dest = fit_rect(*w, *h, r);
+                    self.ctx.DrawBitmap(
+                        bmp,
+                        Some(&crate::render_canvas::rect(dest)),
+                        0.9,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        None,
+                        None,
+                    );
+                    canvas.stroke_round_rect(r, 3.0, Color(0xFFFFFFFF), 2.0);
                 }
             }
             self.ctx.EndDraw(None, None)?;

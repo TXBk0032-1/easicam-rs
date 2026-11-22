@@ -1590,30 +1590,30 @@ impl Model {
             });
         }
 
-        if self.menu_open {
-            if let Some(anchor) = menu_item {
-                let mh = MENU.len() as f32 * m.popup_item_h + 2.0 * m.panel_pad;
-                let rect = Rect::new(
-                    anchor.x - m.panel_pad,
-                    top - m.bottom_margin - mh,
-                    m.popup_w,
-                    mh,
-                );
-                let entries = MENU
-                    .iter()
-                    .enumerate()
-                    .map(|(n, &(cmd, label, icon))| {
-                        let r = Rect::new(
-                            rect.x + m.panel_pad,
-                            rect.y + m.panel_pad + n as f32 * m.popup_item_h,
-                            rect.w - 2.0 * m.panel_pad,
-                            m.popup_item_h,
-                        );
-                        (cmd, label, icon, r)
-                    })
-                    .collect();
-                l.menu = Some((rect, entries));
-            }
+        if self.menu_open
+            && let Some(anchor) = menu_item
+        {
+            let mh = MENU.len() as f32 * m.popup_item_h + 2.0 * m.panel_pad;
+            let rect = Rect::new(
+                anchor.x - m.panel_pad,
+                top - m.bottom_margin - mh,
+                m.popup_w,
+                mh,
+            );
+            let entries = MENU
+                .iter()
+                .enumerate()
+                .map(|(n, &(cmd, label, icon))| {
+                    let r = Rect::new(
+                        rect.x + m.panel_pad,
+                        rect.y + m.panel_pad + n as f32 * m.popup_item_h,
+                        rect.w - 2.0 * m.panel_pad,
+                        m.popup_item_h,
+                    );
+                    (cmd, label, icon, r)
+                })
+                .collect();
+            l.menu = Some((rect, entries));
         }
         if let Some(popup) = self.popup.filter(|_| self.form_open()) {
             let anchor_command = if popup == Popup::Adjust {
@@ -1747,46 +1747,47 @@ impl Model {
                     },
                 );
             }
-            if self.visible_panel_tab() == Some(Tab::Photos) && self.rows().is_empty() {
-                if let Some((_, import)) = side.rows.iter().find(|(hit, _)| *hit == Hit::Import) {
-                    let text_y = import.y - 153.0 * sm.scale;
-                    let x = side.rect.x + sm.margin;
-                    let font = sm.font;
-                    let line_h = 24.0 * sm.scale;
-                    let prefix_w = font * 6.6;
-                    c.text(
-                        "1、点击拍照（",
-                        Rect::new(x, text_y, prefix_w, line_h),
-                        font,
-                        theme::SIDEBAR_HINT,
-                    );
-                    let camera = Rect::new(x + prefix_w, text_y, 24.0 * sm.scale, line_h);
-                    Icon::Photo.draw(c, camera, Color(0x996B6D70), theme::PANEL, m.stroke);
-                    c.text(
-                        "）按钮记录图片",
-                        Rect::new(camera.right(), text_y, font * 7.0, line_h),
-                        font,
-                        theme::SIDEBAR_HINT,
-                    );
-                    c.text(
-                        "2、或从本地导入图片",
-                        Rect::new(x, text_y + line_h + 16.0 * sm.scale, font * 11.2, line_h),
-                        font,
-                        theme::SIDEBAR_HINT,
-                    );
-                    Icon::EmptyAlbumArrow.draw(
-                        c,
-                        Rect::new(
-                            side.rect.x + side.rect.w * 0.60,
-                            import.y - 91.0 * sm.scale,
-                            34.0 * sm.scale,
-                            83.0 * sm.scale,
-                        ),
-                        theme::SIDEBAR_HINT,
-                        theme::PANEL,
-                        m.stroke,
-                    );
-                }
+            if self.visible_panel_tab() == Some(Tab::Photos)
+                && self.rows().is_empty()
+                && let Some((_, import)) = side.rows.iter().find(|(hit, _)| *hit == Hit::Import)
+            {
+                let text_y = import.y - 153.0 * sm.scale;
+                let x = side.rect.x + sm.margin;
+                let font = sm.font;
+                let line_h = 24.0 * sm.scale;
+                let prefix_w = font * 6.6;
+                c.text(
+                    "1、点击拍照（",
+                    Rect::new(x, text_y, prefix_w, line_h),
+                    font,
+                    theme::SIDEBAR_HINT,
+                );
+                let camera = Rect::new(x + prefix_w, text_y, 24.0 * sm.scale, line_h);
+                Icon::Photo.draw(c, camera, Color(0x996B6D70), theme::PANEL, m.stroke);
+                c.text(
+                    "）按钮记录图片",
+                    Rect::new(camera.right(), text_y, font * 7.0, line_h),
+                    font,
+                    theme::SIDEBAR_HINT,
+                );
+                c.text(
+                    "2、或从本地导入图片",
+                    Rect::new(x, text_y + line_h + 16.0 * sm.scale, font * 11.2, line_h),
+                    font,
+                    theme::SIDEBAR_HINT,
+                );
+                Icon::EmptyAlbumArrow.draw(
+                    c,
+                    Rect::new(
+                        side.rect.x + side.rect.w * 0.60,
+                        import.y - 91.0 * sm.scale,
+                        34.0 * sm.scale,
+                        83.0 * sm.scale,
+                    ),
+                    theme::SIDEBAR_HINT,
+                    theme::PANEL,
+                    m.stroke,
+                );
             }
             if self.visible_panel_tab() == Some(Tab::Cameras) && self.cameras.is_empty() {
                 c.text("没有已连接的展台", side.body, sm.font, theme::SIDEBAR_HINT);

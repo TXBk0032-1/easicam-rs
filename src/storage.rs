@@ -454,13 +454,13 @@ fn validate_settings(settings: &Settings) -> io::Result<()> {
             "photo directory must be an absolute path",
         ));
     }
-    if let Some((width, height)) = settings.resolution {
-        if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "resolution is outside the supported bounds",
-            ));
-        }
+    if let Some((width, height)) = settings.resolution
+        && (width == 0 || height == 0 || width > 16_384 || height > 16_384)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "resolution is outside the supported bounds",
+        ));
     }
     Ok(())
 }
@@ -499,10 +499,10 @@ fn config_dir() -> io::Result<PathBuf> {
     if let Some(path) = std::env::var_os("LOCALAPPDATA") {
         candidates.push(PathBuf::from(path).join("easicam"));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            candidates.push(parent.join("easicam-data"));
-        }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        candidates.push(parent.join("easicam-data"));
     }
     select_config_dir(&candidates)
 }
