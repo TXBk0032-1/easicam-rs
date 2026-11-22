@@ -430,3 +430,7 @@ mod tests {
         assert_eq!(parse_notice(&device_report(0x01, 0x03, &[])), None);
     }
 }
+
+#[cfg(test)]
+#[path = "fuzz/device_keys.rs"]
+mod fuzz;
