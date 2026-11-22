@@ -283,7 +283,6 @@ fn recovery_that_was_saved_can_be_loaded_after_a_crash() {
 /// retention cleanup likewise forgets old photos without deleting them.
 #[cfg(windows)]
 #[test]
-#[ignore = "缺陷 F-04：照片目录经过联接点时，删除和保留期清理只去登记、不删文件，却报告成功"]
 fn photos_behind_a_junction_are_deleted_or_the_delete_fails() {
     let root = scratch("junction");
     let real = root.join("real");
@@ -518,3 +517,54 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 }
 
 use std::time::{Duration, Instant};
+
+/// A day folder inside the photo folder that is a junction to somewhere
+/// else: what it points at is never deleted, neither by deleting the photo
+/// (which fails) nor by the retention cleanup (which keeps the entry).
+#[cfg(windows)]
+#[test]
+fn a_junction_below_the_photo_folder_is_never_followed() {
+    let root = scratch("escape");
+    let outside = root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let victim = outside.join("victim.jpg");
+    fs::write(&victim, b"not a photo of ours").unwrap();
+    let settings = settings_in(&root);
+    fs::create_dir_all(&settings.photo_dir).unwrap();
+    let day = "2020-01-01";
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(settings.photo_dir.join(day))
+        .arg(&outside)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "mklink /J failed: {made:?}");
+    let store = Store::at(root.join("config"), settings.clone()).unwrap();
+    let entry = ManagedPhoto {
+        id: 7,
+        photo_root: settings.photo_dir.clone(),
+        relative_path: Path::new(day).join("victim.jpg"),
+        created: Local::now() - chrono::Duration::days(400),
+        width: 1,
+        height: 1,
+    };
+    store.state.lock().unwrap().registry.photos.push(entry);
+    let deleted = store.delete_photo(7);
+    let still = victim.exists();
+    {
+        let mut state = store.state.lock().unwrap();
+        let _ = cleanup_expired(&mut state.registry, Some(180), Local::now().date_naive());
+        assert!(
+            state.registry.photos.iter().any(|p| p.id == 7),
+            "cleanup forgot a photo it did not delete"
+        );
+    }
+    let after_cleanup = victim.exists();
+    let _ = fs::remove_dir(settings.photo_dir.join(day));
+    let _ = fs::remove_dir_all(root);
+    assert!(deleted.is_err(), "delete_photo returned {deleted:?}");
+    assert!(
+        still && after_cleanup,
+        "a file outside the photo folder was deleted"
+    );
+}

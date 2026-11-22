@@ -289,7 +289,8 @@ impl Store {
         photos
     }
 
-    /// Removes only the exact registered, non-symlink photo belonging to this store.
+    /// Removes only the exact registered photo belonging to this store, and
+    /// refuses one whose path leads out of its photo folder.
     pub fn delete_photo(&self, id: u64) -> io::Result<bool> {
         let mut state = self.state.lock().map_err(lock_error)?;
         let Some(index) = state
@@ -301,8 +302,10 @@ impl Store {
             return Ok(false);
         };
         let entry = state.registry.photos[index].clone();
-        if let Some(path) = validated_managed_path(&entry.photo_root, &entry.relative_path)? {
-            fs::remove_file(path)?;
+        match validated_managed_path(&entry.photo_root, &entry.relative_path)? {
+            Managed::File(path) => fs::remove_file(path)?,
+            Managed::Gone => {}
+            Managed::Outside => return Err(outside_error()),
         }
         state.registry.photos.remove(index);
         persist_registry(&self.root, &state.registry)?;
@@ -700,7 +703,13 @@ fn cleanup_expired(
     while let Some(entry) = entries.next() {
         if entry.created.date_naive() < cutoff {
             let path = match validated_managed_path(&entry.photo_root, &entry.relative_path) {
-                Ok(path) => path,
+                Ok(Managed::File(path)) => path,
+                Ok(Managed::Gone) => continue,
+                // Kept, and listed: it is not deleted, so it is not forgotten.
+                Ok(Managed::Outside) => {
+                    keep.push(entry);
+                    continue;
+                }
                 Err(error) => {
                     keep.push(entry);
                     keep.extend(entries);
@@ -708,19 +717,15 @@ fn cleanup_expired(
                     return Err(error);
                 }
             };
-            if let Some(path) = path {
-                match fs::remove_file(path) {
-                    Ok(()) => continue,
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                    Err(err) => {
-                        keep.push(entry);
-                        keep.extend(entries);
-                        registry.photos = keep;
-                        return Err(err);
-                    }
+            match fs::remove_file(path) {
+                Ok(()) => continue,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    keep.push(entry);
+                    keep.extend(entries);
+                    registry.photos = keep;
+                    return Err(err);
                 }
-            } else {
-                continue;
             }
         }
         keep.push(entry);
@@ -751,69 +756,61 @@ mod local_datetime {
     }
 }
 
-fn validated_managed_path(root: &Path, relative: &Path) -> io::Result<Option<PathBuf>> {
+/// Where a registered photo's file is, as far as deleting it goes.
+#[derive(Debug, PartialEq)]
+enum Managed {
+    /// The file, inside its photo folder.
+    File(PathBuf),
+    /// Nothing to delete: the file is gone, or the entry names no file the
+    /// store could have written.
+    Gone,
+    /// The path leads out of the photo folder through a link or junction
+    /// below it; it is never deleted.
+    Outside,
+}
+
+/// Find the file of a registered photo. A photo folder that is itself
+/// reached through a link or junction (or synced by OneDrive, whose files
+/// are reparse points) is the user's choice and fine; only a path that
+/// resolves outside it is refused.
+fn validated_managed_path(root: &Path, relative: &Path) -> io::Result<Managed> {
     let mut parts = relative.components();
     let Some(std::path::Component::Normal(day)) = parts.next() else {
-        return Ok(None);
+        return Ok(Managed::Gone);
     };
     let Some(std::path::Component::Normal(file)) = parts.next() else {
-        return Ok(None);
+        return Ok(Managed::Gone);
     };
-    if parts.next().is_some() || !day.to_string_lossy().as_ref().contains('-') {
-        return Ok(None);
-    }
-    let dir = root.join(day);
-    let path = dir.join(file);
-    if path_has_link_component(root)? {
-        return Ok(None);
-    }
-    let dir_meta = match fs::symlink_metadata(&dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let file_meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if is_link_or_reparse(&dir_meta)
-        || is_link_or_reparse(&file_meta)
-        || !dir_meta.is_dir()
-        || !file_meta.is_file()
+    if parts.next().is_some()
+        || NaiveDate::parse_from_str(&day.to_string_lossy(), "%Y-%m-%d").is_err()
     {
-        return Ok(None);
+        return Ok(Managed::Gone);
     }
-    let date = NaiveDate::parse_from_str(&day.to_string_lossy(), "%Y-%m-%d");
-    if date.is_err() {
-        return Ok(None);
+    let path = root.join(day).join(file);
+    let found = |result: io::Result<PathBuf>| match result {
+        Ok(p) => Ok(Some(p)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let (Some(real_root), Some(real)) = (
+        found(fs::canonicalize(root))?,
+        found(fs::canonicalize(&path))?,
+    ) else {
+        return Ok(Managed::Gone);
+    };
+    if real.strip_prefix(&real_root).ok() != Some(Path::new(day).join(file).as_path())
+        || !fs::metadata(&real)?.is_file()
+    {
+        return Ok(Managed::Outside);
     }
-    Ok(Some(path))
+    Ok(Managed::File(path))
 }
 
-fn path_has_link_component(path: &Path) -> io::Result<bool> {
-    let mut current = PathBuf::new();
-    for component in path.components() {
-        current.push(component.as_os_str());
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if is_link_or_reparse(&metadata) => return Ok(true),
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(true),
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(false)
-}
-
-#[cfg(windows)]
-fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0
-}
-
-#[cfg(not(windows))]
-fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
-    metadata.file_type().is_symlink()
+fn outside_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "照片经链接指向照片目录之外，未删除",
+    )
 }
 
 fn persist_registry(root: &Path, registry: &Registry) -> io::Result<()> {
