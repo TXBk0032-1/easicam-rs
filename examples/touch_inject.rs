@@ -23,36 +23,28 @@
 //! - `rest`: a pen writes while a palm rests on its ink.
 //!
 //! Input goes only where the app's window is: the gesture stops as soon as a
-//! contact would land on anything else.
-//!
-//! Windows refuses to create the synthetic devices (access denied) for a
-//! program started at Low integrity, which is what any exe under a folder
-//! with a Low integrity label runs at; copy it elsewhere then.
+//! contact would land on anything else. It needs to run at medium integrity
+//! (see `synthetic`).
+
+mod synthetic;
 
 use std::f32::consts::TAU;
 use std::thread::sleep;
 use std::time::Duration;
 use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, HORZRES, HORZSIZE, ReleaseDC};
-use windows::Win32::UI::Controls::{
-    CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
-    POINTER_FEEDBACK_DEFAULT, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
-};
+use synthetic::{Device, app_at, in_contact, info};
+use windows::Win32::UI::Controls::{POINTER_TYPE_INFO, POINTER_TYPE_INFO_0};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::Pointer::{
-    InjectSyntheticPointerInput, POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
-    POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_FLAGS, POINTER_INFO,
+    POINTER_FLAG_CANCELED, POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
     POINTER_PEN_INFO, POINTER_TOUCH_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetClassNameW, WindowFromPoint,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, POINTER_INPUT_TYPE,
-    PT_PEN, PT_TOUCH, SM_CXSCREEN, SM_CYSCREEN, TOUCH_MASK_CONTACTAREA, TOUCH_MASK_ORIENTATION,
-    TOUCH_MASK_PRESSURE,
+    GetSystemMetrics, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PT_PEN, PT_TOUCH,
+    SM_CXSCREEN, SM_CYSCREEN, TOUCH_MASK_CONTACTAREA, TOUCH_MASK_ORIENTATION, TOUCH_MASK_PRESSURE,
 };
 
 /// Time between frames: a 125 Hz digitizer.
@@ -83,42 +75,6 @@ struct Pen {
     /// 0..=1 along the way.
     pressure: Box<dyn Fn(f32) -> f32>,
     eraser: bool,
-}
-
-struct Device(HSYNTHETICPOINTERDEVICE);
-impl Device {
-    fn new(kind: POINTER_INPUT_TYPE, contacts: usize) -> Self {
-        let device =
-            unsafe { CreateSyntheticPointerDevice(kind, contacts as u32, POINTER_FEEDBACK_DEFAULT) }
-                .expect("a synthetic pointer device");
-        Self(device)
-    }
-    fn send(&self, frame: &[POINTER_TYPE_INFO]) {
-        unsafe { InjectSyntheticPointerInput(self.0, frame) }.expect("injected input");
-    }
-}
-impl Drop for Device {
-    fn drop(&mut self) {
-        unsafe { DestroySyntheticPointerDevice(self.0) }
-    }
-}
-
-fn info(kind: POINTER_INPUT_TYPE, id: u32, (x, y): (f32, f32), flags: POINTER_FLAGS) -> POINTER_INFO {
-    POINTER_INFO {
-        pointerType: kind,
-        pointerId: id,
-        pointerFlags: flags,
-        ptPixelLocation: POINT {
-            x: x.round() as i32,
-            y: y.round() as i32,
-        },
-        ..Default::default()
-    }
-}
-
-fn in_contact(first: bool) -> POINTER_FLAGS {
-    let moving = if first { POINTER_FLAG_DOWN } else { POINTER_FLAG_UPDATE };
-    moving | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
 }
 
 /// Contact `id` of a touch frame.
@@ -183,16 +139,6 @@ fn pen(p: &Pen, frame: usize) -> Option<POINTER_TYPE_INFO> {
             },
         },
     })
-}
-
-/// Whether the app's window is at `point`.
-fn app_at(point: POINT) -> bool {
-    unsafe {
-        let root = GetAncestor(WindowFromPoint(point), GA_ROOT);
-        let mut name = [0u16; 64];
-        let n = GetClassNameW(root, &mut name).max(0) as usize;
-        String::from_utf16_lossy(&name[..n]) == "EasiCamPresenter"
-    }
 }
 
 fn located(info: &POINTER_TYPE_INFO) -> POINT {
