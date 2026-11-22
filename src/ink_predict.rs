@@ -7,6 +7,12 @@
 //! trusted after four samples and reset after a gap of more than 20 ms. Time is
 //! the device's own sample time in milliseconds, never the arrival time: mouse
 //! and pointer history deliver several samples at once.
+//!
+//! When the pen stops or slows sharply, the filter's acceleration swings the
+//! guess back over the ink and then on past where the pen is: wrong ink for a
+//! few samples. So the pen's last move bounds the guess: it goes no further
+//! than that move would at the same pace (with some room to speed up), and
+//! nowhere well off its way; a pen that stopped has none.
 
 /// One axis: state (position, velocity, acceleration) in px, px/ms, px/ms².
 #[derive(Clone, Debug)]
@@ -70,11 +76,20 @@ impl Axis {
 const STABLE: u32 = 4;
 /// A longer gap starts a new trajectory (InputPredictor kMaxTimeDelta).
 const MAX_GAP_MS: f64 = 20.0;
+/// The guess goes at most this much faster than the pen's last move ...
+const SPEEDUP: f32 = 1.5;
+/// ... and no more than 60 degrees off its way (the cosine). Curves turn far
+/// less from one sample to the next.
+const OFF_WAY: f32 = 0.5;
+/// A guess shorter than this (pixels) is none.
+const SHORTEST: f32 = 0.5;
 
 #[derive(Clone, Debug, Default)]
 pub struct Predictor {
     axes: Option<(Axis, Axis)>,
+    /// The last sample, and the one before it in the same trajectory.
     last: Option<(f64, f32, f32)>,
+    before: Option<(f64, f32, f32)>,
     samples: u32,
 }
 
@@ -103,14 +118,16 @@ impl Predictor {
             }
             _ => self.axes = Some((Axis::new(x as f64), Axis::new(y as f64))),
         }
+        self.before = self.last;
         self.last = Some((t_ms, x, y));
         self.samples += 1;
     }
 
     /// Where the tip will be `ahead_ms` after the last sample, at most `max_px`
-    /// from it. None until the filter is stable.
+    /// from it. None until the filter is stable, nor when the pen's last move
+    /// says it turned or stopped.
     pub fn predict(&self, ahead_ms: f64, max_px: f32) -> Option<(f32, f32)> {
-        let ((ax, ay), (_, lx, ly)) = (self.axes.as_ref()?, self.last?);
+        let ((ax, ay), (lt, lx, ly)) = (self.axes.as_ref()?, self.last?);
         if self.samples < STABLE {
             return None;
         }
@@ -120,7 +137,19 @@ impl Predictor {
         if !len.is_finite() {
             return None;
         }
-        let k = if len > max_px { max_px / len } else { 1.0 };
+        let mut limit = max_px;
+        if let Some((bt, bx, by)) = self.before {
+            let (mx, my) = (lx - bx, ly - by);
+            let moved = (mx * mx + my * my).sqrt();
+            if dx * mx + dy * my < OFF_WAY * len * moved {
+                return None;
+            }
+            limit = limit.min(moved * (ahead_ms / (lt - bt)) as f32 * SPEEDUP);
+        }
+        if len.min(limit) < SHORTEST {
+            return None;
+        }
+        let k = if len > limit { limit / len } else { 1.0 };
         Some((lx + dx * k, ly + dy * k))
     }
 
@@ -221,6 +250,55 @@ mod tests {
         let before = p.last_time();
         p.push(400.0, 9.0, 9.0);
         assert_eq!(p.last_time(), before);
+    }
+
+    #[test]
+    fn a_turn_or_a_stop_drops_the_guess_at_once() {
+        // 1250 px/s to the right, a sample every 8 ms.
+        let mut p = Predictor::default();
+        for i in 0..=30 {
+            p.push(i as f64 * 8.0, i as f32 * 10.0, 0.0);
+        }
+        let (x, y) = p.predict(12.0, 18.0).unwrap();
+        assert!(x > 314.0 && y.abs() < 0.1, "runs on ahead: {x}");
+        // Staying put: no guess, sample after sample (the filter alone guesses
+        // back, then on past where the pen is).
+        let mut q = p.clone();
+        for k in 0..4 {
+            q.push(248.0 + 8.0 * k as f64, 300.0, 0.0);
+            assert_eq!(q.predict(12.0, 18.0), None, "still, sample {k}");
+        }
+        // Turning back or down, the guess goes the new way at once.
+        for (x, y) in [(290.0, 0.0), (300.0, 10.0)] {
+            let mut q = p.clone();
+            q.push(248.0, x, y);
+            let (gx, gy) = q.predict(12.0, 18.0).unwrap();
+            assert!(
+                gx <= 300.0 && (gy - y) * y >= 0.0,
+                "to ({x}, {y}): ({gx}, {gy})"
+            );
+        }
+        // Slowing down to 2 px a sample: the guess goes at most 1.5 times that
+        // pace, where the filter runs on further.
+        let mut q = p.clone();
+        for k in 1..=3 {
+            let x = 300.0 + 2.0 * k as f32;
+            q.push(240.0 + 8.0 * k as f64, x, 0.0);
+            let guess = q.predict(12.0, 18.0);
+            assert!(
+                guess.is_none_or(|(g, _)| g <= x + 2.0 * 1.5 * 1.5 + 1e-3),
+                "{guess:?}"
+            );
+        }
+        // A curve keeps its guess.
+        let mut c = Predictor::default();
+        for i in 0..40 {
+            let (x, y) = circle(i as f64 * 8.0);
+            c.push(i as f64 * 8.0, x, y);
+            if i >= STABLE as usize {
+                assert!(c.predict(12.0, 18.0).is_some(), "sample {i}");
+            }
+        }
     }
 
     /// Table for tuning: cargo test --release --lib ink_predict -- --ignored --nocapture
