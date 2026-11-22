@@ -133,7 +133,6 @@ use crate::session::{MAX_ZOOM, MIN_ZOOM};
 /// into a gesture contact and its ink dropped, but the palm became an
 /// eraser, so no gesture was started and the finger did nothing more.
 #[test]
-#[ignore = "缺陷 F-14：笔模式下手指刚开始书写时旁边落下手掌，手指的笔迹被丢弃且之后既不书写也不平移"]
 fn random_contacts_keep_strokes_and_gestures_in_step() {
     for seed in seeds(iterations(3000)) {
         let mut rng = Rng::new(seed);
@@ -259,4 +258,55 @@ fn zoom_about_keeps_the_point_under_the_fingers() {
             );
         }
     }
+}
+
+/// A palm landing beside a finger that has just started writing erases,
+/// and the finger keeps writing its stroke.
+#[test]
+fn a_palm_beside_a_writing_finger_leaves_it_writing() {
+    let mut s = Session::new();
+    let region = Region {
+        id: s.current().id,
+        rect: Rect::new(0.0, 0.0, 1000.0, 500.0),
+        image: (1000.0, 500.0),
+    };
+    let pen = Settings {
+        tool: Tool::Pen,
+        color: 0xFF00_0000,
+        width: 4.0,
+        eraser: (40.0, 60.0),
+        palm_boost: 1.0,
+        dip: 1.0,
+        palm: Some((48.0, 52.0)),
+    };
+    let at = |x: f32, time: f64, contact: Option<(f32, f32)>| Sample {
+        point: Point { x, y: 100.0 },
+        time,
+        contact,
+        ..Default::default()
+    };
+    let mut t = Touches::default();
+    t.down(
+        &mut s,
+        &pen,
+        region,
+        1,
+        Device::Touch,
+        at(100.0, 0.0, Some((8.0, 8.0))),
+    );
+    t.moved(&mut s, &pen, 1, at(105.0, 10.0, Some((8.0, 8.0))));
+    t.down(
+        &mut s,
+        &pen,
+        region,
+        2,
+        Device::Touch,
+        at(600.0, 40.0, Some((120.0, 140.0))),
+    );
+    assert_eq!(t.role(1), Some(Role::Ink));
+    assert!(matches!(t.role(2), Some(Role::Erase(_))));
+    t.moved(&mut s, &pen, 1, at(130.0, 60.0, Some((8.0, 8.0))));
+    t.up(&mut s, 1, false);
+    assert_eq!(s.current().strokes.len(), 1);
+    assert_eq!(s.current().strokes[0].points.len(), 3);
 }

@@ -243,6 +243,9 @@ impl Touches {
             (Tool::Pen, Device::Pen) if s.eraser => Role::Erase(settings.eraser),
             (Tool::Pen, Device::Touch) if pen_writing => Role::Resting,
             (Tool::Pen, Device::Touch) if self.gestures.contains_key(&picture) => Role::Gesture,
+            // A palm erases (below) and starts no gesture, so the fingers
+            // writing beside it go on writing.
+            (Tool::Pen, Device::Touch) if palm(settings, s.contact).is_some() => Role::Ink,
             (Tool::Pen, Device::Touch) => {
                 // A finger landing with another that has not written yet
                 // starts a gesture with it, and with the other fingers that
