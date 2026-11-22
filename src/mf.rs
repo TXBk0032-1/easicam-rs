@@ -254,12 +254,24 @@ impl Camera {
 
     /// Block for the next sample and copy it into `out` (length [`Self::frame_len`]).
     pub fn read(&self, out: &mut [u8]) -> Read {
+        self.read_stamped(out, &mut 0)
+    }
+
+    /// [`Self::read`], also giving the sample's timestamp (100 ns units).
+    pub fn read_stamped(&self, out: &mut [u8], stamp: &mut i64) -> Read {
         unsafe {
             let mut flags = 0u32;
             let mut sample = None;
             if self
                 .reader
-                .ReadSample(STREAM, 0, None, Some(&mut flags), None, Some(&mut sample))
+                .ReadSample(
+                    STREAM,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(stamp),
+                    Some(&mut sample),
+                )
                 .map_err(|error| crate::diagnostic!("ReadSample failed: {error}"))
                 .is_err()
             {
