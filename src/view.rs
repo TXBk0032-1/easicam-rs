@@ -68,9 +68,9 @@ const UI_TIMER: usize = 1;
 const TOAST_TIMER: usize = 2;
 const PANEL_TIMER: usize = 3;
 /// One repaint after a predicted pen tip goes stale, so an overshoot never stays.
-const TIP_TIMER: usize = 4;
 /// Pen prediction (see `ink_predict`): 12 ms past the last sample, at most
-/// 12 DIP, and none once no sample has come for 12 ms (the pen stopped).
+/// 12 DIP, and none once no sample has come for 12 ms (the pen stopped);
+/// while a guess shows, every frame is drawn to check.
 const PREDICT_AHEAD_MS: f64 = 12.0;
 const PREDICT_STALE: Duration = Duration::from_millis(12);
 const PREDICT_MAX: f32 = 12.0;
@@ -374,6 +374,8 @@ struct Ui {
     screen_width: f32,
     /// How many times a second the screen showing the window refreshes.
     refresh_hz: Option<f32>,
+    /// The last frame showed a guess of where a pen tip is going.
+    guessing: bool,
     /// How long a frame takes to draw, from its input to its present, as the
     /// longest of late (fading).
     frame_cost: Duration,
@@ -491,6 +493,7 @@ fn ui_main(
             palm: None,
             screen_width: 1920.0,
             refresh_hz: None,
+            guessing: false,
             frame_cost: FRAME_COST,
             upload: false,
             dirty: false,
@@ -780,6 +783,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = EndPaint(hwnd, &ps);
                 with_ui(|ui| {
                     ui.drawn(started.elapsed());
+                    // A guess of the pen tip goes once the pen is still: look
+                    // again next frame.
+                    if ui.guessing {
+                        ui.invalidate(hwnd);
+                    }
                 });
                 LRESULT(0)
             }
@@ -896,9 +904,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         ui.invalidate(hwnd);
                     } else if wp.0 == PANEL_TIMER {
                         ui.panel_animation_tick(hwnd);
-                    } else if wp.0 == TIP_TIMER {
-                        let _ = KillTimer(Some(hwnd), TIP_TIMER);
-                        ui.invalidate(hwnd);
                     } else {
                         ui.tick(hwnd);
                     }
@@ -1941,21 +1946,12 @@ impl Ui {
         self.invalidate(hwnd);
     }
     fn present(&mut self, hwnd: HWND, upload: bool) {
+        self.guessing = false;
         if !self.visible {
             return;
         }
         let max = PREDICT_MAX * self.model.metrics.radius / crate::theme::Metrics::BASE.radius;
         let tips = self.touches.tips(PREDICT_AHEAD_MS, PREDICT_STALE, max);
-        if !tips.is_empty() {
-            unsafe {
-                SetTimer(
-                    Some(hwnd),
-                    TIP_TIMER,
-                    PREDICT_STALE.as_millis() as u32 + 5,
-                    None,
-                );
-            }
-        }
         let Renderer::D2d(r) = &mut self.renderer else {
             self.invalidate(hwnd);
             return;
@@ -1983,6 +1979,8 @@ impl Ui {
             crate::diagnostic!("render failed: {e}");
             self.renderer = Renderer::Gdi;
             self.invalidate(hwnd);
+        } else {
+            self.guessing = !tips.is_empty();
         }
     }
     /// Wait until the swap chain takes a frame without queueing it, and say
