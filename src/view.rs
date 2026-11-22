@@ -1994,20 +1994,20 @@ impl Ui {
         let erasers = self.touches.erasers();
         if let Err(e) = unsafe {
             r.scene(
-                self.current.as_ref(),
-                upload,
-                &self.images,
-                &self.thumbnails,
-                &self.session,
-                &self.model,
-                self.drag,
-                self.dragging.map(|(_, point)| point),
-                self.countdown,
-                Contacts {
+                Shown {
+                    live: self.current.as_ref(),
+                    images: &self.images,
+                    thumbnails: &self.thumbnails,
+                    session: &self.session,
+                    model: &self.model,
+                    drag: self.drag,
+                    drag_point: self.dragging.map(|(_, point)| point),
+                    countdown: self.countdown,
                     tips: &tips,
                     moving: &moving,
                     erasers: &erasers,
                 },
+                upload,
             )
         } {
             crate::diagnostic!("render failed: {e}");
@@ -2131,7 +2131,8 @@ fn dist(a: Point, b: Point) -> f32 {
     ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
 }
 enum Renderer {
-    D2d(D2d),
+    /// Boxed: far bigger than the GDI fallback.
+    D2d(Box<D2d>),
     Gdi,
 }
 impl Renderer {
@@ -2150,7 +2151,7 @@ impl Renderer {
             };
             for &(driver, name) in drivers {
                 if let Ok(d) = unsafe { D2d::new(hwnd, driver, name) } {
-                    return Self::D2d(d);
+                    return Self::D2d(Box::new(d));
                 }
             }
         }
@@ -2349,24 +2350,21 @@ impl D2d {
             Ok(b)
         }
     }
-    unsafe fn scene(
-        &mut self,
-        live: Option<&Frame>,
-        upload: bool,
-        images: &BTreeMap<u64, Frame>,
-        thumbnails: &BTreeMap<u64, Frame>,
-        session: &Session,
-        model: &Model,
-        drag: Option<(u64, Area, bool)>,
-        drag_point: Option<Point>,
-        countdown: Option<(Instant, u8)>,
-        contacts: Contacts,
-    ) -> Result<()> {
-        let Contacts {
+    /// Draw `shown`; `upload` the live frame first when it is new.
+    unsafe fn scene(&mut self, shown: Shown, upload: bool) -> Result<()> {
+        let Shown {
+            live,
+            images,
+            thumbnails,
+            session,
+            model,
+            drag,
+            drag_point,
+            countdown,
             tips,
             moving,
             erasers,
-        } = contacts;
+        } = shown;
         unsafe {
             if let Some(f) = live {
                 if !matches!(&self.bitmap,Some((_,w,h))if *w==f.width&&*h==f.height) {
@@ -2872,9 +2870,18 @@ impl<'a> InkView<'a> {
     }
 }
 
-/// The predicted tip of the stroke `pointer` draws.
-/// What the contacts on the pictures show besides their ink.
-struct Contacts<'a> {
+/// Everything a frame shows.
+struct Shown<'a> {
+    /// The live camera frame, if any.
+    live: Option<&'a Frame>,
+    images: &'a BTreeMap<u64, Frame>,
+    thumbnails: &'a BTreeMap<u64, Frame>,
+    session: &'a Session,
+    model: &'a Model,
+    /// A thumbnail being dragged, and where to.
+    drag: Option<(u64, Area, bool)>,
+    drag_point: Option<Point>,
+    countdown: Option<(Instant, u8)>,
     /// Where each pen tip writing will be (see `ink_predict`).
     tips: &'a [(u32, Point)],
     /// The pictures a gesture is moving.
@@ -2913,6 +2920,7 @@ fn draw_erasers(c: &mut dyn Canvas, erasers: &[(Point, (f32, f32))]) {
     }
 }
 
+/// The predicted tip of the stroke `pointer` draws.
 fn tip_of(tips: &[(u32, Point)], pointer: u32) -> Option<Point> {
     tips.iter().find(|(p, _)| *p == pointer).map(|(_, t)| *t)
 }
