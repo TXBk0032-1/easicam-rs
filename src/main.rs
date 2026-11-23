@@ -5,8 +5,9 @@
 //! - `easicam status`    probe the resident process
 //! - `easicam release`   ask the resident process to release the camera
 //! - `easicam quit`      ask the resident process to exit
-//! - `easicam probe [WxH]` list cameras, then stream the presenter for 10 s from a cold
-//!   start: frame rate, brightness over time and how far frames fall behind
+//! - `easicam probe [WxH] [--native]` list cameras, then stream the presenter for 10 s from a cold
+//!   start: frame rate, brightness over time and how far frames fall behind; with
+//!   `--native`, only the device's own rate, without decoding
 //!
 //! The resident process drives the real presenter window and Media Foundation capture
 //! ([`easicam::platform::LivePlatform`]).
@@ -64,7 +65,7 @@ mod win {
     /// then ten seconds of the format the app would stream (or `size`, as `WxH`)
     /// from a cold start: frame rate, mean brightness and how far frames fall
     /// behind, to see how fast auto exposure settles. Frames are not kept.
-    fn probe(size: Option<&str>) -> windows::core::Result<String> {
+    fn probe(size: Option<&str>, native: bool) -> windows::core::Result<String> {
         use easicam::mf::{self, Camera, MfThread, Read};
         use std::time::{Duration, Instant};
         let bad_size = || {
@@ -107,6 +108,25 @@ mod win {
             "settings: resolution {:?}, prefer high frame rate {}",
             settings.resolution, settings.prefer_high_frame_rate
         );
+        if native {
+            let run = mf::probe_native(
+                &dev,
+                resolution,
+                settings.prefer_high_frame_rate,
+                Duration::from_secs(10),
+            )?;
+            let fps = run.frames.saturating_sub(1) as f64 / run.span.as_secs_f64().max(1e-9);
+            return Ok(format!(
+                "native {:?} {}x{} @ {}/{}: {} frames, {fps:.1} fps, {:.0} KiB per frame, undecoded",
+                run.format.subtype,
+                run.format.width,
+                run.format.height,
+                run.format.fps_num,
+                run.format.fps_den,
+                run.frames,
+                run.bytes as f64 / run.frames.max(1) as f64 / 1024.0
+            ));
+        }
         let t0 = Instant::now();
         let cam = Camera::open(&dev, resolution, settings.prefer_high_frame_rate)?;
         println!(
@@ -137,8 +157,12 @@ mod win {
         let mut next_row = ROW;
         println!("   time  fps  luma  behind");
         let t1 = Instant::now();
+        let mut read_time = Duration::ZERO;
         while t1.elapsed() < RUN {
-            match cam.read_stamped(&mut buf, &mut stamp) {
+            let read_started = Instant::now();
+            let read = cam.read_stamped(&mut buf, &mut stamp);
+            read_time += read_started.elapsed();
+            match read {
                 Read::Frame => {
                     let at = t1.elapsed();
                     frames += 1;
@@ -184,6 +208,14 @@ mod win {
             .iter()
             .rposition(|s| (s.1 - fin).abs() > 3.0)
             .map_or(seen[0].0, |i| seen.get(i + 1).map_or(end, |s| s.0));
+        // ReadSample blocks for the device and decodes; the copy converts to BGRA.
+        let per_frame = |d: Duration| d.as_secs_f64() * 1000.0 / frames as f64;
+        let convert = cam.convert_time.get();
+        println!(
+            "per frame: {:.1} ms in read, of which {:.1} ms copying and converting to BGRA",
+            per_frame(read_time),
+            per_frame(convert)
+        );
         Ok(format!(
             "first frame {t_first:?}, {fps:.1} fps, {empty} empty reads, final luma {fin:.1}, settled at {settled:.2}s"
         ))
@@ -256,8 +288,12 @@ mod win {
                 .map(|sent| if sent { "released" } else { "not running" }.to_string()),
             Some("quit") => send_to_resident(Command::Quit)
                 .map(|sent| if sent { "quit sent" } else { "not running" }.to_string()),
-            Some("probe") => probe(std::env::args().nth(2).as_deref())
-                .map_err(|e| io::Error::other(e.to_string())),
+            Some("probe") => {
+                let rest: Vec<String> = std::env::args().skip(2).collect();
+                let native = rest.iter().any(|a| a == "--native");
+                let size = rest.iter().find(|a| !a.starts_with("--"));
+                probe(size.map(String::as_str), native).map_err(|e| io::Error::other(e.to_string()))
+            }
             _ => {
                 eprintln!("usage: easicam <resident|show|status|release|quit|probe>");
                 return ExitCode::from(2);

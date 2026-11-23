@@ -143,6 +143,79 @@ pub struct Camera {
 
 const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
+/// What [`probe_native`] saw.
+pub struct NativeRun {
+    pub format: Format,
+    pub frames: u32,
+    pub bytes: u64,
+    /// From the first sample to the last.
+    pub span: std::time::Duration,
+}
+
+/// Diagnostics: stream the format [`Camera::open`] would choose for `run`, as the
+/// device sends it (compressed, never decoded), with the same start-of-preview
+/// controls, to tell the device's own frame rate from the decoder's.
+pub fn probe_native(
+    dev: &VideoDevice,
+    resolution: Option<(u32, u32)>,
+    prefer_high_frame_rate: bool,
+    run: std::time::Duration,
+) -> Result<NativeRun> {
+    unsafe {
+        let source: IMFMediaSource = dev.activate.ActivateObject()?;
+        let result = (|| {
+            let attrs = {
+                let mut a = None;
+                MFCreateAttributes(&mut a, 1)?;
+                a.unwrap()
+            };
+            // No decoder: samples stay as the device sent them.
+            attrs.SetUINT32(&MF_READWRITE_DISABLE_CONVERTERS, 1)?;
+            let reader = MFCreateSourceReaderFromMediaSource(&source, &attrs)?;
+            let natives = native_types(&reader)?;
+            let formats: Vec<Format> = natives.iter().map(|(f, _)| *f).collect();
+            let high = camera::high_frame_rate_for(&dev.link, prefer_high_frame_rate);
+            let Some(i) = camera::choose_format_with_settings(&formats, resolution, high) else {
+                return Err(MF_E_INVALIDMEDIATYPE.into());
+            };
+            let (format, native_type) = &natives[i];
+            reader.SetCurrentMediaType(STREAM, None, native_type)?;
+            device_control::start_preview(&source);
+            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+            reader.SetStreamSelection(STREAM, true)?;
+            let (mut frames, mut bytes) = (0u32, 0u64);
+            let mut first = None;
+            let mut last = std::time::Instant::now();
+            let started = std::time::Instant::now();
+            while started.elapsed() < run {
+                let mut flags = 0u32;
+                let mut sample = None;
+                reader.ReadSample(STREAM, 0, None, Some(&mut flags), None, Some(&mut sample))?;
+                if flags as i32 & (MF_SOURCE_READERF_ERROR.0 | MF_SOURCE_READERF_ENDOFSTREAM.0) != 0
+                {
+                    break;
+                }
+                let Some(sample) = sample else {
+                    continue;
+                };
+                last = std::time::Instant::now();
+                first.get_or_insert(last);
+                frames += 1;
+                bytes += sample.GetTotalLength()? as u64;
+            }
+            Ok(NativeRun {
+                format: *format,
+                frames,
+                bytes,
+                span: first.map_or_default(|f| last - f),
+            })
+        })();
+        drop(source);
+        let _ = dev.activate.ShutdownObject();
+        result
+    }
+}
+
 impl Camera {
     pub fn open(
         dev: &VideoDevice,
