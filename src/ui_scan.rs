@@ -313,16 +313,18 @@ impl Model {
 
 /// The band behind the tips: clear at both ends, dark in the middle.
 fn draw_band(c: &mut dyn Canvas, band: Rect) {
-    const STRIPS: usize = 48;
-    let w = band.w / STRIPS as f32;
+    const STRIPS: usize = 96;
+    // Whole pixels apart, so that neighbouring strips neither overlap nor
+    // leave a seam.
+    let edge = |i: usize| (band.x + band.w * i as f32 / STRIPS as f32).round();
     for i in 0..STRIPS {
         let t = (i as f32 + 0.5) / STRIPS as f32;
         let a = (BAND_DARK as f32 * (1.0 - (2.0 * t - 1.0).abs())).round() as u32;
-        c.fill_round_rect(
-            Rect::new(band.x + i as f32 * w, band.y, w + 0.5, band.h),
-            0.0,
-            Color(a << 24),
-        );
+        let (x0, x1) = (edge(i), edge(i + 1));
+        if x1 > x0 {
+            let r = Rect::new(x0, band.y.round(), x1 - x0, band.h.round());
+            c.fill_round_rect(r, 0.0, Color(a << 24));
+        }
     }
 }
 
