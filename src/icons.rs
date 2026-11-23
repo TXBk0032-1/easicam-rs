@@ -43,6 +43,8 @@ pub enum Icon {
     MediaVolume,
     /// Image.PlayVideo: the play button over a video that is not playing.
     PlayVideo,
+    /// 自动扫描 (Geometry.ImageEnhance).
+    Scan,
     /// Drawn by an extension: `(canvas, box, colour, stroke width)`.
     Custom(fn(&mut dyn Canvas, Rect, Color, f32)),
 }
@@ -81,6 +83,7 @@ impl Icon {
             Icon::MediaPause => &media::MEDIA_PAUSE,
             Icon::MediaVolume => &media::MEDIA_VOLUME,
             Icon::PlayVideo => &media::PLAY_VIDEO,
+            Icon::Scan => &seewo::IMAGE_ENHANCE,
             Icon::Custom(f) => return f(c, r, color, stroke),
         };
         let scale = (r.w / vector.width).min(r.h / vector.height);
@@ -104,7 +107,7 @@ mod tests {
     use super::*;
     use crate::canvas::Recorder;
 
-    const ALL: [Icon; 27] = [
+    const ALL: [Icon; 28] = [
         Icon::Menu,
         Icon::Minimize,
         Icon::Move,
@@ -132,6 +135,7 @@ mod tests {
         Icon::MediaPause,
         Icon::MediaVolume,
         Icon::PlayVideo,
+        Icon::Scan,
     ];
 
     #[test]

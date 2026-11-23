@@ -116,6 +116,7 @@
 - **以本程序为主**：停用守护进程自启（改的是用户机器的启动项，须由用户决定），白板的“展台”请求改由本程序响应；原版可手动打开，本程序发现原版进程后自动释放摄像头。
 - **以原版为主**：保留守护进程，本程序不再响应 Key3，并在发现原版进程时自动释放摄像头。
 
+<<<<<<< HEAD
 ## 9. 导入视频与播放
 
 来源：`EasiCamera.UI.dll`（`ImportExplorer`、`FileFilterExtension`、`MediaEditor`、`MainWindow`、`ContrastViewControl`、`SlideManagerView`）、`EasiCamera.Business.dll`（`SlideHelper.InsertVideoSlide`、`CreateSlideItem`）、`EasiCamera.Control.dll`（`Video`）、`EasiCamera.Util.dll`（`FileUtil`）、`Cvte.MediaUtility.exe`（`MediaUtil`、`VideoCaptureByD3D`）、`Cvte.EasiUI.dll`（`TimeFormatConverter`）。BAML 用 `work/ui-reference/decompile-baml.ps1` 反编译到 `work/reference-4419/video-xaml/`；程序集反编译在 `work/reference-4419/control-project`、`ui-project`、`cvte-windows-media`、`cvte-mediautility`。`MfxPlayer.dll`/`MfxPlayerNative.dll` 只用于无线展台的 RTSP 画面，与导入视频无关。
@@ -161,3 +162,103 @@
 
 - 保存（导出）：复制视频原文件，不另存批注图。
 - 发送到希沃白板：与照片一样把原文件路径作为 InsertPicture 消息发出（原版未区分视频）。
+=======
+## 10. 自动扫描（纸张识别与透视矫正）
+
+日期：2026-11-23。新增反编译输出：`work/reference-4419/util`（EasiCamera.Util）、`hexin-remoting`、`imagerectification`、`documentperception`、`ui-project`（UI 按类拆分及 BAML）、`ui-xaml`（`EnhanceModesDialog`、`EnhanceImageResultView` 的 XAML）、`exe-baml`（`Style.EasiCameraIwbDialog`）、`images`（模式按钮图片）。
+
+| 文件 | SHA256 |
+|---|---|
+| EasiCamera.exe | 36492FEEC7AB9A3E14E6AD27B4406F23B1C6E98035B1A9C8E2E265F5815E0FBF |
+| EasiCamera.Util.dll | 9E12FD0A55877AAC4EEB32B3DF07B8615A345D1417005393BDEC3397075C83ED |
+| libda_cropper.dll | 13A3221012839FE6355C1B356C0D98AC05C15F9123FDAA02181E0E7EFB4304B4 |
+| models/dexined_mbv4-100-tf265.tflite | B2C76296F20F6DB1EF751955EE81168A51F0D7DB0BE401C8BB3B08C93EF583F3 |
+| HexinRemoting.exe | 298DEB477AA80C14FF45828CD34B673681395CEEE61C349C96BB23155A2C7728 |
+| Hexin/libHexinPaper.dll | C68F1B5E384F0520D2C6C3BE8F0D374E628A169AE19A857D986E17A527EFDEDC |
+
+### 与“纸张”有关的四个功能
+
+| 功能 | 入口 | 做什么 | 结论 |
+|---|---|---|---|
+| 自动扫描（`ImageEnhance`） | 工具条“自动扫描”，排序 101 | 实时画面里找纸张四边形，静止后透视矫正并增强，存入图库 | **即本次的纸张识别／矩形扫描** |
+| 梯形校正（`TrapezoidCalibrateService`） | 设置里“展台梯形校正”，仅 SC07E／SC07F／SC13 | 按出厂标定表 `GEOMETRY_RECTIFY_TABLE.dat` 由 `TrapezoidAdjustFilter(2)`、`librectification.dll`（`ImageRectificationRemoting.exe`，OpenCL）对整幅画面做几何校正 | 机型专用、与纸张无关，第一版已排除 |
+| AI 识别、作文／口算批改 | 工具条 AI 识别、扫一扫 | 用同一检测库找纸张后裁剪，再上传云端 | 依赖登录和云服务，排除 |
+| AI 推荐（`Esp.DocumentPerception`） | 工具条 AI 推荐 | 经命名管道驱动外部 `EasiScreenPerception.exe` | 云端，排除 |
+
+### 入口与模式选择
+
+- `UI.ImageEnhanceDisplayToolBarItem`：键名 `ImageEnhance`，文字 `Lang.DisplayToolBar.ImageEnhance` =“自动扫描”，图标 `Geometry.ImageEnhance`，排序 101（倒计时拍照 92 与展台灯 121 之间），只在 `FunctionModule.MainWindow` 出现。
+- 可见性：`SeewoCameraButtonVisibilityConverter`，当前摄像头为 SC03／SC05／SC07／SC03C／SC06／SC07E／SC07F／SC13 才显示。
+- 不在直播页（`SlideToButtonDisabledConverter`：当前页序号 ≥ 1，即正在看照片）时按钮置灰，点击提示 `Lang.Info.EnhanceImageReturnToCamera` =“返回直播画面即可使用”，并让侧栏选中项可见。
+- 点击打开 `EnhanceModesDialog`：640×440、背景 `#F0F0F0`、圆角 4、模态、48 px 标题栏只有关闭按钮（60×48，× 线宽 3，`#808080`，悬停 `#CC5252`）。正文：20 px `#666666`“选择以下模式，我们将会自动为您扫描文件”（上 12 下 24），下面两个 192×240 图片按钮（外边距 24，按钮文字白色 20 px，距底 14）：
+  - 左“彩色模式”（`Image.PhotoMode`）→ `EnhanceImageType.ColorPhoto`；
+  - 右“文本模式”（`Image.PaperMode`）→ `EnhanceImageType.PrintPaper`。
+- 切换摄像头或切换简约／全功能模式时关闭对话框。选定后：`SizeUniform`（适应画面）、`EnterImageEnhance`、状态 `PrepareSearch`。
+
+### 进入与退出
+
+- `ImageDiscernViewModel.EnterImageEnhance`：解冻画面，功能模块切到 `ImageEnhance`，隐藏当前页笔迹，关键点初始化为画面四周内缩 15% 的矩形，启动服务。
+- 工具条按功能模块过滤：`ImageEnhance` 下只剩右侧“展开／收起、对比教学、保存、插入课件”，且右侧容器与侧栏整体禁用；左侧菜单、最小化和中间的选择、批注、橡皮、撤销、拍照等全部隐藏。实体键拍照（`CanCaptureImage`）在扫描中无效。
+- 每个提示层底部居中有“退出扫描”（`EnhanceToolbar`：144×60，20 px，`#CCF8F8F8` 底、圆角 4，距底 6；窗口宽 ≥ 3000 时放大 1.5 倍）。退出：功能模块回到主窗口，停止服务，恢复笔迹、模式和直播画面，移除提示层与结果图，再适应画面。切换摄像头、切换简约／全功能模式时同样退出。
+
+### 状态机（`ImageEnhanceService`、`ImageEnhanceProcessor`、`EnhanceWorker`）
+
+参数：`DetectInterval = 200` ms，`DetectTolerance = 80` px，超时定时器 10 000 ms，完成后等 2500 ms 进入 `Rescan`，`Rescan` 倒计时 5 s。
+
+1. `Start(types)`：状态 `PrepareSearch`；新建工作循环。
+2. 循环每 200 ms 一次：`CurrentSnap`（摄像头原始方向，不含旋转镜像）存为临时 `SnapImage.jpg`，调用检测。
+   - 检测到点：与上一次结果比较——两组都恰为 4 点时，取各自 `Rect(p[0], p[3]).Center()`（左上与左下两点的中点），像素距离 ≤ 80 视为静止；静止即进入增强，否则为“跟踪”：首次跟踪时启动 10 s 定时器，状态 `Search`。无论是否静止，都把这组点设为显示的关键点并记作“上一次”。
+   - 未检测到：若上一轮已静止，状态 `FirstError`；静止标记清零。
+   - 所以纸张须在相隔约 200 ms 的两次检测中位置基本不变（左边中点移动 ≤ 80 px）才开始扫描。
+3. 增强：状态 `Enhance`，界面隐藏实时画面、显示被增强的那一帧（冻结）。按模式调用 `HexinSdk.EnhancePhoto`／`EnhancePaper`（四点 + 原图 → `EnhancePhotoImage.jpg`／`EnhancePaperImage.jpg`）。成功：停 10 s 定时器，结果列表选第一项，状态 `FinishEnhance`，本轮循环结束；失败：继续检测。
+4. `FinishEnhance`：在直播页上显示结果图（随画面旋转角度），打开侧栏，把结果按 `ImageRotateFlipType`（直播旋转与镜像）另存为 `CurrentPhotoSaveFolder\{guid}.jpg`，以 `ImageOriginalSource.Enhance` 插入图库（与普通拍照一样有插入动画，不跳转）。
+5. 结束 2500 ms 后状态 `Rescan`：显示 5 s 倒计时，结束后 `Start` 进入下一轮。即连续扫描，直到点“退出扫描”。
+6. 10 s 定时器到点仍未完成：状态 `SecondError`（之后不再改变状态），停止循环；“重新扫描”按钮重新适应画面并 `Start`。
+7. 状态写入只在新旧不同、且当前不是 `SecondError`、循环未取消时生效。
+
+### 提示层（`DisplayToolbar.GetTipsAdorner`）
+
+所有文字白色；状态切换时移除旧提示层、加新提示层。
+
+| 状态 | 画面 | 文案 |
+|---|---|---|
+| `PrepareSearch` | 画面中央 37.5%×80% 的区域，填充 `#4E0096E0`，外加渐变边框 | 48 px“文档平放在此区域”，其下 40 px 处 36 px“清理背景，避免遮挡”，均居中 |
+| `Search` | 720×300 横向渐变带（两端透明、中间 `#B3000000`）居中；放大镜图 94×94 沿半径 44.5 的圆每 2 s 绕一圈 | 底部 48 px“正在搜索文档”（距带底 51） |
+| `Enhance` | 同渐变带；120×120 进度环 0.8 s 走满 | 底部“正在扫描，请勿移动” |
+| `FinishEnhance` | 同渐变带；120×120 白色圆环（线宽 6）与对勾 60×44，对勾 0.7 s 内从上 110 移到 89，结束后渐变带隐藏 | “扫描完成！” |
+| `FirstError` | 同渐变带 | 距带顶 63“保持文档完整的在区域内”，距带顶 169 处 36 px“清理背景，避免遮挡” |
+| `SecondError` | 同渐变带；底部按钮“重新扫描”在“退出扫描”左边 | 距带顶 93“纸张检测有误”，距带顶 169 处 36 px“清理背景，避免遮挡” |
+| `Rescan` | 同 `PrepareSearch` 的蓝色区域 | 128 px 倒计时 5→1，下方 39 处 48 px“准备进入下次扫描” |
+
+- `Search` 与 `Enhance` 时另画检测到的四边形：填充 `#4E0096E0`，描边 `#0096E0`，线宽 6 / 画布缩放，点为摄像头原图像素坐标，随画面变换。
+
+### 检测与矫正库
+
+- 检测：`EasiCamera.Util.WindowCropperWrapper` → `libda_cropper.dll`（MinGW 编译，内含 OpenCV 与 TFLite 调用）。
+  - `init(modelPath, threadNum, useGpu)`：模型 `models\dexined_mbv4-100-tf265.tflite`，线程数 = 处理器数 ≥ 8 时取一半，否则 2，`useGpu = false`。
+  - `detect(inputImagePath, outPoints, nPoints = 100) → int`：读入图片文件，输出整型像素坐标点 `DaPoint{int X, Y}`，返回点数；≤ 0 表示没找到。业务代码只在恰为 4 点时做静止比较，点序与初始关键点一致（左上、右上、右下、左下）。
+  - `adjust(inputImagePath, points, n, outputImagePath)`：按四点透视矫正裁剪并写 JPG（AI 识别用；自动扫描的矫正在 Hexin 增强里完成）。
+  - `enhancePaper`／`enhancePhoto(input, output)`：库内另有的增强，自动扫描未使用。
+  - 内部符号：`da_edge_detect::initModel/initInterpreter/detect`、`da_cropper::detectPaper(cv::Mat&, std::vector<cv::Point>&)`、`da_cropper::cropPaperByPoint(..., bool)`、`ximgproc::FastLineDetector`（残留调试路径 `lsd_filter1.jpg`）、`da_cv::GetDarkChannel／GetGlobalAtmosphericLightValue／GoShadow`。
+  - 模型：DexiNed 边缘网络（MobileNetV4 主干），输入 `in_im` 1×256×256×3 float32，输出 256×256 边缘概率（Sigmoid）。即：缩到 256×256 → 网络出边缘图 → 快速直线检测 → 组合出纸张四边形 → 映射回原图坐标。
+- 增强与矫正：`HexinSdk`（`HexinRemoting.exe` 远程对象）→ `Hexin\libHexinPaper.dll`：`enhancePaperByPath`／`enhancePhotoByPath(input, int[] paper, paperLen = 点数, output)`，点数组为 `x0,y0,x1,y1,…`，返回 ≥ 0 成功；传空点则整幅增强。库内还有 `detectPaper`、`enhanceWhiteboard`、`enhanceCard`，自动扫描未用。返回码：0 成功，-1 图像无效，-2 内存不足。
+- 第一版不调用这些原生库（含 TFLite 模型），用 Rust 自写等价算法。
+
+### 重写方案
+
+- 检测：缩小到长边约 360 的灰度图 → 高斯平滑 → Sobel 梯度、非极大抑制、双阈值（Canny） → 按梯度方向限制投票的霍夫直线 → 两组近似对边组合出凸四边形，按四边的边缘支持率和长度评分 → 在原图分辨率上沿法线找梯度峰、最小二乘重拟合四条边，交点即四角。输出点序：左上、右上、右下、左下（原图像素）。
+- 矫正：四边形 → 矩形的单应变换，输出宽高取对边长度较大者，双线性采样。
+- 增强：文本模式估计纸面背景亮度并除去阴影，背景提成白色、文字加深，输出灰度；彩色模式做背景白平衡和适度对比度、饱和度增强，保留颜色。
+- 静止判断、200 ms 检测间隔、80 px 容差、10 s 超时、2.5 s 与 5 s 倒计时、文案与提示层位置全部照原版。
+
+### 实现情况
+
+- `src/doc_scan/`：`detect`（检测与原图重拟合）、`warp`（单应变换矫正）、`enhance`（增强）、`flow`（状态机）、`worker`（独立线程做检测与增强，答复带票号，退出或重扫后丢弃旧答复）。彩色模式只用近灰像素估计纸面，避免大块彩图被当作纸面“洗白”。检测在 3264×2448 合成画面上约 20 ms（release）。
+- `src/ui_scan.rs`：工具条入口、模式对话框、各状态提示层与“退出扫描／重新扫描”。`src/view_scan.rs`：窗口接入（取帧、显示被增强帧与结果、存图库、隐藏笔迹、退出恢复）。
+- 与原版的差别：
+  - 模式按钮的插图（`Image.PhotoMode`／`PaperMode` 位图）、放大镜（`Image.Enhance.Search`）和对勾用矢量近似绘制，尺寸、颜色（卡片 `#FFFFFF`／`#F7F7F7`／`#F2F2F2`，蓝条 `#3BAAF0`／`#39A4E8`／`#37A1E3`）与位置照原版；渐变带用 96 条竖条近似横向渐变。
+  - 结果存入图库沿用本程序拍照的提示“照片已保存”。
+  - 原版的快照与结果经临时 JPG 文件传给原生库；本程序全在内存中，不把画面帧写盘（结果按拍照规则存入照片目录）。
+- 测试只用合成画面（`src/doc_scan/synth.rs`：斜放、侧光、带噪声的纸张与桌面）。真实照片可用 `EASICAM_DOC_SCAN_FIXTURE=<图片> cargo test --release --lib doc_scan_fixture -- --ignored --nocapture` 检查；提示层可用 `EASICAM_SHOTS=<目录> cargo test --lib scan_screenshots -- --ignored --nocapture` 离屏渲染后目视检查。
+- 尚未在 SC06 实机上验证：真实纸张、桌面纹理与补光下的识别率，以及扫描全流程的手感与耗时。
+>>>>>>> claude/doc-scan

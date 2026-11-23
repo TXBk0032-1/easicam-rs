@@ -322,5 +322,17 @@
         "transform":  "drawing bounds normalized",
         "contours":  1,
         "points":  92
+    },
+    {
+        "icon":  "ImageEnhance",
+        "assembly":  "EasiCamera.exe",
+        "resource":  "resources/image/easicameraimages.baml",
+        "key":  "Geometry.ImageEnhance",
+        "viewBox":  "0 0 32 32",
+        "fillRule":  "EvenOdd",
+        "flattenTolerance":  0.015,
+        "transform":  "none",
+        "contours":  4,
+        "points":  255
     }
 ]

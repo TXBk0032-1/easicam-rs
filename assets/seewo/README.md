@@ -11,3 +11,5 @@ Rendering uses Canvas::fill_path and the caller's selected/normal/disabled color
 Visual verification: `work/ui-reference/icons-original-vs-contours.png` renders each original WPF geometry alongside the generated SVG contours at 64px. The 18 pairs were visually inspected and matched, including holes in the camera, eraser and gear.
 
 Sidebar extension: Compare, Save, Collapse, Import and EmptyAlbumArrow are also extracted from EasiCamera.exe. Import keeps its original 16x16 grid. EmptyAlbumArrow comes from Image.SlideBar.NoSlideArrow; its two original rounded 2-unit pens are widened using WPF, then the DrawingImage bounds are normalized. The rectangular natural aspect ratio is retained by the Rust renderer. The contact sheet now covers all 23 symbols.
+
+自动扫描: ImageEnhance comes from EasiCamera.exe `Geometry.ImageEnhance` (the toolbar's 自动扫描 button), flattened the same way at tolerance 0.015 in its 32x32 grid.
