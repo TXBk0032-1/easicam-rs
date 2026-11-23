@@ -865,12 +865,15 @@ mod tests {
             let mut out = vec![0; width as usize * height as usize * 4];
             let mut frames = 0;
             let mut conversion_time = std::time::Duration::ZERO;
+            let mut decode_time = std::time::Duration::ZERO;
             for _ in 0..30 {
                 let mut flags = 0;
                 let mut sample = None;
+                let start = std::time::Instant::now();
                 reader
                     .ReadSample(STREAM, 0, None, Some(&mut flags), None, Some(&mut sample))
                     .unwrap();
+                decode_time += start.elapsed();
                 if flags as i32 & MF_SOURCE_READERF_ENDOFSTREAM.0 != 0 {
                     break;
                 }
@@ -903,7 +906,8 @@ mod tests {
             }
             assert!(frames >= 3, "only decoded {frames} frames");
             println!(
-                "MJPEG -> YUY2 -> BGRA {width}x{height}: {frames} frames, mean conversion {:?}",
+                "MJPEG -> YUY2 -> BGRA {width}x{height}: {frames} frames, mean decode {:?}, mean conversion {:?}",
+                decode_time / frames,
                 conversion_time / frames
             );
         }
