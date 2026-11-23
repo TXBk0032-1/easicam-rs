@@ -202,6 +202,31 @@ fn import_notice(imported: usize, failed: &[(PathBuf, io::Error)]) -> Option<Str
     })
 }
 
+fn frame_of(p: Pixels) -> Frame {
+    Frame {
+        data: p.data,
+        width: p.width,
+        height: p.height,
+    }
+}
+
+/// Lang.FileExplorer.ImportVideoFailed: a video Windows cannot open.
+fn video_failed(path: &std::path::Path) -> String {
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    format!("文件 {name} 已损坏，导入失败")
+}
+
+/// Check that `source` plays, then keep a managed copy of it; the poster
+/// frame is what its page shows until it plays.
+fn import_video(store: &Store, source: &std::path::Path) -> io::Result<(SavedPhoto, Frame)> {
+    let (info, poster) = crate::video::probe(source)?;
+    let video = store.import_video(source, info.width, info.height)?;
+    Ok((video, frame_of(poster)))
+}
+
 struct Worker {
     tx: Sender<Job>,
     rx: std::sync::mpsc::Receiver<WorkResult>,
@@ -215,6 +240,10 @@ impl Worker {
         let pending = Arc::new(AtomicUsize::new(0));
         let p = pending.clone();
         let thread = thread::spawn(move || {
+            // Videos are opened here to probe them (Media Foundation).
+            let _mf = crate::mf::MfThread::init()
+                .map_err(|e| crate::diagnostic!("worker media foundation: {e}"))
+                .ok();
             for job in rx {
                 let mut heavy = true;
                 let result = match job {
@@ -256,21 +285,37 @@ impl Worker {
                         }
                     }
                     Job::Import(generation, paths) => {
-                        // Each photo joins the list as soon as it is in; the
-                        // ones that fail are summed up once all were tried.
+                        // Each picture or video joins the list as soon as it
+                        // is in, in the order chosen (ImportExplorer.InsertImages);
+                        // pictures that fail are summed up once all were tried.
                         let mut imported = 0;
                         let mut failed = vec![];
-                        for (source, result) in store.import_photos(&paths) {
-                            let result = result.and_then(|photo| {
+                        for source in &paths {
+                            if crate::video::is_audio(source) {
+                                continue;
+                            }
+                            if crate::video::is_video(source) {
+                                match import_video(&store, source) {
+                                    Ok(video) => {
+                                        let _ = out.send(WorkResult::Photo(
+                                            generation,
+                                            false,
+                                            Ok(video),
+                                        ));
+                                    }
+                                    Err(_) => {
+                                        let _ = out.send(WorkResult::Notice(
+                                            generation,
+                                            video_failed(source),
+                                        ));
+                                    }
+                                }
+                                view.post(WM_APP_WORK);
+                                continue;
+                            }
+                            let result = store.import_photo(source).and_then(|photo| {
                                 let p = Store::load_pixels(&photo.path)?;
-                                Ok((
-                                    photo,
-                                    Frame {
-                                        data: p.data,
-                                        width: p.width,
-                                        height: p.height,
-                                    },
-                                ))
+                                Ok((photo, frame_of(p)))
                             });
                             match result {
                                 Ok(photo) => {
@@ -287,29 +332,33 @@ impl Worker {
                     Job::Load(generation, photo) => Some(WorkResult::Loaded(
                         generation,
                         photo.id,
-                        Store::load_pixels(&photo.path).map(|p| Frame {
-                            data: p.data,
-                            width: p.width,
-                            height: p.height,
-                        }),
+                        if photo.is_video() {
+                            crate::video::probe(&photo.path).map(|(_, poster)| frame_of(poster))
+                        } else {
+                            Store::load_pixels(&photo.path).map(frame_of)
+                        },
                     )),
                     Job::Thumbnail(generation, photo) => Some(WorkResult::Thumbnail(
                         generation,
                         photo.id,
-                        Store::load_thumbnail(&photo.path, 160, 160).map(|p| Frame {
-                            data: p.data,
-                            width: p.width,
-                            height: p.height,
-                        }),
+                        if photo.is_video() {
+                            crate::video::probe(&photo.path)
+                                .and_then(|(_, poster)| Store::thumbnail_of(&poster, 160, 160))
+                        } else {
+                            Store::load_thumbnail(&photo.path, 160, 160)
+                        }
+                        .map(frame_of),
                     )),
                     Job::Delete(generation, id) => {
                         Some(WorkResult::Deleted(generation, id, store.delete_photo(id)))
                     }
                     Job::Export(generation, from, to) => Some(WorkResult::Notice(
                         generation,
-                        match std::fs::copy(from, to) {
-                            Ok(_) => "照片已导出".into(),
-                            Err(e) => format!("导出失败：{e}"),
+                        // A video is saved as its file, without the ink.
+                        match (std::fs::copy(&from, to), crate::video::is_video(&from)) {
+                            (Ok(_), false) => "照片已导出".into(),
+                            (Ok(_), true) => "视频已导出".into(),
+                            (Err(e), _) => format!("导出失败：{e}"),
                         },
                     )),
                     Job::Send(generation, paths) => Some(WorkResult::Notice(
@@ -1279,6 +1328,7 @@ impl Ui {
                     match result {
                         Ok((photo, frame)) => {
                             let id = photo.id;
+                            let video = photo.is_video();
                             self.images.insert(id, frame);
                             self.photos.push(photo);
                             self.sync_model();
@@ -1290,7 +1340,9 @@ impl Ui {
                             self.animate(hwnd);
                             self.ensure_images();
                             self.dirty = true;
-                            self.toast(hwnd, "照片已保存");
+                            if !video {
+                                self.toast(hwnd, "照片已保存");
+                            }
                         }
                         Err(e) => self.toast(hwnd, format!("拍照／导入失败：{e}")),
                     }
@@ -1304,7 +1356,11 @@ impl Ui {
                         Err(e) => {
                             self.loading.remove(&id);
                             self.failed_images.insert(id);
-                            self.toast(hwnd, format!("照片无法读取：{e}"));
+                            let text = match self.photos.iter().find(|p| p.id == id) {
+                                Some(p) if p.is_video() => video_failed(&p.path),
+                                _ => format!("照片无法读取：{e}"),
+                            };
+                            self.toast(hwnd, text);
                         }
                     }
                 }
@@ -1602,17 +1658,23 @@ impl Ui {
                 self.session.exit_fullscreen();
             }
             Import => {
-                let paths = crate::dialogs::open_images(hwnd);
+                let paths = crate::dialogs::open_imports(hwnd);
                 if !paths.is_empty() && !self.worker.submit(Job::Import(self.generation, paths)) {
                     self.toast(hwnd, "正在处理照片，请稍候");
                 }
             }
             DeletePhoto(id) => {
+                let video = self.photos.iter().any(|p| p.id == id && p.is_video());
+                let (text, title) = if video {
+                    (w!("删除这个视频文件？"), w!("删除视频"))
+                } else {
+                    (w!("删除这张照片文件？"), w!("删除照片"))
+                };
                 let answer = unsafe {
                     MessageBoxW(
                         Some(hwnd),
-                        w!("删除这张照片文件？"),
-                        w!("删除照片"),
+                        text,
+                        title,
                         MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
                     )
                 };
@@ -1623,7 +1685,7 @@ impl Ui {
             ExportPhoto => {
                 if let Some(id) = self.model.selected_photo
                     && let Some(p) = self.photos.iter().find(|p| p.id == id)
-                    && let Some(to) = crate::dialogs::save_image(hwnd, &p.path)
+                    && let Some(to) = crate::dialogs::save_copy(hwnd, &p.path)
                 {
                     let _ = self
                         .worker
@@ -3628,6 +3690,80 @@ mod import_tests {
         assert_eq!(
             import_notice(1, &failed(&["a.jpg", "b.png"])).unwrap(),
             "已导入 1 张，2 张未能导入，如 a.jpg（坏图）"
+        );
+    }
+
+    fn next(worker: &Worker) -> WorkResult {
+        worker
+            .rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("a work result")
+    }
+
+    #[test]
+    fn import_takes_pictures_and_videos_in_order_and_skips_sound() {
+        let root = std::env::temp_dir().join(format!("easicam-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sources = root.join("来源");
+        std::fs::create_dir_all(&sources).unwrap();
+        let store = Store::at(
+            root.join("config"),
+            crate::storage::Settings {
+                photo_dir: root.join("照片"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let video = sources.join("实验.avi");
+        crate::video::fixture::write_avi(&video, 64, 48, 10, 30);
+        let broken = sources.join("坏.mp4");
+        std::fs::write(&broken, b"not a video").unwrap();
+        let sound = sources.join("歌.mp3");
+        std::fs::write(&sound, b"not imported").unwrap();
+        let picture = sources.join("图.png");
+        image::RgbaImage::from_pixel(4, 2, image::Rgba([9, 9, 9, 255]))
+            .save(&picture)
+            .unwrap();
+        // Posting to no window lands in the worker's own queue.
+        let worker = Worker::spawn(store.clone(), ViewHandle(0));
+        assert!(worker.submit(Job::Import(1, vec![video.clone(), broken, sound, picture])));
+        let WorkResult::Photo(1, false, Ok((saved, poster))) = next(&worker) else {
+            panic!("the video first");
+        };
+        assert!(saved.is_video());
+        assert_eq!((saved.width, saved.height), (64, 48));
+        assert_eq!((poster.width, poster.height), crate::video::PAGE);
+        let WorkResult::Notice(1, text) = next(&worker) else {
+            panic!("then the broken one");
+        };
+        assert_eq!(text, "文件 坏.mp4 已损坏，导入失败");
+        let WorkResult::Photo(1, false, Ok((photo, frame))) = next(&worker) else {
+            panic!("then the picture");
+        };
+        assert!(!photo.is_video());
+        assert_eq!((frame.width, frame.height), (4, 2));
+        assert_eq!(store.list_photos(), [saved.clone(), photo]);
+
+        assert!(worker.submit(Job::Thumbnail(1, saved.clone())));
+        let WorkResult::Thumbnail(1, id, Ok(thumbnail)) = next(&worker) else {
+            panic!("a thumbnail of the video");
+        };
+        assert_eq!(id, saved.id);
+        assert_eq!((thumbnail.width, thumbnail.height), (160, 90));
+        assert!(worker.submit(Job::Load(1, saved.clone())));
+        let WorkResult::Loaded(1, _, Ok(page)) = next(&worker) else {
+            panic!("the video's page");
+        };
+        assert_eq!(page.data, poster.data);
+        drop(worker);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_broken_video_is_named_in_the_notice() {
+        assert_eq!(
+            video_failed(std::path::Path::new(r"D:\课件\第一课.MP4")),
+            "文件 第一课.MP4 已损坏，导入失败"
         );
     }
 }

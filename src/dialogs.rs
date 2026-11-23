@@ -8,30 +8,88 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
-fn filter() -> Vec<u16> {
-    "图片文件\0*.jpg;*.jpeg;*.png;*.bmp\0所有文件\0*.*\0\0"
-        .encode_utf16()
-        .collect()
+/// `*.a;*.b` for the extensions.
+fn patterns(extensions: &[&str]) -> String {
+    extensions
+        .iter()
+        .map(|e| format!("*.{e}"))
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
-/// Lets the user pick one or more images, returned in the order Explorer
-/// lists their names. Empty when the dialog is cancelled.
-pub fn open_images(owner: HWND) -> Vec<PathBuf> {
+/// ImportExplorer's 类型 list: 图片, 视频, 全部, NUL-separated as the file
+/// dialog takes it. 全部 is 4419's MediaFilter, sound files included,
+/// although an import skips them.
+fn import_filter() -> String {
+    let images = patterns(&IMAGE_EXTENSIONS);
+    let videos = patterns(&crate::video::EXTENSIONS);
+    let audio = patterns(&crate::video::AUDIO_EXTENSIONS);
+    format!("图片\0{images}\0视频\0{videos}\0全部\0{audio};{videos};{images}\0\0")
+}
+
+/// Pictures the import takes (4419's FileUtil.ImageType).
+const IMAGE_EXTENSIONS: [&str; 4] = ["png", "jpeg", "jpg", "bmp"];
+/// ImportExplorer opens on 全部.
+const IMPORT_FILTER_INDEX: u32 = 3;
+
+/// One file dialog: its title, NUL-separated filter list, the filter it
+/// opens on and the extension a typed name without one gets.
+struct Spec<'a> {
+    title: &'a str,
+    filter: String,
+    index: u32,
+    default_extension: &'a str,
+}
+
+/// Lets the user pick pictures and videos to import (4419's ImportExplorer,
+/// 选择文件导入), returned in the order Explorer lists their names. Empty
+/// when the dialog is cancelled.
+pub fn open_imports(owner: HWND) -> Vec<PathBuf> {
     let flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_ALLOWMULTISELECT;
-    let mut paths = choose(owner, None, flags)
+    let spec = Spec {
+        title: "选择文件导入",
+        filter: import_filter(),
+        index: IMPORT_FILTER_INDEX,
+        default_extension: "jpg",
+    };
+    let mut paths = choose(owner, &spec, None, flags)
         .map(|file| selected_paths(&file))
         .unwrap_or_default();
     sort_by_name(&mut paths);
     paths
 }
 
-pub fn save_image(owner: HWND, source: &Path) -> Option<PathBuf> {
+/// Where to save a copy of `source`: a picture, or a video kept in its own
+/// format.
+pub fn save_copy(owner: HWND, source: &Path) -> Option<PathBuf> {
     let flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
     let name = source.file_name().and_then(|n| n.to_str());
-    let file = choose(owner, name, flags)?;
+    let video = crate::storage::is_video_path(source);
+    let extension = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|_| video)
+        .unwrap_or("jpg")
+        .to_ascii_lowercase();
+    let spec = if video {
+        Spec {
+            title: "保存视频",
+            filter: format!("视频\0*.{extension}\0\0"),
+            index: 1,
+            default_extension: &extension,
+        }
+    } else {
+        Spec {
+            title: "选择照片",
+            filter: "图片文件\0*.jpg;*.jpeg;*.png;*.bmp\0所有文件\0*.*\0\0".into(),
+            index: 1,
+            default_extension: "jpg",
+        }
+    };
+    let file = choose(owner, &spec, name, flags)?;
     let path = selected_paths(&file).into_iter().next()?;
     if path.extension().is_none() {
-        Some(path.with_extension("jpg"))
+        Some(path.with_extension(&extension))
     } else {
         Some(path)
     }
@@ -87,25 +145,33 @@ pub fn choose_folder(owner: HWND, current: &Path) -> Option<PathBuf> {
 }
 
 /// Runs the open or save dialog and returns the buffer it filled.
-fn choose(owner: HWND, default_name: Option<&str>, flags: OPEN_FILENAME_FLAGS) -> Option<Vec<u16>> {
+fn choose(
+    owner: HWND,
+    spec: &Spec,
+    default_name: Option<&str>,
+    flags: OPEN_FILENAME_FLAGS,
+) -> Option<Vec<u16>> {
     let mut file = vec![0u16; 32768];
     if let Some(name) = default_name {
         for (out, value) in file.iter_mut().zip(name.encode_utf16()) {
             *out = value;
         }
     }
-    let filter = filter();
-    let title: Vec<u16> = "选择照片".encode_utf16().chain(Some(0)).collect();
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+    // Already NUL-terminated twice.
+    let filter: Vec<u16> = spec.filter.encode_utf16().collect();
+    let title = wide(spec.title);
+    let default_extension = wide(spec.default_extension);
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
         lpstrFilter: PCWSTR(filter.as_ptr()),
-        nFilterIndex: 1,
+        nFilterIndex: spec.index,
         lpstrFile: windows::core::PWSTR(file.as_mut_ptr()),
         nMaxFile: file.len() as u32,
         lpstrTitle: PCWSTR(title.as_ptr()),
         Flags: flags | OFN_EXPLORER,
-        lpstrDefExt: PCWSTR(windows::core::w!("jpg").as_ptr()),
+        lpstrDefExt: PCWSTR(default_extension.as_ptr()),
         ..Default::default()
     };
     let accepted = unsafe {
@@ -129,6 +195,25 @@ mod tests {
             .collect();
         file.resize(file.len() + 8, 0);
         file
+    }
+
+    #[test]
+    fn import_offers_pictures_videos_and_everything_opening_on_everything() {
+        let filter = import_filter();
+        let parts: Vec<&str> = filter.split('\0').collect();
+        assert_eq!(
+            parts[..6],
+            [
+                "图片",
+                "*.png;*.jpeg;*.jpg;*.bmp",
+                "视频",
+                "*.rm;*.rmvb;*.wmv;*.avi;*.mp4;*.3gp;*.mkv;*.flv",
+                "全部",
+                "*.mp3;*.wav;*.wma;*.ogg;*.aac;*.rm;*.rmvb;*.wmv;*.avi;*.mp4;*.3gp;*.mkv;*.flv;*.png;*.jpeg;*.jpg;*.bmp",
+            ]
+        );
+        assert!(filter.ends_with("\0\0"));
+        assert_eq!(parts[(IMPORT_FILTER_INDEX as usize - 1) * 2], "全部");
     }
 
     #[test]

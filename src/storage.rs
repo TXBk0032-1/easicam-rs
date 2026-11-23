@@ -59,6 +59,25 @@ pub struct SavedPhoto {
     pub created: DateTime<Local>,
 }
 
+/// 4419's `FileFilterExtension.VideoFilter` / `FileUtil.VideoType`: what
+/// counts as a video, by extension.
+pub const VIDEO_EXTENSIONS: [&str; 8] = ["rm", "rmvb", "wmv", "avi", "mp4", "3gp", "mkv", "flv"];
+
+/// Whether `path` names a video by its extension, as 4419 tells them apart.
+pub fn is_video_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| VIDEO_EXTENSIONS.iter().any(|v| v.eq_ignore_ascii_case(e)))
+}
+
+impl SavedPhoto {
+    /// An imported video rather than a picture: its copy kept the video's
+    /// extension.
+    pub fn is_video(&self) -> bool {
+        is_video_path(&self.path)
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     root: Arc<PathBuf>,
@@ -352,6 +371,21 @@ impl Store {
             ));
         }
         let image = decode_image(path)?.thumbnail(max_width, max_height);
+        Ok(image_to_pixels(image))
+    }
+
+    /// `pixels` scaled to fit the requested thumbnail, like
+    /// [`Self::load_thumbnail`] for a picture that is not a file: a video's
+    /// poster frame.
+    pub fn thumbnail_of(pixels: &Pixels, max_width: u32, max_height: u32) -> io::Result<Pixels> {
+        if max_width == 0 || max_height == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty thumbnail bounds",
+            ));
+        }
+        let image =
+            DynamicImage::ImageRgba8(bgra_to_rgba(pixels)?).thumbnail(max_width, max_height);
         Ok(image_to_pixels(image))
     }
 

@@ -55,6 +55,8 @@ pub mod platform;
 #[cfg(windows)]
 pub mod render_canvas;
 #[cfg(windows)]
+pub mod video;
+#[cfg(windows)]
 pub mod view;
 #[cfg(windows)]
 pub mod watchdog;
