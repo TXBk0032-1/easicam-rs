@@ -5,13 +5,15 @@
 //! Effects are performed through [`Platform`]; the retry timer is handled here because
 //! it is loop state, not a platform action.
 //!
-//! `Ping` is answered by this loop, so a stalled loop makes the launcher's probe time
-//! out (§5 看门狗).
+//! `Ping` is answered by this loop, and only while [`Platform::responsive`] says the
+//! window's thread handles its messages: a stalled loop or a hung window makes the
+//! launcher's probe fail, and the launcher restarts the process (§5 看门狗).
 
 use crate::ipc::{Command, Request};
 use crate::state::{Effect, Event, Machine};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Platform actions (Win32, Media Foundation, D3D11). Implemented by the platform layer.
 pub trait Platform {
@@ -23,6 +25,44 @@ pub trait Platform {
     /// for hung and kills it.
     fn after_release(&mut self, reply: Sender<Command>) {
         let _ = reply.send(Command::Pong);
+    }
+    /// Whether the window's thread is still handling its messages. A ping is
+    /// answered only then, so the launcher restarts a process whose window
+    /// hangs instead of showing it.
+    fn responsive(&mut self) -> bool {
+        true
+    }
+}
+
+/// When a watched thread last showed it was handling its messages. Shared
+/// between the thread that checks and the one that answers pings.
+#[derive(Debug)]
+pub struct Heartbeat {
+    origin: Instant,
+    /// Milliseconds from `origin` to the last beat.
+    last: AtomicU64,
+}
+
+impl Default for Heartbeat {
+    /// Counts as a beat now: a thread just started is taken to be alive.
+    fn default() -> Self {
+        Self {
+            origin: Instant::now(),
+            last: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Heartbeat {
+    pub fn beat(&self) {
+        let now = self.origin.elapsed().as_millis() as u64;
+        self.last.fetch_max(now, Ordering::Relaxed);
+    }
+
+    /// How long ago the last beat was.
+    pub fn since(&self) -> Duration {
+        let last = Duration::from_millis(self.last.load(Ordering::Relaxed));
+        self.origin.elapsed().saturating_sub(last)
     }
 }
 
@@ -89,8 +129,12 @@ impl<P: Platform> Resident<P> {
             match msg {
                 Msg::Event(event) => self.apply(event),
                 Msg::Pipe(req) => match req.cmd {
+                    // Left unanswered, the pipe closes the connection and the
+                    // launcher ends this process and starts a new one.
                     Command::Ping => {
-                        let _ = req.reply.send(Command::Pong);
+                        if self.platform.responsive() {
+                            let _ = req.reply.send(Command::Pong);
+                        }
                     }
                     Command::Pong => {}
                     Command::Show => self.apply(Event::Show),

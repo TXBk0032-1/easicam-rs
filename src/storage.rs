@@ -123,8 +123,22 @@ impl Store {
         fs::create_dir_all(&root)?;
         // A removable/unwritable photo directory must not prevent opening the
         // window and choosing another location. Saving creates it on demand.
-        let registry =
-            read_state_json::<Registry>(&root.join("managed-photos.json"))?.unwrap_or_default();
+        let registry_path = root.join("managed-photos.json");
+        let registry = match read_json::<Registry>(&registry_path) {
+            // Set aside like any damaged state file, but the photos are still
+            // there: register them again from their folder.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                set_aside(&registry_path, &e);
+                let registry = scan_photos(&settings.photo_dir);
+                if let Err(e) = persist_registry(&root, &registry)
+                    && !cfg!(test)
+                {
+                    crate::diagnostic!("rebuilt photo registry not saved: {e}");
+                }
+                registry
+            }
+            registry => registry?.unwrap_or_default(),
+        };
         // A marker cut short by a power cut was being written while the
         // program ran: the session it belongs to did not end cleanly.
         let recovery_available = match read_json::<SessionMarker>(&root.join("session.json")) {
@@ -306,6 +320,7 @@ impl Store {
             Managed::File(path) => fs::remove_file(path)?,
             Managed::Gone => {}
             Managed::Outside => return Err(outside_error()),
+            Managed::Unavailable => return Err(unavailable_error()),
         }
         state.registry.photos.remove(index);
         persist_registry(&self.root, &state.registry)?;
@@ -682,6 +697,79 @@ fn decode_image_as(path: &Path) -> io::Result<(DynamicImage, ImageFormat)> {
     Ok((image, format))
 }
 
+/// The photos the store wrote into `photo_root`, for a registry that was lost:
+/// pictures named `<day>/<id>.<extension>`, taken on that day.
+fn scan_photos(photo_root: &Path) -> Registry {
+    let mut photos: Vec<ManagedPhoto> = vec![];
+    for day in fs::read_dir(photo_root).into_iter().flatten().flatten() {
+        let day_name = day.file_name();
+        let Some(date) = day_name
+            .to_str()
+            .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+        else {
+            continue;
+        };
+        for file in fs::read_dir(day.path()).into_iter().flatten().flatten() {
+            let path = file.path();
+            let Some(id) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            let ours = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                // `.img` is what imports were saved as before F-09.
+                ["jpg", "png", "bmp", "img"]
+                    .iter()
+                    .any(|x| e.eq_ignore_ascii_case(x))
+            });
+            if !ours || !file.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let Some((width, height)) = image::ImageReader::open(&path)
+                .and_then(|r| r.with_guessed_format())
+                .ok()
+                .and_then(|r| r.into_dimensions().ok())
+            else {
+                continue;
+            };
+            // The file's time if it is of that day (it was written then),
+            // else the day itself: a copied file has the time of the copy.
+            let Some(created) = file
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .map(DateTime::<Local>::from)
+                .filter(|t| t.date_naive() == date)
+                .or_else(|| {
+                    date.and_hms_opt(12, 0, 0)?
+                        .and_local_timezone(Local)
+                        .earliest()
+                })
+            else {
+                continue;
+            };
+            if photos.iter().any(|p| p.id == id) {
+                continue;
+            }
+            photos.push(ManagedPhoto {
+                id,
+                photo_root: photo_root.to_owned(),
+                relative_path: Path::new(&day_name).join(file.file_name()),
+                created,
+                width,
+                height,
+            });
+        }
+    }
+    photos.sort_by_key(|p| p.created);
+    Registry {
+        photos,
+        last_cleanup_day: None,
+    }
+}
+
 fn cleanup_expired(
     registry: &mut Registry,
     retention: Option<u32>,
@@ -706,7 +794,9 @@ fn cleanup_expired(
                 Ok(Managed::File(path)) => path,
                 Ok(Managed::Gone) => continue,
                 // Kept, and listed: it is not deleted, so it is not forgotten.
-                Ok(Managed::Outside) => {
+                // A photo folder that is not there (a removable drive not
+                // plugged in) is kept too, to be cleaned up once it is back.
+                Ok(Managed::Outside | Managed::Unavailable) => {
                     keep.push(entry);
                     continue;
                 }
@@ -767,6 +857,9 @@ enum Managed {
     /// The path leads out of the photo folder through a link or junction
     /// below it; it is never deleted.
     Outside,
+    /// The photo folder itself is not there, as on a removable drive that
+    /// is not plugged in: whether the file still exists cannot be told.
+    Unavailable,
 }
 
 /// Find the file of a registered photo. A photo folder that is itself
@@ -792,10 +885,10 @@ fn validated_managed_path(root: &Path, relative: &Path) -> io::Result<Managed> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     };
-    let (Some(real_root), Some(real)) = (
-        found(fs::canonicalize(root))?,
-        found(fs::canonicalize(&path))?,
-    ) else {
+    let Some(real_root) = found(fs::canonicalize(root))? else {
+        return Ok(Managed::Unavailable);
+    };
+    let Some(real) = found(fs::canonicalize(&path))? else {
         return Ok(Managed::Gone);
     };
     if real.strip_prefix(&real_root).ok() != Some(Path::new(day).join(file).as_path())
@@ -811,6 +904,10 @@ fn outside_error() -> io::Error {
         io::ErrorKind::PermissionDenied,
         "照片经链接指向照片目录之外，未删除",
     )
+}
+
+fn unavailable_error() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "照片目录不在，未删除")
 }
 
 fn persist_registry(root: &Path, registry: &Registry) -> io::Result<()> {

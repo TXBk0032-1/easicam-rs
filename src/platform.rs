@@ -4,21 +4,39 @@
 //! which owns COM/MF, the [`Camera`] and the [`FramePool`]; window effects are posted
 //! to the UI thread ([`crate::view`]). Results come back to the main loop as events
 //! tagged with the activation epoch, so a stale result is ignored by the state machine.
+//!
+//! A watcher thread checks that the UI thread still takes messages; a ping is
+//! answered only while it does ([`Platform::responsive`]).
 
 use crate::device_control::PictureMode;
 use crate::ipc::Command;
 use crate::mf::{self, Camera, MfThread, Read};
 use crate::pool::FramePool;
-use crate::resident::{Msg, Platform};
+use crate::resident::{Heartbeat, Msg, Platform};
 use crate::state::{Effect, Event};
 use crate::view::{Frame, Shared, View, WM_APP_DEVICE, WM_APP_FRAME, WM_APP_HIDE, WM_APP_SHOW};
 use std::io;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL};
 
 /// Frames in flight: one being filled, one waiting in [`Shared::frame`], one on screen.
 const POOL_FRAMES: usize = 3;
+
+/// How long the UI thread may take no message before a ping goes unanswered and
+/// the launcher restarts the process. As long as Windows waits before it calls
+/// a window 未响应, so a slow start, draw or dialog is not taken for a hang.
+const UI_HANG: Duration = Duration::from_secs(5);
+/// How often the watcher sends the UI thread a message, and how long it waits
+/// for it to be taken.
+const UI_CHECK_EVERY: Duration = Duration::from_millis(500);
+const UI_CHECK_WAIT: Duration = Duration::from_secs(1);
+/// How long a ping waits for the UI thread itself when the watcher has not seen
+/// it for [`UI_HANG`] (after sleep, say), within the launcher's 200 ms.
+const UI_CONFIRM_WAIT: Duration = Duration::from_millis(100);
 
 enum Cmd {
     Activate(u32),
@@ -52,6 +70,11 @@ pub struct LivePlatform {
     thread: Option<JoinHandle<()>>,
     control_forwarder: Option<JoinHandle<()>>,
     shared: Arc<Shared>,
+    /// When the UI thread last took a message from the watcher.
+    ui_heartbeat: Arc<Heartbeat>,
+    /// Hung up on drop to end the watcher.
+    ui_watch_stop: Option<Sender<()>>,
+    ui_watch: Option<JoinHandle<()>>,
     // Dropped after the capture thread is joined, so no frame is posted to a dead window.
     view: View,
 }
@@ -68,6 +91,15 @@ impl LivePlatform {
         let shared = Arc::new(Shared::default());
         let (recycle_tx, recycle_rx) = channel();
         let view = View::spawn(inbox.clone(), shared.clone(), recycle_tx)?;
+        let ui_heartbeat = Arc::new(Heartbeat::default());
+        let (ui_watch_stop, stop) = channel();
+        let window = view.handle().raw();
+        let heart = ui_heartbeat.clone();
+        let ui_watch = thread::Builder::new()
+            .name("ui-watch".into())
+            .spawn(move || {
+                watch_window(window, &heart, &stop, UI_CHECK_EVERY, UI_CHECK_WAIT);
+            })?;
         let (capture, cmds) = channel();
         let (controls, control_rx) = channel();
         *shared.controls.lock().unwrap() = Some(controls);
@@ -109,6 +141,9 @@ impl LivePlatform {
             thread: Some(thread),
             control_forwarder: Some(control_forwarder),
             shared,
+            ui_heartbeat,
+            ui_watch_stop: Some(ui_watch_stop),
+            ui_watch: Some(ui_watch),
             view,
         })
     }
@@ -119,6 +154,19 @@ impl Platform for LivePlatform {
         // The capture thread closes the camera in order; without it there is
         // no answer, and the pipe gives up on the release.
         let _ = self.capture.send(Cmd::ReleaseBarrier(reply));
+    }
+    fn responsive(&mut self) -> bool {
+        let quiet = self.ui_heartbeat.since();
+        if quiet < UI_HANG {
+            return true;
+        }
+        // The watcher may itself have been held up, by sleep for one.
+        if takes_messages(self.view.handle().raw(), UI_CONFIRM_WAIT) {
+            self.ui_heartbeat.beat();
+            return true;
+        }
+        crate::diagnostic!("UI thread took no message for {quiet:?}: ping left unanswered");
+        false
     }
     fn perform(&mut self, effect: Effect) {
         let cmd = match effect {
@@ -136,6 +184,10 @@ impl Platform for LivePlatform {
 
 impl Drop for LivePlatform {
     fn drop(&mut self) {
+        self.ui_watch_stop = None;
+        if let Some(t) = self.ui_watch.take() {
+            let _ = t.join();
+        }
         *self.shared.controls.lock().unwrap() = None;
         let _ = self.capture.send(Cmd::Quit);
         if let Some(t) = self.thread.take() {
@@ -143,6 +195,44 @@ impl Drop for LivePlatform {
         }
         if let Some(t) = self.control_forwarder.take() {
             let _ = t.join();
+        }
+    }
+}
+
+/// Whether the thread of `window` takes a message sent to it within `wait`. A
+/// thread that looks for messages takes sent ones, in modal dialogs too.
+fn takes_messages(window: isize, wait: Duration) -> bool {
+    let wait = wait.as_millis().min(u32::MAX as u128) as u32;
+    // SAFETY: a stale or destroyed handle only makes the call fail.
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            HWND(window as *mut _),
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            wait,
+            None,
+        )
+    };
+    sent.0 != 0
+}
+
+/// Beat `heart` each time the thread of `window` takes a message, checking
+/// `every` so often, until `stop` hangs up.
+fn watch_window(
+    window: isize,
+    heart: &Heartbeat,
+    stop: &Receiver<()>,
+    every: Duration,
+    wait: Duration,
+) {
+    loop {
+        if takes_messages(window, wait) {
+            heart.beat();
+        }
+        if !matches!(stop.recv_timeout(every), Err(RecvTimeoutError::Timeout)) {
+            return;
         }
     }
 }
@@ -501,5 +591,95 @@ impl Capture {
                 format!("无法设置{name}，请检查 USB 连接或设备是否支持此操作")
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG, PM_REMOVE,
+        PeekMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+    };
+    use windows::core::w;
+
+    /// A thread with a message-only window that handles its messages, except
+    /// for as long as each duration sent to it.
+    fn window_thread() -> (isize, Sender<Duration>, JoinHandle<()>) {
+        let (made, window) = channel();
+        let (stall, stalls) = channel::<Duration>();
+        let thread = thread::spawn(move || unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            made.send(hwnd.0 as isize).unwrap();
+            let mut msg = MSG::default();
+            loop {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                match stalls.recv_timeout(Duration::from_millis(2)) {
+                    // Hung: busy elsewhere, taking no message.
+                    Ok(d) => thread::sleep(d),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            let _ = DestroyWindow(hwnd);
+        });
+        (window.recv().unwrap(), stall, thread)
+    }
+
+    fn eventually(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The heartbeat a ping goes by stops while the window's thread takes no
+    /// message (a deadlock, a driver call that never returns), and starts
+    /// again once it does.
+    #[test]
+    fn the_heartbeat_stops_while_the_window_thread_takes_no_message() {
+        let (window, stall, ui) = window_thread();
+        let heart = Arc::new(Heartbeat::default());
+        let (stop, stopped) = channel();
+        let watched = heart.clone();
+        let watch = thread::spawn(move || {
+            let (every, wait) = (Duration::from_millis(10), Duration::from_millis(50));
+            watch_window(window, &watched, &stopped, every, wait);
+        });
+        let fresh = || heart.since() < Duration::from_millis(100);
+        eventually("no beat while the window takes messages", fresh);
+
+        stall.send(Duration::from_secs(2)).unwrap();
+        thread::sleep(Duration::from_millis(600));
+        let quiet = heart.since();
+        assert!(
+            quiet >= Duration::from_millis(400),
+            "a beat {quiet:?} ago, while the window took no message"
+        );
+        eventually("no beat after the window took messages again", fresh);
+
+        drop(stop);
+        watch.join().unwrap();
+        drop(stall);
+        ui.join().unwrap();
     }
 }

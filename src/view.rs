@@ -30,7 +30,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -122,6 +122,10 @@ impl ViewHandle {
             let _ = PostMessageW(Some(HWND(self.0 as *mut _)), msg, WPARAM(0), LPARAM(0));
         }
     }
+    /// The window's handle, for calls from other threads.
+    pub fn raw(&self) -> isize {
+        self.0
+    }
 }
 pub struct View {
     handle: ViewHandle,
@@ -171,7 +175,8 @@ enum Job {
     Export(u64, PathBuf, PathBuf),
     Send(u64, Vec<PathBuf>),
     CheckWhiteboard(u64),
-    Snapshot(SavedSession),
+    /// A recovery snapshot, and whom to tell once it is written (a flush).
+    Snapshot(Box<SavedSession>, Option<Sender<()>>),
     Finish,
     Quit,
 }
@@ -202,10 +207,25 @@ fn import_notice(imported: usize, failed: &[(PathBuf, io::Error)]) -> Option<Str
     })
 }
 
+/// The shortest wait between recovery snapshots.
+const SNAPSHOT_MIN: Duration = Duration::from_millis(500);
+/// The longest: what a crash can lose of a very large board.
+const SNAPSHOT_MAX: Duration = Duration::from_secs(10);
+
+/// How long to wait after a recovery snapshot before the next, given what
+/// the last one cost to write. Each snapshot serializes the whole session,
+/// so a large board is saved less often: writing takes at most about a
+/// twentieth of the time, between 0.5 s and 10 s apart.
+fn snapshot_interval(cost: Duration) -> Duration {
+    cost.saturating_mul(20).clamp(SNAPSHOT_MIN, SNAPSHOT_MAX)
+}
+
 struct Worker {
     tx: Sender<Job>,
     rx: std::sync::mpsc::Receiver<WorkResult>,
     pending: Arc<AtomicUsize>,
+    /// What the last recovery snapshot took to write, in microseconds.
+    snapshot_cost: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 impl Worker {
@@ -214,6 +234,8 @@ impl Worker {
         let (out, results) = channel();
         let pending = Arc::new(AtomicUsize::new(0));
         let p = pending.clone();
+        let snapshot_cost = Arc::new(AtomicU64::new(0));
+        let cost = snapshot_cost.clone();
         let thread = thread::spawn(move || {
             for job in rx {
                 let mut heavy = true;
@@ -323,9 +345,17 @@ impl Worker {
                         generation,
                         crate::whiteboard::check_available(),
                     )),
-                    Job::Snapshot(saved) => {
+                    Job::Snapshot(saved, done) => {
+                        let started = Instant::now();
                         if let Err(e) = store.save_recovery(&saved) {
                             crate::diagnostic!("recovery: {e}");
+                        }
+                        let took = started.elapsed().as_micros().min(u64::MAX as u128);
+                        cost.store(took as u64, Ordering::Relaxed);
+                        // A flush is sent past `submit` and not counted.
+                        if let Some(done) = done {
+                            heavy = false;
+                            let _ = done.send(());
                         }
                         None
                     }
@@ -351,8 +381,25 @@ impl Worker {
             tx,
             rx: results,
             pending,
+            snapshot_cost,
             thread: Some(thread),
         }
+    }
+    /// How long to wait after the last recovery snapshot before the next.
+    fn snapshot_interval(&self) -> Duration {
+        snapshot_interval(Duration::from_micros(
+            self.snapshot_cost.load(Ordering::Relaxed),
+        ))
+    }
+    /// Writes `saved` as the recovery snapshot after any already queued (so
+    /// an older one cannot overwrite it), waiting up to `wait` for it to be
+    /// on disk. Whether it was.
+    fn flush_snapshot(&self, saved: SavedSession, wait: Duration) -> bool {
+        let (done, written) = channel();
+        self.tx
+            .send(Job::Snapshot(Box::new(saved), Some(done)))
+            .is_ok()
+            && written.recv_timeout(wait).is_ok()
     }
     fn submit(&self, job: Job) -> bool {
         if self.pending.load(Ordering::Relaxed) >= 3 {
@@ -781,6 +828,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 PostQuitMessage(0);
                 LRESULT(0)
             }
+            WM_ENDSESSION => {
+                if wp.0 != 0 {
+                    with_ui(|ui| ui.session_ending());
+                }
+                LRESULT(0)
+            }
             WM_SIZE => {
                 if wp.0 as u32 != SIZE_MINIMIZED {
                     with_ui(|ui| ui.resize(hwnd));
@@ -1078,6 +1131,27 @@ impl Ui {
             SetTimer(Some(hwnd), UI_TIMER, 100, None);
         }
         self.invalidate(hwnd);
+    }
+    fn saved_session(&self) -> SavedSession {
+        SavedSession {
+            session: self.session.clone(),
+            photos: self.photos.clone(),
+        }
+    }
+    /// Windows is ending the session (sign-out, shutdown) and will end the
+    /// process once this returns: the latest changes, which the snapshot
+    /// pacing may not have written yet, are saved for recovery first.
+    fn session_ending(&mut self) {
+        if self.visible && self.dirty {
+            if self
+                .worker
+                .flush_snapshot(self.saved_session(), Duration::from_secs(5))
+            {
+                self.dirty = false;
+            } else {
+                crate::diagnostic!("recovery: the last snapshot was not written in time");
+            }
+        }
     }
     fn hidden(&mut self, hwnd: HWND) {
         self.visible = false;
@@ -1444,18 +1518,17 @@ impl Ui {
             }
             self.invalidate(hwnd);
         }
-        if self.dirty && self.last_snapshot.elapsed() >= Duration::from_millis(500) {
-            // One lightweight snapshot per 500 ms, only while active and changed.
-            if self.worker.pending.load(Ordering::Relaxed) == 0 {
-                let saved = SavedSession {
-                    session: self.session.clone(),
-                    photos: self.photos.clone(),
-                };
-                if self.worker.submit(Job::Snapshot(saved)) {
-                    self.dirty = false;
-                    self.last_snapshot = Instant::now();
-                }
-            }
+        // A snapshot only while active and changed, at most every 0.5 s and
+        // less often the longer the last one took to write.
+        if self.dirty
+            && self.last_snapshot.elapsed() >= self.worker.snapshot_interval()
+            && self.worker.pending.load(Ordering::Relaxed) == 0
+            && self
+                .worker
+                .submit(Job::Snapshot(Box::new(self.saved_session()), None))
+        {
+            self.dirty = false;
+            self.last_snapshot = Instant::now();
         }
     }
     /// Run the 16 ms animation timer while the sidebar moves, a thumbnail flashes
@@ -3629,6 +3702,74 @@ mod import_tests {
             import_notice(1, &failed(&["a.jpg", "b.png"])).unwrap(),
             "已导入 1 张，2 张未能导入，如 a.jpg（坏图）"
         );
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    /// Recovery snapshots serialized the whole session every 500 ms however
+    /// long that took: a large board kept the worker and disk busy. Now the
+    /// wait grows with the cost, within bounds.
+    #[test]
+    fn snapshots_are_spaced_by_what_they_cost_to_write() {
+        let ms = Duration::from_millis;
+        assert_eq!(snapshot_interval(Duration::ZERO), SNAPSHOT_MIN);
+        assert_eq!(snapshot_interval(ms(10)), SNAPSHOT_MIN);
+        assert_eq!(snapshot_interval(ms(100)), ms(2000));
+        assert_eq!(snapshot_interval(ms(2000)), SNAPSHOT_MAX);
+        assert_eq!(snapshot_interval(Duration::MAX), SNAPSHOT_MAX);
+    }
+
+    fn with_photo(id: u64) -> SavedSession {
+        SavedSession {
+            session: Session::new(),
+            photos: vec![SavedPhoto {
+                id,
+                path: PathBuf::from(format!(r"C:\照片\{id}.jpg")),
+                width: 1,
+                height: 1,
+                created: chrono::Local::now(),
+            }],
+        }
+    }
+
+    /// With snapshots further apart, the latest changes may not be on disk
+    /// when Windows ends the session: the flush writes them after whatever
+    /// was queued (so an older snapshot cannot overwrite them) and returns
+    /// once they are written.
+    #[test]
+    fn a_flush_writes_the_latest_snapshot_last() {
+        let root = std::env::temp_dir().join(format!(
+            "easicam-snapshot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let settings = crate::storage::Settings {
+            photo_dir: root.join("photos"),
+            ..Default::default()
+        };
+        let store = Store::at(root.join("config"), settings.clone()).unwrap();
+        let worker = Worker::spawn(store, ViewHandle(0));
+        for id in 1..=3 {
+            assert!(worker.submit(Job::Snapshot(Box::new(with_photo(id)), None)));
+        }
+        let flushed = worker.flush_snapshot(with_photo(9), Duration::from_secs(30));
+        let pending = worker.pending.load(Ordering::Relaxed);
+        drop(worker);
+        // The process ended without finishing the session.
+        let loaded = Store::at(root.join("config"), settings)
+            .unwrap()
+            .load_recovery::<SavedSession>()
+            .map(|s| s.map(|s| s.photos.iter().map(|p| p.id).collect::<Vec<_>>()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(flushed, "the flush did not report the snapshot written");
+        assert_eq!(pending, 0, "the flush upset the queue count");
+        assert_eq!(loaded.map_err(|e| e.to_string()), Ok(Some(vec![9])));
     }
 }
 

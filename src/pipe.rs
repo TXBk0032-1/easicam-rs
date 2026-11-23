@@ -2,8 +2,9 @@
 //!
 //! The resident process listens on a byte-mode named pipe. Each client connection is
 //! served on its own thread, which decodes frames and forwards them to the main loop
-//! through a channel. Only [`Command::Ping`] waits for an answer: the main loop must
-//! reply, so a stalled UI thread makes the ping time out (§5 看门狗).
+//! through a channel. [`Command::Ping`] and [`Command::Release`] wait for an answer.
+//! The main loop answers a ping only while the UI thread takes messages, so a stalled
+//! loop or a hung UI thread makes the ping fail (§5 看门狗).
 //!
 //! The pipe is private to the current user (DACL grants access to the user's SID
 //! only) and to the current session (the session id is part of the name). A client

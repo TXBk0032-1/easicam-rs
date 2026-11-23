@@ -16,10 +16,19 @@ pub const PRESENTER_PIDS: &[(u16, &str)] = &[(0x0F51, "SC06"), (0x0F8D, "SC06 (c
 pub fn usb_ids(s: &str) -> Option<(u16, u16)> {
     let l = s.to_ascii_lowercase();
     let v = l.find("vid_")?;
-    let vid = u16::from_str_radix(l.get(v + 4..v + 8)?, 16).ok()?;
+    let vid = hex4(&l, v + 4)?;
     let p = v + l[v..].find("pid_")?;
-    let pid = u16::from_str_radix(l.get(p + 4..p + 8)?, 16).ok()?;
+    let pid = hex4(&l, p + 4)?;
     Some((vid, pid))
+}
+
+/// The four hex digits at `at`. `from_str_radix` alone would also take a sign.
+fn hex4(s: &str, at: usize) -> Option<u16> {
+    let digits = s.get(at..at + 4)?;
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u16::from_str_radix(digits, 16).ok()
 }
 
 /// Model name if `link` belongs to a supported presenter.
@@ -69,7 +78,25 @@ impl Format {
             d => self.fps_num as u64 * 1000 / d as u64,
         }
     }
+
+    /// Time per frame in 100 ns units, as UVC's `dwFrameInterval` and
+    /// DirectShow's `AvgTimePerFrame` count it; `u64::MAX` without a rate.
+    fn interval(&self) -> u64 {
+        match (self.fps_num, self.fps_den) {
+            (0, _) | (_, 0) => u64::MAX,
+            (n, d) => FRAME_INTERVAL_UNITS * d as u64 / n as u64,
+        }
+    }
 }
+
+/// 100 ns units in a second.
+const FRAME_INTERVAL_UNITS: u64 = 10_000_000;
+
+/// Frame rates 4419 asks the presenter for (`GetFrameRate`): 20 fps with
+/// 高帧率 and 10 fps with 低帧率, set as `AvgTimePerFrame = 10^7 / fps`; the
+/// driver then runs the rate nearest to it.
+pub const HIGH_FRAME_RATE: u32 = 20;
+pub const LOW_FRAME_RATE: u32 = 10;
 
 /// Lowest frame rate that counts as live preview (×1000).
 pub const MIN_PREVIEW_MILLIFPS: u64 = 24_000;
@@ -126,6 +153,9 @@ pub fn choose_format(formats: &[Format]) -> Option<usize> {
 
 /// Choose a native camera format using persisted resolution and frame-rate preference.
 /// An unavailable remembered size falls back through the original reserved sizes.
+/// At that size MJPEG comes before YUY2, then the rate whose interval is nearest the
+/// one 4419 asks for ([`HIGH_FRAME_RATE`] or [`LOW_FRAME_RATE`]), the faster on a tie,
+/// so the choice does not depend on the order the device lists its formats in.
 pub fn choose_format_with_settings(
     formats: &[Format],
     resolution: Option<(u32, u32)>,
@@ -146,6 +176,12 @@ pub fn choose_format_with_settings(
             })
         });
     if let Some((w, h)) = target {
+        let rate = if prefer_high_frame_rate {
+            HIGH_FRAME_RATE
+        } else {
+            LOW_FRAME_RATE
+        };
+        let wanted = FRAME_INTERVAL_UNITS / rate as u64;
         return formats
             .iter()
             .enumerate()
@@ -153,11 +189,8 @@ pub fn choose_format_with_settings(
             .max_by_key(|(_, f)| {
                 (
                     f.subtype == Subtype::Mjpeg,
-                    if prefer_high_frame_rate {
-                        f.millifps()
-                    } else {
-                        0
-                    },
+                    std::cmp::Reverse(f.interval().abs_diff(wanted)),
+                    f.millifps(),
                 )
             })
             .map(|(i, _)| i);
@@ -224,6 +257,21 @@ mod tests {
         assert_eq!(usb_ids("vid_1ff"), None);
         assert_eq!(usb_ids("vid_zzzz&pid_0f51"), None);
         assert_eq!(usb_ids("vid_1ff7"), None);
+    }
+
+    /// `u16::from_str_radix` takes a leading sign: `vid_+1f7` was read as
+    /// 0x01F7. An id is exactly four hex digits.
+    #[test]
+    fn ids_are_four_hex_digits() {
+        for s in [
+            "vid_+1f7&pid_0f51",
+            "vid_1ff7&pid_+f51",
+            "vid_-1f7&pid_0f51",
+            "vid_1f 7&pid_0f51",
+            "vid_1ff7&pid_0f5é",
+        ] {
+            assert_eq!(usb_ids(s), None, "{s}");
+        }
     }
 
     #[test]
@@ -304,6 +352,48 @@ mod tests {
             Some(1)
         );
         assert_eq!(choose_format_with_settings(&f, None, true), Some(2));
+    }
+
+    /// 4419 asks the driver for 20 fps with 高帧率 and 10 fps with 低帧率
+    /// (`GetFrameRate`, then `AvgTimePerFrame = 10^7 / fps`), and the driver
+    /// runs the rate nearest to it, whatever order the rates are listed in.
+    #[test]
+    fn frame_rate_preference_takes_the_rate_nearest_the_originals_request() {
+        let at = |rates: &[u32]| -> Vec<Format> {
+            rates.iter().map(|&r| fmt(Mjpeg, 2592, 1944, r)).collect()
+        };
+        let chosen = |formats: &[Format], high: bool| {
+            choose_format_with_settings(formats, Some((2592, 1944)), high)
+                .map(|i| formats[i].fps_num)
+        };
+        for rates in [
+            [30, 20, 15, 10, 5],
+            [5, 10, 15, 20, 30],
+            [15, 30, 5, 20, 10],
+        ] {
+            let f = at(&rates);
+            assert_eq!(chosen(&f, true), Some(20), "{rates:?}");
+            assert_eq!(chosen(&f, false), Some(10), "{rates:?}");
+        }
+        for rates in [[30, 15, 5], [5, 15, 30]] {
+            assert_eq!(chosen(&at(&rates), false), Some(15), "{rates:?}");
+        }
+        for rates in [[30, 5], [5, 30]] {
+            assert_eq!(chosen(&at(&rates), true), Some(30), "{rates:?}");
+            assert_eq!(chosen(&at(&rates), false), Some(30), "{rates:?}");
+        }
+        // NTSC rates count by their exact interval.
+        let ntsc = |num| Format {
+            fps_num: num,
+            fps_den: 1001,
+            ..fmt(Mjpeg, 2592, 1944, 0)
+        };
+        let f = [ntsc(30000), ntsc(10010), ntsc(20020)];
+        assert_eq!(choose_format_with_settings(&f, None, true), Some(2));
+        assert_eq!(choose_format_with_settings(&f, None, false), Some(1));
+        // MJPEG still comes before YUY2 at a nearer rate.
+        let f = [fmt(Yuy2, 2592, 1944, 10), fmt(Mjpeg, 2592, 1944, 30)];
+        assert_eq!(choose_format_with_settings(&f, None, false), Some(1));
     }
 
     #[test]
