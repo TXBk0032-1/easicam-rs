@@ -49,7 +49,7 @@ cargo build --release
 | `easicam.exe status` | 查询常驻进程是否响应 |
 | `easicam.exe release` | 请求释放摄像头，供旧版展台接管 |
 | `easicam.exe quit` | 请求退出常驻进程 |
-| `easicam.exe probe [WxH] [--native]` | 列出摄像头和格式，从冷启动连续采集 10 秒，输出帧率、亮度变化、帧积压和每帧耗时；`--native` 不解码，只测设备本身的帧率 |
+| `easicam.exe probe [WxH] [--native]`<br>`easicam.exe probe [WxH] --upload` | 列出摄像头和格式，从冷启动连续采集 10 秒，输出帧率、亮度变化、帧积压和每帧耗时；`--native` 不解码，只测设备本身的帧率；`--upload` 不开摄像头，只测本机 GPU 两种上传画面方式的耗时 |
 
 `probe` 会打开摄像头，请先用 `quit` 退出常驻进程，或关闭其他占用设备的展台软件。可选参数 `WxH`（例如 `1920x1080`）指定分辨率，便于比较不同格式下自动曝光的收敛速度。Release 版是窗口程序，需要重定向才能看到输出：
 

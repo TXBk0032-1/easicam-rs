@@ -5,9 +5,10 @@
 //! - `easicam status`    probe the resident process
 //! - `easicam release`   ask the resident process to release the camera
 //! - `easicam quit`      ask the resident process to exit
-//! - `easicam probe [WxH] [--native]` list cameras, then stream the presenter for 10 s from a cold
+//! - `easicam probe [WxH] [--native|--upload]` list cameras, then stream the presenter for 10 s from a cold
 //!   start: frame rate, brightness over time and how far frames fall behind; with
-//!   `--native`, only the device's own rate, without decoding
+//!   `--native`, only the device's own rate, without decoding; with `--upload`, no
+//!   camera: how fast this GPU takes frames of that size
 //!
 //! The resident process drives the real presenter window and Media Foundation capture
 //! ([`easicam::platform::LivePlatform`]).
@@ -65,7 +66,7 @@ mod win {
     /// then ten seconds of the format the app would stream (or `size`, as `WxH`)
     /// from a cold start: frame rate, mean brightness and how far frames fall
     /// behind, to see how fast auto exposure settles. Frames are not kept.
-    fn probe(size: Option<&str>, native: bool) -> windows::core::Result<String> {
+    fn probe(size: Option<&str>, native: bool, upload: bool) -> windows::core::Result<String> {
         use easicam::mf::{self, Camera, MfThread, Read};
         use std::time::{Duration, Instant};
         let bad_size = || {
@@ -84,6 +85,14 @@ mod win {
             }
             None => None,
         };
+        if upload {
+            // The GPU only: no camera is opened.
+            let (w, h) = size.unwrap_or((3264, 2448));
+            for line in easicam::live_texture::benchmark(w, h, 40)? {
+                println!("{line}");
+            }
+            return Ok("upload benchmark done".into());
+        }
         let settings = easicam::storage::Store::read_settings().unwrap_or_default();
         let _mf = MfThread::init()?;
         let devices = mf::enumerate()?;
@@ -308,8 +317,10 @@ mod win {
             Some("probe") => {
                 let rest: Vec<String> = std::env::args().skip(2).collect();
                 let native = rest.iter().any(|a| a == "--native");
+                let upload = rest.iter().any(|a| a == "--upload");
                 let size = rest.iter().find(|a| !a.starts_with("--"));
-                probe(size.map(String::as_str), native).map_err(|e| io::Error::other(e.to_string()))
+                probe(size.map(String::as_str), native, upload)
+                    .map_err(|e| io::Error::other(e.to_string()))
             }
             _ => {
                 eprintln!("usage: easicam <resident|show|status|release|quit|probe>");

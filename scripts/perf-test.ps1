@@ -8,7 +8,9 @@ undecoded) and `easicam probe <size>` (decoded and converted to BGRA, as the app
 does). With -Window it then starts the app, waits while you use it at the size you
 want to check, and collects the `perf` lines the app logs every 10 s: capture
 (read/decode, convert, frames the window had not taken yet) and window (upload,
-draw, arrival to screen).
+draw, arrival to screen). -Upload copy has the window copy frames the old way, to
+compare. Before the camera runs, `probe --upload` times this GPU on both ways
+without opening any camera.
 
 The presenter must be free: close the original EasiCamera first. The script stops
 EasiCam's resident process itself. No frames are saved.
@@ -22,6 +24,8 @@ param(
     [string[]]$Sizes = @('3264x2448', '1920x1080'),
     [switch]$Window,
     [int]$WindowSeconds = 45,
+    [ValidateSet('texture', 'copy')]
+    [string]$Upload = 'texture',
     [string]$Report = (Join-Path $env:TEMP ("easicam-perf-{0:yyyyMMdd-HHmmss}.txt" -f (Get-Date)))
 )
 
@@ -61,6 +65,12 @@ $quit = Invoke-EasiCam @('quit')
 Write-Report "quit: $($quit.Output -join ' ')"
 Start-Sleep -Seconds 2
 
+Write-Report ''
+Write-Report '== GPU upload, no camera =='
+foreach ($size in @($Sizes | Select-Object -First 1)) {
+    (Invoke-EasiCam @('probe', $size, '--upload')).Output | ForEach-Object { Write-Report $_ }
+}
+
 $listed = $false
 foreach ($size in $Sizes) {
     Write-Report ''
@@ -82,8 +92,10 @@ foreach ($size in $Sizes) {
 
 if ($Window) {
     Write-Report ''
-    Write-Report "== app window, $WindowSeconds s =="
+    Write-Report "== app window, $WindowSeconds s, upload $Upload =="
     $since = Get-Date
+    # The resident process the launcher starts inherits this.
+    $env:EASICAM_UPLOAD = $Upload
     Start-Process -FilePath $exePath -ArgumentList 'show'
     Write-Host "Use the app now at the resolution to check (writing on it too, if you like)."
     Start-Sleep -Seconds $WindowSeconds
