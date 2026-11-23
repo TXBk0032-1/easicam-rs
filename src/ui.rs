@@ -266,7 +266,10 @@ pub fn default_items() -> Vec<Item> {
 }
 
 /// Entries of the main menu (button "菜单").
-const MENU: [(Command, &str, Icon); 3] = [
+///
+/// 「设置」原版菜单里没有，这里多放一个，教师在左下角也能打开设置。
+const MENU: [(Command, &str, Icon); 4] = [
+    (Command::Settings, "设置", Icon::Settings),
     (Command::Help, "帮助", Icon::Help),
     (Command::About, "关于我们", Icon::About),
     (Command::Exit, "退出", Icon::Exit),
@@ -349,6 +352,8 @@ pub struct Model {
     panel_progress: f32,
     panel_transition: Option<PanelTransition>,
     menu_open: bool,
+    /// 设置是从左下角菜单打开的：表单就开在菜单按钮上方。
+    settings_from_menu: bool,
     hover: Option<Hit>,
     pressed: Option<Hit>,
     /// When the current press started, for long-press menus.
@@ -444,6 +449,7 @@ impl Model {
             panel_progress: 0.0,
             panel_transition: None,
             menu_open: false,
+            settings_from_menu: false,
             hover: None,
             pressed: None,
             pressed_at: None,
@@ -1157,10 +1163,16 @@ impl Model {
                 if cmd != Command::Menu {
                     self.menu_open = false;
                 }
+                if cmd == Command::Settings {
+                    self.settings_from_menu = false;
+                }
                 self.run(cmd)
             }
             Hit::Entry(cmd) => {
                 self.menu_open = false;
+                if cmd == Command::Settings {
+                    self.settings_from_menu = true;
+                }
                 self.run(cmd)
             }
             Hit::Tab(t) => {
@@ -1733,10 +1745,10 @@ impl Model {
             l.menu = Some((rect, entries));
         }
         if let Some(popup) = self.popup.filter(|_| self.form_open()) {
-            let anchor_command = if popup == Popup::Adjust {
-                Command::Adjust
-            } else {
-                Command::Settings
+            let anchor_command = match popup {
+                Popup::Adjust => Command::Adjust,
+                _ if self.settings_from_menu => Command::Menu,
+                _ => Command::Settings,
             };
             if let Some(anchor) = l
                 .items
@@ -2629,6 +2641,34 @@ mod tests {
             Some(Command::Exit)
         );
         assert!(!m.menu_open);
+    }
+
+    /// 左下角菜单里的「设置」打开设置表单，开在菜单按钮上方。
+    #[test]
+    fn the_menu_opens_the_settings_above_itself() {
+        let mut m = model();
+        click_item(&mut m, "menu");
+        let (_, entries) = m.layout().menu.unwrap();
+        assert_eq!(entries[0].0, Command::Settings);
+        assert_eq!(entries[0].1, "设置");
+        let settings = entries[0].3;
+        assert_eq!(click(&mut m, centre(settings)), None);
+        assert!(!m.menu_open);
+        assert_eq!(m.popup, Some(Popup::Settings));
+        let (menu_x, _) = center_of(&m, "menu");
+        let (toolbar_x, _) = center_of(&m, "settings");
+        let form = m.layout().form.expect("the form").rect;
+        let form_x = form.x + form.w / 2.0;
+        assert!(
+            (form_x - menu_x).abs() < (form_x - toolbar_x).abs(),
+            "{form:?} {menu_x} {toolbar_x}"
+        );
+        // 工具条上的「设置」照旧开在它自己上方。
+        click_item(&mut m, "settings");
+        assert_eq!(m.popup, None);
+        click_item(&mut m, "settings");
+        let form = m.layout().form.expect("the form").rect;
+        assert!((form.x + form.w / 2.0 - toolbar_x).abs() < 1.0);
     }
 
     #[test]
