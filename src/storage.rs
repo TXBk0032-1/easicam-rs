@@ -225,9 +225,35 @@ impl Store {
             ImageFormat::Bmp => "bmp",
             _ => "jpg",
         };
+        self.copy_managed(source, extension, decoded.width(), decoded.height())
+    }
+
+    /// Copies a video into the managed photo tree: the same dated folders,
+    /// registry, retention and deletion as photos. The caller has checked that
+    /// it plays and gives its frame size. The copy keeps the source's
+    /// extension, lowercased, which is what tells a video from a photo.
+    pub fn import_video(&self, source: &Path, width: u32, height: u32) -> io::Result<SavedPhoto> {
+        let extension = source
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "video has no usable extension")
+            })?;
+        self.copy_managed(source, &extension, width, height)
+    }
+
+    /// Copy `source` byte for byte to a new managed `extension` file and
+    /// register it; nothing is left behind when either step fails.
+    fn copy_managed(
+        &self,
+        source: &Path,
+        extension: &str,
+        width: u32,
+        height: u32,
+    ) -> io::Result<SavedPhoto> {
         let (id, photo_root, path, created) = self.new_photo_path(extension)?;
-        let width = decoded.width();
-        let height = decoded.height();
         let temp = temp_path(&path);
         let result = (|| {
             let mut input = BufReader::new(File::open(source)?);
@@ -1184,6 +1210,67 @@ mod tests {
         );
         assert_eq!(listed.iter().map(|p| p.width).collect::<Vec<_>>(), [1, 2]);
         assert!(broken.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn video_import_is_a_dated_managed_copy_that_keeps_its_kind() {
+        let (store, root) = temp_store();
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("实验.MP4");
+        fs::write(&source, b"not decoded by the store").unwrap();
+        let image = root.join("before.png");
+        RgbaImage::from_pixel(1, 1, image::Rgba([1, 1, 1, 255]))
+            .save(&image)
+            .unwrap();
+        let photo = store.import_photo(&image).unwrap();
+        let video = store.import_video(&source, 1280, 720).unwrap();
+        assert!(source.exists(), "the teacher's file stays where it was");
+        assert_eq!(fs::read(&video.path).unwrap(), fs::read(&source).unwrap());
+        assert_eq!(video.path.extension().unwrap(), "mp4");
+        let day = video.path.parent().unwrap();
+        assert_eq!(
+            day.file_name().unwrap().to_string_lossy(),
+            Local::now().format("%Y-%m-%d").to_string()
+        );
+        assert_eq!(day.parent().unwrap(), store.settings().photo_dir);
+        let listed = store.list_photos();
+        assert_eq!(listed.last(), Some(&video));
+        assert_eq!((video.width, video.height), (1280, 720));
+        assert_eq!(listed[0].id, photo.id);
+        assert!(store.delete_photo(video.id).unwrap());
+        assert!(!video.path.exists());
+        for bad in ["clip", "clip.", "clip.m p4"] {
+            let path = root.join(bad);
+            fs::write(&path, b"x").unwrap();
+            assert!(store.import_video(&path, 1, 1).is_err(), "{bad}");
+        }
+        assert!(store.import_video(&root.join("missing.mp4"), 1, 1).is_err());
+        assert_eq!(store.list_photos().len(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn retention_deletes_old_videos_like_photos() {
+        let (store, root) = temp_store();
+        let photo_dir = store.settings().photo_dir;
+        let old = Local::now() - chrono::Duration::days(181);
+        let relative = PathBuf::from(old.format("%Y-%m-%d").to_string()).join("old.wmv");
+        let old_path = photo_dir.join(&relative);
+        fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+        fs::write(&old_path, b"managed video").unwrap();
+        let mut registry = Registry::default();
+        registry.photos.push(ManagedPhoto {
+            id: 1,
+            photo_root: photo_dir,
+            relative_path: relative,
+            created: old,
+            width: 640,
+            height: 480,
+        });
+        cleanup_expired(&mut registry, Some(180), Local::now().date_naive()).unwrap();
+        assert!(!old_path.exists());
+        assert!(registry.photos.is_empty());
         let _ = fs::remove_dir_all(root);
     }
 
