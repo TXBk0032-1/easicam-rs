@@ -8,8 +8,9 @@ undecoded) and `easicam probe <size>` (decoded and converted to BGRA, as the app
 does). With -Window it then starts the app, waits while you use it at the size you
 want to check, and collects the `perf` lines the app logs every 10 s: capture
 (read/decode, convert, frames the window had not taken yet) and window (upload,
-draw, arrival to screen). -Upload copy has the window copy frames the old way, to
-compare. Before the camera runs, `probe --upload` times this GPU on both ways
+draw, arrival to screen). The window times both ways of getting frames onto the
+GPU on its first frames and keeps the faster; -Upload copy or -Upload texture
+names one instead, to compare. Before the camera runs, `probe --upload` times this GPU on both ways
 without opening any camera.
 
 The presenter must be free: close the original EasiCamera first. The script stops
@@ -24,8 +25,8 @@ param(
     [string[]]$Sizes = @('3264x2448', '1920x1080'),
     [switch]$Window,
     [int]$WindowSeconds = 45,
-    [ValidateSet('texture', 'copy')]
-    [string]$Upload = 'texture',
+    [ValidateSet('auto', 'texture', 'copy')]
+    [string]$Upload = 'auto',
     [string]$Report = (Join-Path $env:TEMP ("easicam-perf-{0:yyyyMMdd-HHmmss}.txt" -f (Get-Date)))
 )
 
@@ -95,7 +96,11 @@ if ($Window) {
     Write-Report "== app window, $WindowSeconds s, upload $Upload =="
     $since = Get-Date
     # The resident process the launcher starts inherits this.
-    $env:EASICAM_UPLOAD = $Upload
+    if ($Upload -eq 'auto') {
+        Remove-Item Env:EASICAM_UPLOAD -ErrorAction SilentlyContinue
+    } else {
+        $env:EASICAM_UPLOAD = $Upload
+    }
     Start-Process -FilePath $exePath -ArgumentList 'show'
     Write-Host "Use the app now at the resolution to check (writing on it too, if you like)."
     Start-Sleep -Seconds $WindowSeconds
@@ -103,9 +108,13 @@ if ($Window) {
         Where-Object {
             $_ -match '^(\S+ \S+)' -and
             [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss.fff', $null) -ge $since -and
-            $_ -match 'perf |opened |renderer:|capture output'
+            $_ -match 'perf |opened |renderer:|capture output|live upload|live texture'
         } |
         ForEach-Object { Write-Report $_ }
+    # End the session normally: a killed one leaves a recovery prompt that holds the
+    # next start's window until someone answers it.
+    $quit = Invoke-EasiCam @('quit')
+    Write-Report "quit: $($quit.Output -join ' ')"
 }
 
 Write-Host ''
