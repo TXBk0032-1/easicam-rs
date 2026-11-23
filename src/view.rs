@@ -1790,7 +1790,7 @@ impl Ui {
                 );
             },
             PenColor(_) | PenWidth(_) | Menu | Mode(_) | OpenCountdown | Adjust | Settings
-            | TogglePanel | Custom(_) => {}
+            | TogglePanel | Custom(_) | OpenScan | StartScan(_) | ExitScan | Rescan => {}
         }
         self.dirty = true;
         self.sync_model();

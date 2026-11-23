@@ -26,6 +26,9 @@ use form::Form;
 #[path = "ui_palette.rs"]
 mod palette;
 use palette::Palette;
+#[path = "ui_scan.rs"]
+mod scan;
+pub use scan::{AREA_EDGE, AREA_FILL, ScanState};
 
 const PANEL_TRANSITION_DURATION: Duration = Duration::from_millis(220);
 /// WPF Popup PopupAnimation="Fade": opacity 0 -> 1 over 150 ms on open.
@@ -109,6 +112,14 @@ pub enum Command {
     About,
     Exit,
     Import,
+    /// 自动扫描 on the toolbar: the mode dialog.
+    OpenScan,
+    /// A mode was chosen in the dialog: start scanning.
+    StartScan(crate::doc_scan::Kind),
+    /// 退出扫描.
+    ExitScan,
+    /// 重新扫描, after the scan gave up.
+    Rescan,
     /// Handled by the extension that registered the item.
     Custom(&'static str),
 }
@@ -211,6 +222,8 @@ pub fn default_items() -> Vec<Item> {
             Center,
             92.0,
         ),
+        // ImageEnhanceDisplayToolBarItem, between the countdown and the lamp.
+        Item::new("scan", "自动扫描", Icon::Scan, C::OpenScan, Center, 101.0),
         Item::new("light", "展台灯", Icon::Light, C::Light, Center, 121.0),
         Item::new("adjust", "画面调节", Icon::Adjust, C::Adjust, Center, 131.0).separated(),
         Item::new(
@@ -269,6 +282,11 @@ enum Hit {
     /// 色板 title row (drag to move) and its close button.
     PaletteTitle,
     PaletteClose,
+    /// 自动扫描's mode dialog: a mode, and its close button.
+    ScanMode(crate::doc_scan::Kind),
+    ScanClose,
+    /// 退出扫描 or 重新扫描.
+    ScanButton(Command),
     /// Inside a panel or popup but on nothing clickable.
     Absorb,
 }
@@ -392,6 +410,10 @@ pub struct Model {
     size: (f32, f32),
     clear_drag_start: Option<f32>,
     clear_drag_progress: f32,
+    /// A running scan (自动扫描), as the window reports it.
+    pub scan: Option<ScanState>,
+    /// 自动扫描's mode dialog is open.
+    scan_dialog: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -461,6 +483,8 @@ impl Model {
             size: (0.0, 0.0),
             clear_drag_start: None,
             clear_drag_progress: 0.0,
+            scan: None,
+            scan_dialog: false,
         };
         for item in default_items() {
             m.add_item(item);
@@ -744,8 +768,13 @@ impl Model {
     /// Take-photo while a photo is shown: 4419 shows 返回直播画面即可拍照 and
     /// RaiseTryToSetSelectedItemVisible (open the sidebar, scroll to the photo).
     pub fn remind_return_to_live(&mut self) {
+        self.remind_live("返回直播画面即可拍照");
+    }
+
+    /// Say `text`, open the sidebar and bring the shown photo into its view.
+    fn remind_live(&mut self, text: &str) {
         self.popup = None;
-        self.show_toast("返回直播画面即可拍照");
+        self.show_toast(text);
         self.show_photo_sidebar();
         if let Some(index) = self
             .selected_photo
@@ -985,6 +1014,7 @@ impl Model {
         self.palette_pos = None;
         self.palette_drag = None;
         self.toast = None;
+        self.scan_dialog = false;
     }
 
     /// Returns true if the hover highlight changed.
@@ -1168,8 +1198,35 @@ impl Model {
                 }
                 Some(Command::SelectCamera(i))
             }
+            Hit::ScanClose => {
+                self.scan_dialog = false;
+                None
+            }
+            Hit::ScanMode(kind) => {
+                self.scan_dialog = false;
+                Some(Command::StartScan(kind))
+            }
+            Hit::ScanButton(cmd) => Some(cmd),
             Hit::Absorb => None,
         }
+    }
+
+    /// Whether `item` is on the toolbar now: 自动扫描 only for a Seewo
+    /// presenter (SeewoCameraButtonVisibilityConverter), and while scanning
+    /// only the right bar (the ImageEnhance function module).
+    fn item_shown(&self, item: &Item) -> bool {
+        (item.command != Command::OpenScan || self.camera_is_seewo)
+            && (self.scan.is_none() || item.group == Group::Right)
+    }
+
+    /// Whether 自动扫描's mode dialog is open.
+    pub fn scan_dialog_open(&self) -> bool {
+        self.scan_dialog
+    }
+
+    /// Close 自动扫描's mode dialog: 4419 does on a camera switch.
+    pub fn close_scan_dialog(&mut self) {
+        self.scan_dialog = false;
     }
 
     fn run(&mut self, cmd: Command) -> Option<Command> {
@@ -1209,6 +1266,15 @@ impl Model {
                 self.remind_return_to_live()
             }
             Command::OpenCountdown => self.popup = toggle_popup(self.popup, Popup::Countdown),
+            // SlideToButtonDisabledConverter: only on the live picture.
+            Command::OpenScan if !self.is_live || self.compare => {
+                self.remind_live("返回直播画面即可使用")
+            }
+            Command::OpenScan => {
+                self.popup = None;
+                self.menu_open = false;
+                self.scan_dialog = true;
+            }
             Command::Countdown(_) => {
                 self.popup = None;
                 return Some(cmd);
@@ -1325,7 +1391,20 @@ impl Model {
     }
 
     fn hit_test(&self, x: f32, y: f32) -> Option<Hit> {
+        if self.scan_dialog {
+            return self.scan_dialog_hit(x, y);
+        }
         let l = self.layout();
+        if self.scan.is_some() {
+            // Scanning: only 退出扫描／重新扫描 work; the right bar and the
+            // sidebar stay in sight but take nothing.
+            if let Some((cmd, ..)) = self.scan_buttons().into_iter().find(|b| b.2.contains(x, y)) {
+                return Some(Hit::ScanButton(cmd));
+            }
+            let on_ui = l.panels.iter().any(|p| p.contains(x, y))
+                || l.side.as_ref().is_some_and(|s| s.rect.contains(x, y));
+            return on_ui.then_some(Hit::Absorb);
+        }
         if let Some(hit) = l.form.as_ref().and_then(|f| Self::form_hit(f, x, y)) {
             return Some(hit);
         }
@@ -1396,7 +1475,7 @@ impl Model {
         let group_width = |g: Group| {
             self.items
                 .iter()
-                .filter(|i| i.group == g)
+                .filter(|i| i.group == g && self.item_shown(i))
                 .enumerate()
                 .map(|(n, i)| {
                     if g == Group::Right {
@@ -1463,7 +1542,7 @@ impl Model {
                     .items
                     .iter()
                     .enumerate()
-                    .filter(|(_, item)| item.group == Group::Right)
+                    .filter(|(_, item)| item.group == Group::Right && self.item_shown(item))
                     .enumerate()
                 {
                     if index > 0 {
@@ -1497,7 +1576,7 @@ impl Model {
                 .items
                 .iter()
                 .enumerate()
-                .filter(|(_, i)| i.group == g)
+                .filter(|(_, i)| i.group == g && self.item_shown(i))
                 .enumerate()
             {
                 if item.panel_break && n > 0 {
@@ -1716,6 +1795,9 @@ impl Model {
     pub fn draw_base(&self, c: &mut dyn Canvas) {
         let m = self.metrics;
         let l = self.layout();
+
+        // The scan's tips lie on the picture, under the toolbar.
+        self.draw_scan_tips(c);
 
         if !self.has_frame {
             let r = self.video_rect();
@@ -1964,6 +2046,9 @@ impl Model {
             c.fill_round_rect(r, th / 2.0, theme::TOAST_BG);
             c.text(t, r, m.label_size * 1.15, theme::TOAST_TEXT);
         }
+
+        // A modal window in 4419: over everything.
+        self.draw_scan_dialog(c);
     }
 
     /// Toolbar buttons of the left/centre groups, or of the right bar.
@@ -1986,6 +2071,8 @@ impl Model {
             };
             // 4419 shows the lamp only for presenters with one.
             let enabled = item.enabled
+                && self.scan.is_none()
+                && (item.command != Command::OpenScan || (self.is_live && !self.compare))
                 && (item.command != Command::Light || self.camera_is_seewo)
                 && (item.command != Command::Compare || self.compare || !self.rows().is_empty())
                 && (item.command != Command::ExportPhoto || self.selected_photo.is_some());
@@ -2385,6 +2472,7 @@ mod tests {
                 "撤销",
                 "拍照",
                 "倒计时",
+                "自动扫描",
                 "展台灯",
                 "画面调节",
                 "设置"

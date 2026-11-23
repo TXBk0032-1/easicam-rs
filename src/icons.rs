@@ -35,6 +35,8 @@ pub enum Icon {
     EmptyAlbumArrow,
     RotateLeft,
     RotateRight,
+    /// 自动扫描 (Geometry.ImageEnhance).
+    Scan,
     /// Drawn by an extension: `(canvas, box, colour, stroke width)`.
     Custom(fn(&mut dyn Canvas, Rect, Color, f32)),
 }
@@ -69,6 +71,7 @@ impl Icon {
             Icon::EmptyAlbumArrow => &seewo::EMPTY_ALBUM_ARROW,
             Icon::RotateLeft => &popup::ROTATE_LEFT,
             Icon::RotateRight => &popup::ROTATE_RIGHT,
+            Icon::Scan => &seewo::IMAGE_ENHANCE,
             Icon::Custom(f) => return f(c, r, color, stroke),
         };
         let scale = (r.w / vector.width).min(r.h / vector.height);
@@ -92,7 +95,7 @@ mod tests {
     use super::*;
     use crate::canvas::Recorder;
 
-    const ALL: [Icon; 23] = [
+    const ALL: [Icon; 24] = [
         Icon::Menu,
         Icon::Minimize,
         Icon::Move,
@@ -116,6 +119,7 @@ mod tests {
         Icon::Collapse,
         Icon::Import,
         Icon::EmptyAlbumArrow,
+        Icon::Scan,
     ];
 
     #[test]
