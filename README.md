@@ -49,7 +49,7 @@ cargo build --release
 | `easicam.exe status` | 查询常驻进程是否响应 |
 | `easicam.exe release` | 请求释放摄像头，供旧版展台接管 |
 | `easicam.exe quit` | 请求退出常驻进程 |
-| `easicam.exe probe [WxH]` | 列出摄像头和格式，从冷启动连续采集 10 秒，输出帧率、亮度变化和帧积压 |
+| `easicam.exe probe [WxH] [--native]` | 列出摄像头和格式，从冷启动连续采集 10 秒，输出帧率、亮度变化、帧积压和每帧耗时；`--native` 不解码，只测设备本身的帧率 |
 
 `probe` 会打开摄像头，请先用 `quit` 退出常驻进程，或关闭其他占用设备的展台软件。可选参数 `WxH`（例如 `1920x1080`）指定分辨率，便于比较不同格式下自动曝光的收敛速度。Release 版是窗口程序，需要重定向才能看到输出：
 
@@ -80,6 +80,12 @@ cargo build --release
 ## 日志与诊断
 
 诊断日志位于 `%APPDATA%\easicam\logs`，记录操作、错误和崩溃信息，包含本地时间和进程号。`current.log` 和 `previous.log` 各最多 5 MiB，总量不超过 10 MiB。反馈问题时请附上这两个文件；摄像头相关问题再附上 `probe` 的输出。
+
+直播时日志每 10 秒记一行 `perf`：采集线程（读取与解码、转 BGRA、窗口没来得及取走的帧）和窗口（上传、绘制、从到达到画出）各环节的次数和耗时。画面卡顿时，可在接展台的电脑上运行测试脚本，它依次测设备本身的帧率（`probe --native`）、解码后的帧率，加 `-Window` 再打开窗口收集 `perf` 行，结果写进一个报告文件：
+
+```powershell
+.\scripts\perf-test.ps1 -Exe .\easicam.exe -Sizes 3264x2448,1920x1080 -Window
+```
 
 ## 开发
 
