@@ -170,6 +170,8 @@ pub struct NativeRun {
     pub bytes: u64,
     /// From the first sample to the last.
     pub span: std::time::Duration,
+    /// A few of the samples as sent, in memory only, to time decoders on.
+    pub kept: Vec<Vec<u8>>,
 }
 
 /// Diagnostics: stream the format [`Camera::open`] would choose for `run`, as the
@@ -204,6 +206,7 @@ pub fn probe_native(
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
             reader.SetStreamSelection(STREAM, true)?;
             let (mut frames, mut bytes) = (0u32, 0u64);
+            let mut kept = Vec::new();
             let mut first = None;
             let mut last = std::time::Instant::now();
             let started = std::time::Instant::now();
@@ -222,12 +225,21 @@ pub fn probe_native(
                 first.get_or_insert(last);
                 frames += 1;
                 bytes += sample.GetTotalLength()? as u64;
+                if frames % 10 == 0 && kept.len() < 8 {
+                    let buffer = sample.ConvertToContiguousBuffer()?;
+                    let mut data = std::ptr::null_mut();
+                    let mut len = 0;
+                    buffer.Lock(&mut data, None, Some(&mut len))?;
+                    kept.push(std::slice::from_raw_parts(data, len as usize).to_vec());
+                    buffer.Unlock()?;
+                }
             }
             Ok(NativeRun {
                 format: *format,
                 frames,
                 bytes,
                 span: first.map_or_default(|f| last - f),
+                kept,
             })
         })();
         drop(source);

@@ -116,6 +116,23 @@ mod win {
                 Duration::from_secs(10),
             )?;
             let fps = run.frames.saturating_sub(1) as f64 / run.span.as_secs_f64().max(1e-9);
+            // Time WIC, which the app decodes MJPEG with, on the kept frames.
+            if run.format.subtype == easicam::camera::Subtype::Mjpeg && !run.kept.is_empty() {
+                let (w, h) = (run.format.width, run.format.height);
+                let wic = easicam::mjpeg::Wic::new()?;
+                let mut out = vec![0; w as usize * h as usize * 4];
+                let t = Instant::now();
+                let decoded = run
+                    .kept
+                    .iter()
+                    .filter(|jpeg| wic.decode(jpeg, w, h, &mut out).unwrap_or(false))
+                    .count();
+                println!(
+                    "WIC decoded {decoded} of {} kept frames to BGRA, {:.1} ms per frame",
+                    run.kept.len(),
+                    t.elapsed().as_secs_f64() * 1000.0 / run.kept.len() as f64
+                );
+            }
             return Ok(format!(
                 "native {:?} {}x{} @ {}/{}: {} frames, {fps:.1} fps, {:.0} KiB per frame, undecoded",
                 run.format.subtype,
@@ -212,7 +229,7 @@ mod win {
         let per_frame = |d: Duration| d.as_secs_f64() * 1000.0 / frames as f64;
         let convert = cam.convert_time.get();
         println!(
-            "per frame: {:.1} ms in read, of which {:.1} ms copying and converting to BGRA",
+            "per frame: {:.1} ms in read, of which {:.1} ms decoding or converting to BGRA",
             per_frame(read_time),
             per_frame(convert)
         );
