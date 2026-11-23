@@ -223,7 +223,7 @@ fn video_failed(path: &std::path::Path) -> String {
 /// frame is what its page shows until it plays.
 fn import_video(store: &Store, source: &std::path::Path) -> io::Result<(SavedPhoto, Frame)> {
     let (info, poster) = crate::video::probe(source)?;
-    let video = store.import_video(source, info.width, info.height)?;
+    let video = store.import_video(source, info.width, info.height, info.duration)?;
     Ok((video, frame_of(poster)))
 }
 
@@ -1178,6 +1178,12 @@ impl Ui {
                         .into_owned(),
                 )
             })
+            .collect();
+        self.model.video_durations = self
+            .photos
+            .iter()
+            .filter(|p| p.is_video())
+            .map(|p| (p.id, Duration::from_millis(p.duration_ms.unwrap_or(0))))
             .collect();
         self.model.selected_photo = match self.session.current().source {
             Source::Photo(id) => Some(id),
@@ -3732,6 +3738,8 @@ mod import_tests {
         };
         assert!(saved.is_video());
         assert_eq!((saved.width, saved.height), (64, 48));
+        let length = saved.duration_ms.unwrap();
+        assert!((2_900..=3_100).contains(&length), "{length}");
         assert_eq!((poster.width, poster.height), crate::video::PAGE);
         let WorkResult::Notice(1, text) = next(&worker) else {
             panic!("then the broken one");
