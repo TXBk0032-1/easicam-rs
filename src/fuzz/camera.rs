@@ -100,11 +100,10 @@ fn a_format_without_a_size_is_not_chosen_over_one_with() {
 }
 
 /// With the high-frame-rate preference off, a remembered size that the
-/// camera offers at several rates gets whichever comes last in the list:
-/// with the usual fastest-first order, the slowest. The choice should not
+/// camera offers at several rates got whichever came last in the list:
+/// with the usual fastest-first order, the slowest. The choice does not
 /// depend on the order Media Foundation lists them in.
 #[test]
-#[ignore = "缺陷 F-11：关闭高帧率优先时，同一分辨率有多档帧率会按枚举顺序取最后一档（常是最低帧率）"]
 fn choice_does_not_depend_on_the_order_formats_are_listed() {
     let mut rng = Rng::new(11);
     let mut mismatches = vec![];
