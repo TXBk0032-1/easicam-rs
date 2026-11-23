@@ -27,6 +27,8 @@ pub struct Settings {
     pub resolution: Option<(u32, u32)>,
     pub prefer_high_frame_rate: bool,
     pub device_link: Option<String>,
+    /// 多点墨迹：笔模式下分开落下的几根手指各写各的；关掉则同时只有一根手指写。
+    pub multi_touch_ink: bool,
 }
 
 impl Default for Settings {
@@ -37,6 +39,7 @@ impl Default for Settings {
             resolution: None,
             prefer_high_frame_rate: true,
             device_link: None,
+            multi_touch_ink: true,
         }
     }
 }

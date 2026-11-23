@@ -19,6 +19,9 @@
 //! a pen writes, touches on its picture are the hand resting on the board,
 //! as are those that came down just before it, even palm-sized ones.
 //!
+//! 设置里的「多点墨迹」关掉后，同时只有一根手指写：已有手指在写时，分开落下
+//! 的手指只是搁着。
+//!
 //! 写着字换了工具（比如另一根手指去点橡皮），按旧工具在写、在擦的手指马上
 //! 停下：写的那笔就此收笔留下，新工具立刻能擦掉它；手指改为搁着，抬起前不再
 //! 起作用。手掌和笔的橡皮头不随工具变，照旧擦。
@@ -99,6 +102,8 @@ pub struct Settings {
     /// The smallest touch, as (shorter side, longer side), taken for a palm;
     /// none turns palms off.
     pub palm: Option<(f32, f32)>,
+    /// 多点墨迹：分开落下的手指各写一笔；关掉则一根手指写着时别的手指不写。
+    pub multi_ink: bool,
 }
 
 /// What a contact does.
@@ -299,6 +304,13 @@ impl Touches {
                         }
                     }
                     Role::Gesture
+                } else if !settings.multi_ink
+                    && self
+                        .contacts
+                        .values()
+                        .any(|c| c.device == Device::Touch && c.role == Role::Ink)
+                {
+                    Role::Resting
                 } else {
                     Role::Ink
                 }
@@ -552,6 +564,7 @@ mod tests {
         palm_boost: 1.0,
         dip: 1.0,
         palm: Some((50.0, 70.0)),
+        multi_ink: true,
     };
 
     /// A 1000x500 picture filling a 1000x500 window: window and image pixels
@@ -647,6 +660,45 @@ mod tests {
         assert_eq!(strokes.len(), 2, "the cancelled one is dropped");
         assert_eq!(strokes[0].points[0], Point { x: 700.0, y: 300.0 });
         assert_eq!(strokes[1].points.len(), 11);
+    }
+
+    /// 关掉多点墨迹：一根手指写着时，分开落下的手指不写，抬起后才轮到别的
+    /// 手指写；双指同时落下照旧缩放，手掌照旧擦。
+    #[test]
+    fn with_multi_ink_off_one_finger_writes_at_a_time() {
+        let (mut s, r) = board();
+        let mut t = Touches::default();
+        let one = Settings {
+            multi_ink: false,
+            ..PEN
+        };
+        t.down(&mut s, &one, r, 1, Device::Touch, at(100.0, 100.0, 0.0));
+        for k in 1..10 {
+            let x = 100.0 + 10.0 * k as f32;
+            t.moved(&mut s, &one, 1, at(x, 100.0, k as f64));
+        }
+        t.down(&mut s, &one, r, 2, Device::Touch, at(700.0, 300.0, 900.0));
+        assert_eq!(t.role(2), Some(Role::Resting));
+        t.moved(&mut s, &one, 2, at(750.0, 300.0, 910.0));
+        assert_eq!(s.current().pending().count(), 1);
+        let mut palm = at(500.0, 400.0, 920.0);
+        palm.contact = Some((80.0, 100.0));
+        t.down(&mut s, &one, r, 3, Device::Touch, palm);
+        assert!(matches!(t.role(3), Some(Role::Erase(_))));
+        t.up(&mut s, 3, false);
+        t.up(&mut s, 1, false);
+        t.down(&mut s, &one, r, 4, Device::Touch, at(300.0, 300.0, 1000.0));
+        assert_eq!(t.role(4), Some(Role::Ink));
+        t.up(&mut s, 4, false);
+        t.up(&mut s, 2, false);
+        assert_eq!(s.current().strokes.len(), 2);
+        // 同时落下的两根手指照旧缩放。
+        t.down(&mut s, &one, r, 5, Device::Touch, at(400.0, 250.0, 2000.0));
+        t.down(&mut s, &one, r, 6, Device::Touch, at(600.0, 250.0, 2060.0));
+        assert_eq!(
+            (t.role(5), t.role(6)),
+            (Some(Role::Gesture), Some(Role::Gesture))
+        );
     }
 
     /// 一根手指写着，另一根去点橡皮：写的那笔收笔留下，马上能擦；写字的手指

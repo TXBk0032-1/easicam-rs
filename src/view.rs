@@ -631,6 +631,7 @@ fn ui_main(
     model.retention_enabled = settings.retention_days.is_some();
     model.retention_days = settings.retention_days.unwrap_or(180).min(u16::MAX as u32) as u16;
     model.prefer_high_frame_rate = settings.prefer_high_frame_rate;
+    model.multi_ink = settings.multi_touch_ink;
     let (w, h) = client_size(hwnd);
     model.resize(w as f32, h as f32);
     let renderer = Renderer::Gdi;
@@ -1348,6 +1349,7 @@ impl Ui {
         self.model.retention_days =
             settings.retention_days.unwrap_or(180).min(u16::MAX as u32) as u16;
         self.model.prefer_high_frame_rate = settings.prefer_high_frame_rate;
+        self.model.multi_ink = settings.multi_touch_ink;
         self.model.storage_path = settings.photo_dir.display().to_string();
         self.sync_media();
     }
@@ -2080,6 +2082,13 @@ impl Ui {
             SetMirror(on) => {
                 self.session.current_mut().transform.mirror = on;
             }
+            SetMultiInk(on) => {
+                let mut s = self.store.settings();
+                s.multi_touch_ink = on;
+                if let Err(e) = self.store.save_settings(s) {
+                    self.toast(hwnd, format!("设置保存失败：{e}"));
+                }
+            }
             FocusAuto => {
                 self.focus_auto = true;
                 self.control(DeviceCommand::Focus(true))
@@ -2242,6 +2251,7 @@ impl Ui {
             palm_boost: if self.screen_width < 2000.0 { 1.2 } else { 1.0 },
             dip: self.model.metrics.radius / crate::theme::Metrics::BASE.radius,
             palm: self.palm,
+            multi_ink: self.model.multi_ink,
         }
     }
     /// Pointer `id` is pressing something: the toolbar, a cell or a picture.

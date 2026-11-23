@@ -280,7 +280,15 @@ impl Model {
                 enabled: open && !self.resolutions.is_empty(),
                 controls: vec![combo(ComboId::Resolution, resolution)],
             },
-            // Not in 4419's menu: the rewrite's own photo storage settings.
+            // 原版设置里没有，是重写版自己的：多点墨迹和照片存储。
+            Row {
+                label: "多点墨迹",
+                enabled: true,
+                controls: pair(
+                    ("启用", C::SetMultiInk(true), self.multi_ink),
+                    ("不启用", C::SetMultiInk(false), !self.multi_ink),
+                ),
+            },
             Row {
                 label: "照片位置",
                 enabled: true,

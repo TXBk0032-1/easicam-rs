@@ -16,6 +16,7 @@ fn settings(rng: &mut Rng) -> Settings {
         palm_boost: *rng.pick(&[1.0, 1.2]),
         dip: *rng.pick(&[1.0, 1.5, 2.0]),
         palm: rng.chance(0.8).then_some((48.0, 52.0)),
+        multi_ink: rng.chance(0.7),
     }
 }
 
@@ -278,6 +279,7 @@ fn a_palm_beside_a_writing_finger_leaves_it_writing() {
         palm_boost: 1.0,
         dip: 1.0,
         palm: Some((48.0, 52.0)),
+        multi_ink: true,
     };
     let at = |x: f32, time: f64, contact: Option<(f32, f32)>| Sample {
         point: Point { x, y: 100.0 },
