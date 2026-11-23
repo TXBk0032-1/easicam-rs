@@ -85,10 +85,10 @@ const PREDICT_SLOWEST: f64 = 0.08;
 /// How far smoothed ink may stray from its true curve, in pixels; Direct2D
 /// flattens curves to the same tolerance.
 const INK_TOLERANCE: f32 = 0.25;
-/// The eraser in DIP on a 1920-pixel screen (the original's
-/// EraserSettings.DefaultEraserSize); it follows the screen's width, not its
-/// DPI nor the zoom.
-const ERASER_DIP: (f32, f32) = (48.0, 72.0);
+/// 1920 像素宽屏上的橡皮大小（DIP）：原版 EraserSettings.DefaultEraserSize
+/// （48×72）的两倍，原版的用起来太小。随屏幕宽度变，不随 DPI 和缩放变；手掌
+/// 橡皮按它放大，所以也一并大了一倍。
+const ERASER_DIP: (f32, f32) = (96.0, 144.0);
 /// The smallest touch taken for a palm, shorter and longer side in mm: wider
 /// than a thumb pressed flat, narrower than the side of a fist.
 const PALM_MM: (f32, f32) = (25.0, 35.0);
@@ -4560,8 +4560,8 @@ mod d2d_tests {
                 write: &o.write,
                 formats: &mut o.formats,
             };
-            // 48 by 72 on a screen 2304 wide, drawn 1.6 times its 30 by 45.
-            let size = eraser_px(2304.0);
+            // 1152 像素宽屏上是 48×72，按它 30×45 的 1.6 倍画。
+            let size = eraser_px(1152.0);
             assert_eq!(size, (48.0, 72.0));
             o.ctx.BeginDraw();
             o.ctx.Clear(Some(&D2D1_COLOR_F {
