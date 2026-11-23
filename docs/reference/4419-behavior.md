@@ -115,3 +115,49 @@
 
 - **以本程序为主**：停用守护进程自启（改的是用户机器的启动项，须由用户决定），白板的“展台”请求改由本程序响应；原版可手动打开，本程序发现原版进程后自动释放摄像头。
 - **以原版为主**：保留守护进程，本程序不再响应 Key3，并在发现原版进程时自动释放摄像头。
+
+## 9. 导入视频与播放
+
+来源：`EasiCamera.UI.dll`（`ImportExplorer`、`FileFilterExtension`、`MediaEditor`、`MainWindow`、`ContrastViewControl`、`SlideManagerView`）、`EasiCamera.Business.dll`（`SlideHelper.InsertVideoSlide`、`CreateSlideItem`）、`EasiCamera.Control.dll`（`Video`）、`EasiCamera.Util.dll`（`FileUtil`）、`Cvte.MediaUtility.exe`（`MediaUtil`、`VideoCaptureByD3D`）、`Cvte.EasiUI.dll`（`TimeFormatConverter`）。BAML 用 `work/ui-reference/decompile-baml.ps1` 反编译到 `work/reference-4419/video-xaml/`；程序集反编译在 `work/reference-4419/control-project`、`ui-project`、`cvte-windows-media`、`cvte-mediautility`。`MfxPlayer.dll`/`MfxPlayerNative.dll` 只用于无线展台的 RTSP 画面，与导入视频无关。
+
+### 入口与格式
+
+- 入口与导入图片相同：侧栏的导入框打开 `ImportExplorer`，标题“选择文件导入”（`Lang.EasiExplorer.ImportTitle`），多选，右上“类型：”下拉框依次为 图片／视频／全部，默认“全部”。
+- `FileFilterExtension.VideoFilter = *.rm;*.rmvb;*.wmv;*.avi;*.mp4;*.3gp;*.mkv;*.flv`；“全部”还含音频扩展名，但 `ImportExplorer.InsertImages` 只处理 `FileUtil.ImageType`（png、bmp、jpg、jpeg）与 `FileUtil.VideoType`（同上 8 种），选中的音频被忽略。
+- 选中的文件按顺序处理：图片复制进照片目录（`CopyImage`）再插入；视频调用 `SlideHelper.InsertVideoSlide(原路径)`，**不复制**，直接引用用户的原文件。
+- 解码走 DirectShow：`Cvte.Windows.Media.Controls.MediaUriElement`，随安装包带 LAV Filters（`codecs/`）与 ffdshow，因此上述 8 种都能放。
+
+### 侧栏与缩略图
+
+- 每个视频是一页 `TransformSlide`，与照片一起排在侧栏列表里，序号照常编号（“视频”字样 `Lang.Sidebar.VideoTag` 只用于对比模式列表中的直播项）。
+- 缩略图：`Video.InitializeVideoThumbnail` 在后台启动 `Cvte.MediaUtility.exe` 取第 2 秒的帧，存为临时 JPG；视频不足 2 秒时取 min(1 秒, 时长)。取到后才把它登记进图库（`ImageOriginalSource.Video`，原图路径为视频文件）。
+- `SlideManagerView` 视频项在缩略图底部叠一条时长：高度为缩略图高的 1/5（FHD 30），黑底，整条不透明度 0.4，白字右对齐，FHD 字号 16、右边距 8（窄屏 21/12/5.6，HD 26/14/7，UHD 48/24/13）。
+- 时长格式 `TimeFormatConverter`：小时数为 0 时 `mm:ss`，否则 `hh:mm:ss`。
+
+### 画面与播放
+
+- `Video` 元素 1280×720、黑底，内含缩略图（Stretch=Fill）、播放器和居中的播放按钮：64×64 的 `Image.PlayVideo`（白色 80% 三角，无底圆），不随画布缩放。未播放时显示。
+- 状态 `PlayState`：Close、Stop、Play、Pause。初始 Stop，显示缩略图；默认音量 0.5。
+- 播放：从当前位置播放并显示播放器；暂停：停在当前帧；播放到结尾（MediaEnded）：Stop，回到开头并重新显示缩略图和播放按钮。
+- 离开这一页（切到别的照片、返回直播）时元素卸载，`Unloaded` 调 `Stop`：再回来从头开始。
+- 打开失败（MediaFailed）：提示“文件 {0} 已损坏，导入失败”（`Lang.FileExplorer.ImportVideoFailed`），删除这一页；原版还会尝试删除该视频文件。
+- 视频页与照片页一样可批注、撤销、清屏、旋转、缩放；拍照、倒计时拍照照常提示返回直播。
+
+### 播放控制条 MediaEditor
+
+- 主窗口里位于画面区底部、工具栏正上方，水平居中，770×48，圆角 24，底色 #CC333333，1 px 边框 #14FFFFFF，左右内边距 6。
+- 从左到右：播放/暂停切换钮 48×48（`Geometry.Media.Play`／`Geometry.Media.Pause`，#CCFFFFFF）；时间“当前 / 总长”字号 20 白色，当前时间四舍五入到秒（毫秒 > 500 且下一秒未超过总长时进一）；进度条（左右边距 12/10，轨道高 8、圆角 4，已播放部分 #3BAAF0，其余 #FFD3D3D3，拖块 24×24 白色圆、#7A7A7A 描边，可点到即跳）；音量钮 48×48（`Geometry.Media.Volume`）。
+- 音量钮是切换钮：按下后在控制条右上方弹出气泡（右边距 4，顶部在控制条上方 68），气泡图形 146×57（白 0.2 外框、#333333 0.8 填充，下方尖角指向音量钮），内有 116 宽的音量条（轨道高 6、拖块 22），范围 0–1。
+- 显示规则：切到含视频的页时显示；进入播放 2 秒后自动隐藏（之后不再自动隐藏）；暂停、停止时重新显示。移动模式下按下视频画面（不在控制条和播放按钮上）切换控制条显隐；未播放时播放按钮随之显隐。
+- 拖动进度：开始拖动时若在播放先暂停，拖动中随手指定位并显示该帧，松开后定位，原来在播放则继续播放。停止状态下拖动只改位置，按播放从该处开始。
+- 进度条与时间由 1 秒一次的定时器刷新（时长不足 1 秒时 100 ms）。
+
+### 对比教学
+
+- 含视频的页可以加入对比格；每格有自己的控制条（格内左下，边距 78 18 18 18）与居中播放按钮。
+- 格内控制条初始隐藏，按下选中格切换显隐；格内播放按钮仅在格被选中、控制条可见且未在播放时显示。
+
+### 其他
+
+- 保存（导出）：复制视频原文件，不另存批注图。
+- 发送到希沃白板：与照片一样把原文件路径作为 InsertPicture 消息发出（原版未区分视频）。
