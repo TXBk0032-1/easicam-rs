@@ -27,6 +27,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $exePath = (Resolve-Path -LiteralPath $Exe).ProviderPath
+# `powershell -File` passes `-Sizes a,b` as one string.
+$Sizes = @($Sizes | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $log = Join-Path $env:APPDATA 'easicam\logs\current.log'
 
 function Write-Report([string]$text) {
@@ -35,7 +37,9 @@ function Write-Report([string]$text) {
 }
 
 function Invoke-EasiCam([string[]]$arguments) {
-    # The release build is a GUI program: its output only comes through a pipe.
+    # The release build is a GUI program: its output only comes through a pipe. Its
+    # log lines go to stderr, which Windows PowerShell would otherwise turn into errors.
+    $ErrorActionPreference = 'Continue'
     $output = & $exePath @arguments 2>&1 | ForEach-Object { $_.ToString() }
     [pscustomobject]@{ Code = $LASTEXITCODE; Output = @($output) }
 }
