@@ -234,6 +234,17 @@ fn frame_of(p: Pixels) -> Frame {
     }
 }
 
+/// The length each video shows on its thumbnail. A video whose length is not
+/// known (a registry rebuilt from its folder keeps none) shows none, rather
+/// than a length of 0.
+fn video_lengths(photos: &[SavedPhoto]) -> BTreeMap<u64, Duration> {
+    photos
+        .iter()
+        .filter(|p| p.is_video())
+        .filter_map(|p| p.duration_ms.map(|ms| (p.id, Duration::from_millis(ms))))
+        .collect()
+}
+
 /// Lang.FileExplorer.ImportVideoFailed: a video Windows cannot open.
 fn video_failed(path: &std::path::Path) -> String {
     let name = path
@@ -1301,12 +1312,7 @@ impl Ui {
                 )
             })
             .collect();
-        self.model.video_durations = self
-            .photos
-            .iter()
-            .filter(|p| p.is_video())
-            .map(|p| (p.id, Duration::from_millis(p.duration_ms.unwrap_or(0))))
-            .collect();
+        self.model.video_durations = video_lengths(&self.photos);
         self.model.selected_photo = match self.session.current().source {
             Source::Photo(id) => Some(id),
             _ => None,
@@ -4106,6 +4112,27 @@ mod import_tests {
             .rx
             .recv_timeout(Duration::from_secs(30))
             .expect("a work result")
+    }
+
+    #[test]
+    fn a_video_of_unknown_length_shows_no_length() {
+        let at = chrono::Local::now();
+        let photo = |id: u64, name: &str, duration_ms| SavedPhoto {
+            id,
+            path: PathBuf::from(name),
+            width: 1280,
+            height: 720,
+            created: at,
+            duration_ms,
+        };
+        let photos = [
+            photo(1, "a.jpg", None),
+            photo(2, "b.mp4", Some(83_000)),
+            photo(3, "c.avi", None),
+        ];
+        let lengths = video_lengths(&photos);
+        assert_eq!(lengths.keys().copied().collect::<Vec<_>>(), [2]);
+        assert_eq!(lengths[&2], Duration::from_secs(83));
     }
 
     #[test]

@@ -796,14 +796,20 @@ fn scan_photos(photo_root: &Path) -> Registry {
                     .iter()
                     .any(|x| e.eq_ignore_ascii_case(x))
             });
-            if !ours || !file.file_type().is_ok_and(|t| t.is_file()) {
+            let video = is_video_path(&path);
+            if !(ours || video) || !file.file_type().is_ok_and(|t| t.is_file()) {
                 continue;
             }
-            let Some((width, height)) = image::ImageReader::open(&path)
-                .and_then(|r| r.with_guessed_format())
-                .ok()
-                .and_then(|r| r.into_dimensions().ok())
-            else {
+            let dimensions = if video {
+                // Not decoded here: the page size, which is what it shows.
+                Some(crate::video::PAGE)
+            } else {
+                image::ImageReader::open(&path)
+                    .and_then(|r| r.with_guessed_format())
+                    .ok()
+                    .and_then(|r| r.into_dimensions().ok())
+            };
+            let Some((width, height)) = dimensions else {
                 continue;
             };
             // The file's time if it is of that day (it was written then),
@@ -1411,6 +1417,29 @@ mod tests {
                 .is_err()
         );
         assert_eq!(store.list_photos().len(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_lost_registry_takes_back_its_videos_too() {
+        let (store, root) = temp_store();
+        let photo_dir = store.settings().photo_dir;
+        let day = photo_dir.join(Local::now().format("%Y-%m-%d").to_string());
+        fs::create_dir_all(&day).unwrap();
+        RgbaImage::from_pixel(1, 1, image::Rgba([1, 1, 1, 255]))
+            .save(day.join("1.png"))
+            .unwrap();
+        // A video is not decoded here: its copy is found by its name alone.
+        fs::write(day.join("2.mp4"), b"managed video").unwrap();
+        let found = scan_photos(&photo_dir);
+        let ids: Vec<u64> = found.photos.iter().map(|p| p.id).collect();
+        assert_eq!(ids, [1, 2], "{ids:?}");
+        assert!(
+            found.photos[1]
+                .relative_path
+                .to_string_lossy()
+                .ends_with("2.mp4")
+        );
         let _ = fs::remove_dir_all(root);
     }
 

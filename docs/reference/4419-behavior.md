@@ -116,7 +116,6 @@
 - **以本程序为主**：停用守护进程自启（改的是用户机器的启动项，须由用户决定），白板的“展台”请求改由本程序响应；原版可手动打开，本程序发现原版进程后自动释放摄像头。
 - **以原版为主**：保留守护进程，本程序不再响应 Key3，并在发现原版进程时自动释放摄像头。
 
-<<<<<<< HEAD
 ## 9. 导入视频与播放
 
 来源：`EasiCamera.UI.dll`（`ImportExplorer`、`FileFilterExtension`、`MediaEditor`、`MainWindow`、`ContrastViewControl`、`SlideManagerView`）、`EasiCamera.Business.dll`（`SlideHelper.InsertVideoSlide`、`CreateSlideItem`）、`EasiCamera.Control.dll`（`Video`）、`EasiCamera.Util.dll`（`FileUtil`）、`Cvte.MediaUtility.exe`（`MediaUtil`、`VideoCaptureByD3D`）、`Cvte.EasiUI.dll`（`TimeFormatConverter`）。BAML 用 `work/ui-reference/decompile-baml.ps1` 反编译到 `work/reference-4419/video-xaml/`；程序集反编译在 `work/reference-4419/control-project`、`ui-project`、`cvte-windows-media`、`cvte-mediautility`。`MfxPlayer.dll`/`MfxPlayerNative.dll` 只用于无线展台的 RTSP 画面，与导入视频无关。
@@ -162,7 +161,6 @@
 
 - 保存（导出）：复制视频原文件，不另存批注图。
 - 发送到希沃白板：与照片一样把原文件路径作为 InsertPicture 消息发出（原版未区分视频）。
-=======
 ## 10. 自动扫描（纸张识别与透视矫正）
 
 日期：2026-11-23。新增反编译输出：`work/reference-4419/util`（EasiCamera.Util）、`hexin-remoting`、`imagerectification`、`documentperception`、`ui-project`（UI 按类拆分及 BAML）、`ui-xaml`（`EnhanceModesDialog`、`EnhanceImageResultView` 的 XAML）、`exe-baml`（`Style.EasiCameraIwbDialog`）、`images`（模式按钮图片）。
@@ -261,4 +259,3 @@
   - 原版的快照与结果经临时 JPG 文件传给原生库；本程序全在内存中，不把画面帧写盘（结果按拍照规则存入照片目录）。
 - 测试只用合成画面（`src/doc_scan/synth.rs`：斜放、侧光、带噪声的纸张与桌面）。真实照片可用 `EASICAM_DOC_SCAN_FIXTURE=<图片> cargo test --release --lib doc_scan_fixture -- --ignored --nocapture` 检查；提示层可用 `EASICAM_SHOTS=<目录> cargo test --lib scan_screenshots -- --ignored --nocapture` 离屏渲染后目视检查。
 - 尚未在 SC06 实机上验证：真实纸张、桌面纹理与补光下的识别率，以及扫描全流程的手感与耗时。
->>>>>>> claude/doc-scan

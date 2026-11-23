@@ -432,6 +432,17 @@ impl Drop for Player {
     }
 }
 
+/// Where a seek to `seconds` goes: kept within the length when the engine
+/// knows it, and only kept from before the start when it does not (a
+/// stream of unknown length must still seek where it is asked).
+fn seek_target(seconds: f64, duration: f64) -> f64 {
+    if duration > 0.0 {
+        seconds.clamp(0.0, duration)
+    } else {
+        seconds.max(0.0)
+    }
+}
+
 /// The player thread: carry out orders, hand on each new picture, and go
 /// back to the start, paused, at the end.
 fn play(
@@ -467,7 +478,7 @@ fn play(
                     Control::Pause => {
                         let _ = e.Pause();
                     }
-                    Control::Seek(s) => seek = Some(s.clamp(0.0, engine.duration.max(0.0))),
+                    Control::Seek(s) => seek = Some(seek_target(s, engine.duration)),
                     Control::Volume(v) => {
                         let _ = e.SetVolume(v.clamp(0.0, 1.0));
                     }
@@ -655,6 +666,16 @@ mod tests {
         assert_eq!(poster_time(1.5), 1.0);
         assert_eq!(poster_time(0.4), 0.4);
         assert_eq!(poster_time(0.0), 0.0);
+    }
+
+    #[test]
+    fn a_seek_goes_where_asked_within_a_known_length() {
+        assert_eq!(seek_target(2.0, 3.0), 2.0);
+        assert_eq!(seek_target(5.0, 3.0), 3.0);
+        assert_eq!(seek_target(-1.0, 3.0), 0.0);
+        // A length the engine does not know: only the start limits a seek.
+        assert_eq!(seek_target(5.0, 0.0), 5.0);
+        assert_eq!(seek_target(-1.0, 0.0), 0.0);
     }
 
     #[test]
