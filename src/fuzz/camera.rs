@@ -147,6 +147,14 @@ fn any_device_string_parses_safely() {
         let mut rng = Rng::new(seed);
         let s: String = (0..rng.below(12)).map(|_| *rng.pick(&pieces)).collect();
         let ids = usb_ids(&s);
+        // Only four hex digits make an id, so the string spells it out.
+        if let Some((vid, pid)) = ids {
+            let l = s.to_ascii_lowercase();
+            assert!(
+                l.contains(&format!("vid_{vid:04x}")) && l.contains(&format!("pid_{pid:04x}")),
+                "seed {seed}: {s} read as {vid:04x}:{pid:04x}"
+            );
+        }
         if let Some(model) = presenter_model(&s) {
             let (vid, pid) = ids.unwrap();
             assert_eq!(vid, SEEWO_VID, "seed {seed}: {s}");

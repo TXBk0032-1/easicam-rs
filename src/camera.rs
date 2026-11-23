@@ -16,10 +16,19 @@ pub const PRESENTER_PIDS: &[(u16, &str)] = &[(0x0F51, "SC06"), (0x0F8D, "SC06 (c
 pub fn usb_ids(s: &str) -> Option<(u16, u16)> {
     let l = s.to_ascii_lowercase();
     let v = l.find("vid_")?;
-    let vid = u16::from_str_radix(l.get(v + 4..v + 8)?, 16).ok()?;
+    let vid = hex4(&l, v + 4)?;
     let p = v + l[v..].find("pid_")?;
-    let pid = u16::from_str_radix(l.get(p + 4..p + 8)?, 16).ok()?;
+    let pid = hex4(&l, p + 4)?;
     Some((vid, pid))
+}
+
+/// The four hex digits at `at`. `from_str_radix` alone would also take a sign.
+fn hex4(s: &str, at: usize) -> Option<u16> {
+    let digits = s.get(at..at + 4)?;
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u16::from_str_radix(digits, 16).ok()
 }
 
 /// Model name if `link` belongs to a supported presenter.
@@ -248,6 +257,21 @@ mod tests {
         assert_eq!(usb_ids("vid_1ff"), None);
         assert_eq!(usb_ids("vid_zzzz&pid_0f51"), None);
         assert_eq!(usb_ids("vid_1ff7"), None);
+    }
+
+    /// `u16::from_str_radix` takes a leading sign: `vid_+1f7` was read as
+    /// 0x01F7. An id is exactly four hex digits.
+    #[test]
+    fn ids_are_four_hex_digits() {
+        for s in [
+            "vid_+1f7&pid_0f51",
+            "vid_1ff7&pid_+f51",
+            "vid_-1f7&pid_0f51",
+            "vid_1f 7&pid_0f51",
+            "vid_1ff7&pid_0f5é",
+        ] {
+            assert_eq!(usb_ids(s), None, "{s}");
+        }
     }
 
     #[test]
