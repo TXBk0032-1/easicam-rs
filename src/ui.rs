@@ -17,6 +17,7 @@ use crate::canvas::{Canvas, Color, Rect};
 use crate::icons::Icon;
 use crate::photo_gallery::Gallery;
 use crate::theme::{self, Metrics, SidebarMetrics};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 #[path = "ui_form.rs"]
@@ -26,6 +27,9 @@ use form::Form;
 #[path = "ui_palette.rs"]
 mod palette;
 use palette::Palette;
+#[path = "ui_media.rs"]
+mod media;
+pub use media::{MediaAction, MediaBar, PlayState, refresh_interval};
 
 const PANEL_TRANSITION_DURATION: Duration = Duration::from_millis(220);
 /// WPF Popup PopupAnimation="Fade": opacity 0 -> 1 over 150 ms on open.
@@ -340,6 +344,10 @@ pub struct Model {
     pub gallery: Gallery,
     /// Display rows supplied by storage/session. This keeps the UI independent of image bytes.
     pub photo_rows: Vec<(u64, String)>,
+    /// The length of each video in the list, shown over its thumbnail.
+    pub video_durations: BTreeMap<u64, Duration>,
+    /// The controls of the video page shown, if it is one.
+    pub media: Option<MediaBar>,
     pub selected_photo: Option<u64>,
     pub compare: bool,
     pub is_live: bool,
@@ -424,6 +432,8 @@ impl Model {
             current_camera: None,
             gallery: Gallery::new(),
             photo_rows: Vec::new(),
+            video_durations: BTreeMap::new(),
+            media: None,
             selected_photo: None,
             compare: false,
             can_add_live: true,
@@ -799,6 +809,9 @@ impl Model {
     pub fn draw_thumbnail_overlays(&self, c: &mut dyn Canvas) {
         let sm = self.sidebar_metrics();
         for (id, thumb) in self.thumbnail_rects() {
+            if let Some(&length) = self.video_durations.get(&id) {
+                draw_video_length(c, thumb, &sm, length);
+            }
             let selected = self.selected_photo == Some(id);
             let opacity = if selected {
                 Some(1.0)
@@ -1726,6 +1739,8 @@ impl Model {
                 theme::PLACEHOLDER_TEXT,
             );
         }
+        // MainWindow: the MediaEditor lies under the SlidePanel (ZIndex 1).
+        self.draw_media(c);
 
         if let Some(side) = &l.side {
             let sm = self.sidebar_metrics();
@@ -2232,6 +2247,58 @@ impl Model {
 const PHOTO_CONTEXT_PER_ROW: usize = 3;
 const LONG_PRESS: Duration = Duration::from_millis(500);
 const EMPHASIS_DURATION: Duration = Duration::from_secs(1);
+
+/// TimeFormatConverter: `mm:ss`, or `hh:mm:ss` from the first hour on, each
+/// part cut down to whole units as TimeSpan's format does.
+pub fn format_time(t: Duration) -> String {
+    let s = t.as_secs();
+    let (h, m, s) = ((s / 3600) % 24, (s / 60) % 60, s % 60);
+    if h == 0 {
+        format!("{m:02}:{s:02}")
+    } else {
+        format!("{h:02}:{m:02}:{s:02}")
+    }
+}
+
+/// SlideManagerView's video length over the bottom of a thumbnail: a black
+/// strip a fifth of its height, white text at the right, the whole at 40 %.
+fn draw_video_length(c: &mut dyn Canvas, thumb: Rect, sm: &SidebarMetrics, length: Duration) {
+    // Font size and right margin per tier, keyed by thumbnail height in DIPs.
+    let (font, margin) = match sm.thumb_h / sm.scale {
+        h if h >= 240.0 => (24.0, 13.0),
+        h if h >= 150.0 => (16.0, 8.0),
+        h if h >= 130.0 => (14.0, 7.0),
+        _ => (12.0, 5.6),
+    };
+    let h = thumb.h / 5.0;
+    let strip = Rect::new(thumb.x, thumb.bottom() - h, thumb.w, h);
+    let text = format_time(length);
+    let size = font * sm.scale;
+    let w = time_text_width(&text, size);
+    c.push_opacity(0.4);
+    c.fill_round_rect(strip, 0.0, Color(0xFF000000));
+    c.text(
+        &text,
+        Rect::new(strip.right() - margin * sm.scale - w, strip.y, w, strip.h),
+        size,
+        Color(0xFFFFFFFF),
+    );
+    c.pop_opacity();
+}
+
+/// How wide a time such as `01:23 / 04:56` is in Microsoft YaHei UI at
+/// `size`, for placing it by an edge: its digits are 0.55 em, the colon
+/// and space 0.3 em, the slash 0.4 em.
+pub fn time_text_width(s: &str, size: f32) -> f32 {
+    s.chars()
+        .map(|ch| match ch {
+            '0'..='9' => 0.55,
+            '/' => 0.4,
+            _ => 0.3,
+        })
+        .sum::<f32>()
+        * size
+}
 
 /// ImageBackToCameraVisual size per SlideManagerView tier, keyed by thumbnail
 /// height in DIPs: 116 (4K), 96 (FHD), 73 (1100 px), 73 x 0.8 (smaller).
@@ -3005,6 +3072,49 @@ mod tests {
                 "({x}, {y}) outside {thumb:?}"
             );
         }
+    }
+
+    #[test]
+    fn times_read_minutes_and_seconds_and_hours_once_there_are_any() {
+        let t = |s: f64| format_time(Duration::from_secs_f64(s));
+        assert_eq!(t(0.0), "00:00");
+        assert_eq!(t(83.9), "01:23");
+        assert_eq!(t(59.0 * 60.0 + 59.999), "59:59");
+        assert_eq!(t(3600.0), "01:00:00");
+        assert_eq!(t(2.0 * 3600.0 + 5.0 * 60.0 + 7.0), "02:05:07");
+        assert!(time_text_width("01:23", 16.0) > time_text_width("1:23", 16.0));
+    }
+
+    #[test]
+    fn a_video_thumbnail_shows_its_length_on_a_strip_at_the_bottom() {
+        let mut m = model();
+        m.photo_rows = vec![(42, "lesson.mp4".into()), (43, "a.jpg".into())];
+        m.video_durations = [(42, Duration::from_secs(83))].into();
+        click_item(&mut m, "panel");
+        finish_panel(&mut m);
+        let mut rec = Recorder::default();
+        m.draw_thumbnail_overlays(&mut rec);
+        assert_eq!(rec.ops.iter().filter(|o| o.starts_with("text ")).count(), 1);
+        let text = rec
+            .ops
+            .iter()
+            .position(|o| o == "text 01:23 ffffffff")
+            .unwrap();
+        assert_eq!(rec.ops[text - 2], "push_opacity 0.40");
+        assert!(
+            rec.ops[text - 1].starts_with("fill_rr") && rec.ops[text - 1].ends_with("ff000000")
+        );
+        assert_eq!(rec.ops[text + 1], "pop_opacity");
+        // A fifth of the thumbnail, along its bottom, the text by the right edge.
+        let thumb = m.photo_thumbnail_rect(photo_row(&m, 42).unwrap());
+        let strip = (rec.points[0], rec.points[1]);
+        assert_eq!(strip.0, (thumb.x, thumb.bottom() - thumb.h / 5.0));
+        assert_eq!(strip.1, (thumb.right(), thumb.bottom()));
+        // A 1280-pixel window: the 130-DIP thumbnails, 7 DIP from the edge.
+        let sm = m.sidebar_metrics();
+        assert_eq!(sm.thumb_h / sm.scale, 130.0);
+        let text_right = rec.points[3].0;
+        assert!((thumb.right() - text_right - 7.0 * sm.scale).abs() < 0.01);
     }
 
     #[test]

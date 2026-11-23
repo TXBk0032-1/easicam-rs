@@ -274,5 +274,53 @@
         "transform":  "original rounded 2-unit stroke widened to geometry; drawing bounds normalized",
         "contours":  2,
         "points":  164
+    },
+    {
+        "icon":  "MediaPlay",
+        "assembly":  "EasiCamera.exe",
+        "resource":  "resources/image/easicameraimages.baml",
+        "key":  "Geometry.Media.Play",
+        "viewBox":  "0 0 48 48",
+        "fillRule":  "Nonzero",
+        "flattenTolerance":  0.015,
+        "transform":  "none",
+        "contours":  1,
+        "points":  52
+    },
+    {
+        "icon":  "MediaPause",
+        "assembly":  "EasiCamera.exe",
+        "resource":  "resources/image/easicameraimages.baml",
+        "key":  "Geometry.Media.Pause",
+        "viewBox":  "0 0 48 48",
+        "fillRule":  "Nonzero",
+        "flattenTolerance":  0.015,
+        "transform":  "none",
+        "contours":  2,
+        "points":  98
+    },
+    {
+        "icon":  "MediaVolume",
+        "assembly":  "EasiCamera.exe",
+        "resource":  "resources/image/easicameraimages.baml",
+        "key":  "Geometry.Media.Volume",
+        "viewBox":  "0 0 48 48",
+        "fillRule":  "Nonzero",
+        "flattenTolerance":  0.015,
+        "transform":  "none",
+        "contours":  3,
+        "points":  269
+    },
+    {
+        "icon":  "PlayVideo",
+        "assembly":  "EasiCamera.exe",
+        "resource":  "resources/image/easicameraimages.baml",
+        "key":  "Image.PlayVideo",
+        "viewBox":  "0 0 42.036407 50.444492",
+        "fillRule":  "Nonzero",
+        "flattenTolerance":  0.015,
+        "transform":  "drawing bounds normalized",
+        "contours":  1,
+        "points":  92
     }
 ]

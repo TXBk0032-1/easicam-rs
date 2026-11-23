@@ -547,6 +547,7 @@ fn a_junction_below_the_photo_folder_is_never_followed() {
         created: Local::now() - chrono::Duration::days(400),
         width: 1,
         height: 1,
+        duration_ms: None,
     };
     store.state.lock().unwrap().registry.photos.push(entry);
     let deleted = store.delete_photo(7);

@@ -57,6 +57,28 @@ pub struct SavedPhoto {
     pub height: u32,
     #[serde(with = "local_datetime")]
     pub created: DateTime<Local>,
+    /// A video's length in milliseconds, for the sidebar; none for a picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+/// 4419's `FileFilterExtension.VideoFilter` / `FileUtil.VideoType`: what
+/// counts as a video, by extension.
+pub const VIDEO_EXTENSIONS: [&str; 8] = ["rm", "rmvb", "wmv", "avi", "mp4", "3gp", "mkv", "flv"];
+
+/// Whether `path` names a video by its extension, as 4419 tells them apart.
+pub fn is_video_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| VIDEO_EXTENSIONS.iter().any(|v| v.eq_ignore_ascii_case(e)))
+}
+
+impl SavedPhoto {
+    /// An imported video rather than a picture: its copy kept the video's
+    /// extension.
+    pub fn is_video(&self) -> bool {
+        is_video_path(&self.path)
+    }
 }
 
 #[derive(Clone)]
@@ -74,6 +96,8 @@ struct ManagedPhoto {
     created: DateTime<Local>,
     width: u32,
     height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -213,14 +237,16 @@ impl Store {
             writer.flush()?;
             drop(writer);
             rename_new(&temp, &path)?;
-            self.register(id, &photo_root, &path, created, width, height)?;
-            Ok(SavedPhoto {
+            let photo = SavedPhoto {
                 id,
                 path: path.clone(),
                 width,
                 height,
                 created,
-            })
+                duration_ms: None,
+            };
+            self.register(&photo_root, &photo)?;
+            Ok(photo)
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temp);
@@ -239,9 +265,43 @@ impl Store {
             ImageFormat::Bmp => "bmp",
             _ => "jpg",
         };
+        self.copy_managed(source, extension, (decoded.width(), decoded.height()), None)
+    }
+
+    /// Copies a video into the managed photo tree: the same dated folders,
+    /// registry, retention and deletion as photos. The caller has checked that
+    /// it plays and gives its frame size and length, which the registry keeps
+    /// for the sidebar. The copy keeps the source's extension, lowercased,
+    /// which is what tells a video from a photo.
+    pub fn import_video(
+        &self,
+        source: &Path,
+        width: u32,
+        height: u32,
+        duration: std::time::Duration,
+    ) -> io::Result<SavedPhoto> {
+        let extension = source
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "video has no usable extension")
+            })?;
+        let duration_ms = duration.as_millis().min(u64::MAX as u128) as u64;
+        self.copy_managed(source, &extension, (width, height), Some(duration_ms))
+    }
+
+    /// Copy `source` byte for byte to a new managed `extension` file and
+    /// register it; nothing is left behind when either step fails.
+    fn copy_managed(
+        &self,
+        source: &Path,
+        extension: &str,
+        (width, height): (u32, u32),
+        duration_ms: Option<u64>,
+    ) -> io::Result<SavedPhoto> {
         let (id, photo_root, path, created) = self.new_photo_path(extension)?;
-        let width = decoded.width();
-        let height = decoded.height();
         let temp = temp_path(&path);
         let result = (|| {
             let mut input = BufReader::new(File::open(source)?);
@@ -253,14 +313,16 @@ impl Store {
             output.flush()?;
             drop(output);
             rename_new(&temp, &path)?;
-            self.register(id, &photo_root, &path, created, width, height)?;
-            Ok(SavedPhoto {
+            let photo = SavedPhoto {
                 id,
                 path: path.clone(),
                 width,
                 height,
                 created,
-            })
+                duration_ms,
+            };
+            self.register(&photo_root, &photo)?;
+            Ok(photo)
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temp);
@@ -296,6 +358,7 @@ impl Store {
                         width: entry.width,
                         height: entry.height,
                         created: entry.created,
+                        duration_ms: entry.duration_ms,
                     })
             })
             .collect();
@@ -341,6 +404,21 @@ impl Store {
             ));
         }
         let image = decode_image(path)?.thumbnail(max_width, max_height);
+        Ok(image_to_pixels(image))
+    }
+
+    /// `pixels` scaled to fit the requested thumbnail, like
+    /// [`Self::load_thumbnail`] for a picture that is not a file: a video's
+    /// poster frame.
+    pub fn thumbnail_of(pixels: &Pixels, max_width: u32, max_height: u32) -> io::Result<Pixels> {
+        if max_width == 0 || max_height == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty thumbnail bounds",
+            ));
+        }
+        let image =
+            DynamicImage::ImageRgba8(bgra_to_rgba(pixels)?).thumbnail(max_width, max_height);
         Ok(image_to_pixels(image))
     }
 
@@ -440,15 +518,8 @@ impl Store {
         ))
     }
 
-    fn register(
-        &self,
-        id: u64,
-        photo_root: &Path,
-        path: &Path,
-        created: DateTime<Local>,
-        width: u32,
-        height: u32,
-    ) -> io::Result<()> {
+    fn register(&self, photo_root: &Path, photo: &SavedPhoto) -> io::Result<()> {
+        let path = &photo.path;
         let mut state = self.state.lock().map_err(lock_error)?;
         let relative_path = path
             .strip_prefix(photo_root)
@@ -460,12 +531,13 @@ impl Store {
             })?
             .to_owned();
         state.registry.photos.push(ManagedPhoto {
-            id,
+            id: photo.id,
             photo_root: photo_root.to_owned(),
             relative_path,
-            created,
-            width,
-            height,
+            created: photo.created,
+            width: photo.width,
+            height: photo.height,
+            duration_ms: photo.duration_ms,
         });
         if let Err(err) = persist_registry(&self.root, &state.registry) {
             state.registry.photos.pop();
@@ -760,6 +832,8 @@ fn scan_photos(photo_root: &Path) -> Registry {
                 created,
                 width,
                 height,
+                // The duration of a video is not recorded in the directory scan.
+                duration_ms: None,
             });
         }
     }
@@ -1153,9 +1227,15 @@ mod tests {
         settings.photo_dir = root.join("changed-photos");
         store.save_settings(settings).unwrap();
         fs::write(&path, b"photo").unwrap();
-        store
-            .register(id, &photo_root, &path, created, 1, 1)
-            .unwrap();
+        let photo = SavedPhoto {
+            id,
+            path: path.clone(),
+            width: 1,
+            height: 1,
+            created,
+            duration_ms: None,
+        };
+        store.register(&photo_root, &photo).unwrap();
         assert_eq!(store.list_photos()[0].path, path);
         let _ = fs::remove_dir_all(root);
     }
@@ -1285,6 +1365,81 @@ mod tests {
     }
 
     #[test]
+    fn video_import_is_a_dated_managed_copy_that_keeps_its_kind() {
+        let (store, root) = temp_store();
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("实验.MP4");
+        fs::write(&source, b"not decoded by the store").unwrap();
+        let image = root.join("before.png");
+        RgbaImage::from_pixel(1, 1, image::Rgba([1, 1, 1, 255]))
+            .save(&image)
+            .unwrap();
+        let photo = store.import_photo(&image).unwrap();
+        let length = std::time::Duration::from_micros(83_456_700);
+        let video = store.import_video(&source, 1280, 720, length).unwrap();
+        assert_eq!(video.duration_ms, Some(83_456));
+        assert_eq!(photo.duration_ms, None);
+        assert!(source.exists(), "the teacher's file stays where it was");
+        assert_eq!(fs::read(&video.path).unwrap(), fs::read(&source).unwrap());
+        assert_eq!(video.path.extension().unwrap(), "mp4");
+        let day = video.path.parent().unwrap();
+        assert_eq!(
+            day.file_name().unwrap().to_string_lossy(),
+            Local::now().format("%Y-%m-%d").to_string()
+        );
+        assert_eq!(day.parent().unwrap(), store.settings().photo_dir);
+        let listed = store.list_photos();
+        assert_eq!(listed.last(), Some(&video));
+        assert_eq!((video.width, video.height), (1280, 720));
+        assert_eq!(listed[0].id, photo.id);
+        // The length is kept for the sidebar across starts.
+        let reopened = Store::at(root.join("config"), store.settings()).unwrap();
+        assert_eq!(reopened.list_photos(), [photo.clone(), video.clone()]);
+        let registry = fs::read_to_string(root.join("config/managed-photos.json")).unwrap();
+        assert_eq!(registry.matches("duration_ms").count(), 1, "{registry}");
+        assert!(store.delete_photo(video.id).unwrap());
+        assert!(!video.path.exists());
+        let second = std::time::Duration::from_secs(1);
+        for bad in ["clip", "clip.", "clip.m p4"] {
+            let path = root.join(bad);
+            fs::write(&path, b"x").unwrap();
+            assert!(store.import_video(&path, 1, 1, second).is_err(), "{bad}");
+        }
+        assert!(
+            store
+                .import_video(&root.join("missing.mp4"), 1, 1, second)
+                .is_err()
+        );
+        assert_eq!(store.list_photos().len(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn retention_deletes_old_videos_like_photos() {
+        let (store, root) = temp_store();
+        let photo_dir = store.settings().photo_dir;
+        let old = Local::now() - chrono::Duration::days(181);
+        let relative = PathBuf::from(old.format("%Y-%m-%d").to_string()).join("old.wmv");
+        let old_path = photo_dir.join(&relative);
+        fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+        fs::write(&old_path, b"managed video").unwrap();
+        let mut registry = Registry::default();
+        registry.photos.push(ManagedPhoto {
+            id: 1,
+            photo_root: photo_dir,
+            relative_path: relative,
+            created: old,
+            width: 640,
+            height: 480,
+            duration_ms: Some(5_000),
+        });
+        cleanup_expired(&mut registry, Some(180), Local::now().date_naive()).unwrap();
+        assert!(!old_path.exists());
+        assert!(registry.photos.is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn retention_only_deletes_registered_old_photos() {
         let (store, root) = temp_store();
         fs::create_dir_all(&store.settings().photo_dir).unwrap();
@@ -1306,6 +1461,7 @@ mod tests {
             created: Local::now() - chrono::Duration::days(181),
             width: 1,
             height: 1,
+            duration_ms: None,
         });
         cleanup_expired(&mut registry, Some(180), Local::now().date_naive()).unwrap();
         assert!(!old_path.exists());
