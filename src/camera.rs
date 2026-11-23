@@ -43,6 +43,12 @@ pub fn presenter_model(link: &str) -> Option<&'static str> {
         .map(|(_, name)| *name)
 }
 
+/// Whether the 高帧率 preference picks the rate for `link`. 4419 offers that setting
+/// only on the SC06; any other camera is asked for 20 fps whatever it says.
+pub fn high_frame_rate_for(link: &str, prefer_high_frame_rate: bool) -> bool {
+    prefer_high_frame_rate || presenter_model(link).is_none()
+}
+
 /// Whether two device interface paths name the same interface. Media Foundation and
 /// `WM_DEVICECHANGE` report the same path in different letter case.
 pub fn same_link(a: &str, b: &str) -> bool {
@@ -394,6 +400,26 @@ mod tests {
         // MJPEG still comes before YUY2 at a nearer rate.
         let f = [fmt(Yuy2, 2592, 1944, 10), fmt(Mjpeg, 2592, 1944, 30)];
         assert_eq!(choose_format_with_settings(&f, None, false), Some(1));
+    }
+
+    /// 4419 offers 高／低帧率 only on the SC06; any other camera is asked for 20 fps
+    /// whatever the setting says (`frameRate ?? 20`), so a 低帧率 left over from the
+    /// SC06 must not pull it to 10 fps.
+    #[test]
+    fn only_the_presenter_takes_the_frame_rate_setting() {
+        let sc06 = r"\\?\usb#vid_1ff7&pid_0f51&mi_00#7&3242af3c&0&0000#{x}\global";
+        let other = r"\\?\usb#vid_046d&pid_0825&mi_00#7&1&0&0000#{x}\global";
+        let f: Vec<Format> = [30, 20, 15, 10, 5]
+            .iter()
+            .map(|&r| fmt(Mjpeg, 2592, 1944, r))
+            .collect();
+        let fps = |high: bool| {
+            choose_format_with_settings(&f, Some((2592, 1944)), high).map(|i| f[i].fps_num)
+        };
+        assert_eq!(fps(high_frame_rate_for(sc06, false)), Some(10));
+        assert_eq!(fps(high_frame_rate_for(sc06, true)), Some(20));
+        assert_eq!(fps(high_frame_rate_for(other, false)), Some(20));
+        assert_eq!(fps(high_frame_rate_for(other, true)), Some(20));
     }
 
     #[test]

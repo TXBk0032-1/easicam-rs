@@ -173,9 +173,8 @@ impl Camera {
 
             let natives = native_types(&reader)?;
             let formats: Vec<Format> = natives.iter().map(|(f, _)| *f).collect();
-            let Some(i) =
-                camera::choose_format_with_settings(&formats, resolution, prefer_high_frame_rate)
-            else {
+            let high = camera::high_frame_rate_for(&dev.link, prefer_high_frame_rate);
+            let Some(i) = camera::choose_format_with_settings(&formats, resolution, high) else {
                 return Err(MF_E_INVALIDMEDIATYPE.into());
             };
             let (native, native_type) = &natives[i];
