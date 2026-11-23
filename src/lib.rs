@@ -49,6 +49,8 @@ pub mod device_keys;
 #[cfg(windows)]
 pub mod dialogs;
 #[cfg(windows)]
+pub mod live_texture;
+#[cfg(windows)]
 pub mod mf;
 #[cfg(windows)]
 pub mod mjpeg;

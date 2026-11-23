@@ -2646,6 +2646,13 @@ struct D2d {
     ink: InkLayers,
     /// How long the last scene took to copy the live frame into its bitmap.
     upload_time: Duration,
+    device: ID3D11Device,
+    /// The two places a live frame can go; `self.bitmap` is the one in use.
+    live: Option<crate::live_texture::LiveTexture>,
+    copied: Option<(ID2D1Bitmap1, u32, u32)>,
+    /// Which of the two `self.bitmap` is, if any.
+    shown_way: Option<crate::live_texture::Upload>,
+    upload_choice: crate::live_texture::UploadChoice,
 }
 impl Drop for D2d {
     fn drop(&mut self) {
@@ -2748,6 +2755,11 @@ impl D2d {
                 ready: false,
                 ink: InkLayers::default(),
                 upload_time: Duration::ZERO,
+                device,
+                live: None,
+                copied: None,
+                shown_way: None,
+                upload_choice: crate::live_texture::UploadChoice::from_env(),
             };
             r.bind_target()?;
             Ok(r)
@@ -2816,6 +2828,65 @@ impl D2d {
             Ok(b)
         }
     }
+    /// Make `self.bitmap` show the live frame `f`. It is copied up when `upload`
+    /// says it is new, or when the bitmap it goes to was made or held another frame.
+    /// The first new frames go up both ways in turn to time them
+    /// ([`crate::live_texture::UploadChoice`]).
+    unsafe fn show_live(&mut self, f: &Frame, upload: bool) -> Result<()> {
+        use crate::live_texture::{LiveTexture, Upload};
+        let size = (f.width, f.height);
+        let way = self.upload_choice.next();
+        let stale = upload || self.shown_way != Some(way);
+        let started = Instant::now();
+        let fresh;
+        unsafe {
+            match way {
+                Upload::Texture => {
+                    fresh = !matches!(&self.live, Some(t) if (t.width, t.height) == size);
+                    if fresh {
+                        match LiveTexture::new(&self.device, &self.ctx, f.width, f.height) {
+                            Ok(t) => self.live = Some(t),
+                            Err(e) => {
+                                crate::diagnostic!(
+                                    "live texture unavailable, copying frames instead: {e}"
+                                );
+                                self.live = None;
+                                self.upload_choice.refuse(Upload::Texture);
+                                return self.show_live(f, true);
+                            }
+                        }
+                    }
+                    let live = self.live.as_ref().unwrap();
+                    if fresh || stale {
+                        live.upload(&f.data)?;
+                    }
+                    self.bitmap = Some((live.bitmap.clone(), f.width, f.height));
+                }
+                Upload::Copy => {
+                    fresh = !matches!(&self.copied, Some((_, w, h)) if (*w, *h) == size);
+                    if fresh {
+                        self.copied = Some((Self::bitmap_for(&self.ctx, f)?, f.width, f.height));
+                    } else if stale {
+                        self.copied.as_ref().unwrap().0.CopyFromMemory(
+                            None,
+                            f.data.as_ptr() as *const _,
+                            f.width * 4,
+                        )?;
+                    }
+                    self.bitmap = self.copied.clone();
+                }
+            }
+        }
+        self.shown_way = Some(way);
+        // A bitmap just made is not a fair time for its way.
+        if upload
+            && !fresh
+            && let Some(report) = self.upload_choice.record(way, started.elapsed())
+        {
+            crate::diagnostic!("{report}");
+        }
+        Ok(())
+    }
     /// Draw `shown`; `upload` the live frame first when it is new.
     unsafe fn scene(&mut self, shown: Shown, upload: bool) -> Result<()> {
         let Shown {
@@ -2837,17 +2908,12 @@ impl D2d {
         unsafe {
             let uploading = Instant::now();
             if let Some(f) = live {
-                if !matches!(&self.bitmap,Some((_,w,h))if *w==f.width&&*h==f.height) {
-                    self.bitmap = Some((Self::bitmap_for(&self.ctx, f)?, f.width, f.height));
-                } else if upload {
-                    self.bitmap.as_ref().unwrap().0.CopyFromMemory(
-                        None,
-                        f.data.as_ptr() as *const _,
-                        f.width * 4,
-                    )?;
-                }
+                self.show_live(f, upload)?;
             } else {
                 self.bitmap = None;
+                self.live = None;
+                self.copied = None;
+                self.shown_way = None;
             }
             self.upload_time = uploading.elapsed();
             self.photos.retain(|id, _| images.contains_key(id));
