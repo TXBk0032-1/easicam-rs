@@ -98,7 +98,7 @@ pub fn find_presenter() -> Result<Option<VideoDevice>> {
     Ok(enumerate()?.into_iter().find(|d| d.model.is_some()))
 }
 
-unsafe fn string_attr(attrs: &IMFActivate, key: &GUID) -> Result<String> {
+unsafe fn string_attr(attrs: &IMFAttributes, key: &GUID) -> Result<String> {
     unsafe {
         let mut s = PWSTR::null();
         let mut len = 0u32;
@@ -263,7 +263,8 @@ impl Camera {
             let (width, height, stride) = yuy2_layout(&current)?;
             let color = YuvColor::from_media_type(&current, width);
             crate::diagnostic!(
-                "capture output YUY2 {width}x{height}, stride={stride}, color={color:?}; legacy RGB processing disabled"
+                "capture output YUY2 {width}x{height}, stride={stride}, color={color:?}; legacy RGB processing disabled; decoders: {}",
+                decoders(&reader)
             );
 
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
@@ -438,6 +439,41 @@ impl Drop for Camera {
         // the old app can open it right after `Release` (Q1).
         unsafe {
             let _ = self.activate.ShutdownObject();
+        }
+    }
+}
+
+/// The transforms the reader put between the device and its output, by name.
+unsafe fn decoders(reader: &IMFSourceReader) -> String {
+    unsafe {
+        let Ok(ex) = reader.cast::<IMFSourceReaderEx>() else {
+            return "?".into();
+        };
+        let mut names = Vec::new();
+        for i in 0..8 {
+            let mut transform = None;
+            if ex
+                .GetTransformForStream(STREAM, i, None, &mut transform)
+                .is_err()
+            {
+                break;
+            }
+            let Some(transform) = transform else { break };
+            let name = transform.GetAttributes().ok().and_then(|a| {
+                string_attr(&a, &MFT_FRIENDLY_NAME_Attribute)
+                    .ok()
+                    .or_else(|| {
+                        a.GetGUID(&MFT_TRANSFORM_CLSID_Attribute)
+                            .ok()
+                            .map(|g| format!("{g:?}"))
+                    })
+            });
+            names.push(name.unwrap_or_else(|| "unnamed".into()));
+        }
+        if names.is_empty() {
+            "none".into()
+        } else {
+            names.join(" -> ")
         }
     }
 }
