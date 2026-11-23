@@ -123,8 +123,22 @@ impl Store {
         fs::create_dir_all(&root)?;
         // A removable/unwritable photo directory must not prevent opening the
         // window and choosing another location. Saving creates it on demand.
-        let registry =
-            read_state_json::<Registry>(&root.join("managed-photos.json"))?.unwrap_or_default();
+        let registry_path = root.join("managed-photos.json");
+        let registry = match read_json::<Registry>(&registry_path) {
+            // Set aside like any damaged state file, but the photos are still
+            // there: register them again from their folder.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                set_aside(&registry_path, &e);
+                let registry = scan_photos(&settings.photo_dir);
+                if let Err(e) = persist_registry(&root, &registry)
+                    && !cfg!(test)
+                {
+                    crate::diagnostic!("rebuilt photo registry not saved: {e}");
+                }
+                registry
+            }
+            registry => registry?.unwrap_or_default(),
+        };
         // A marker cut short by a power cut was being written while the
         // program ran: the session it belongs to did not end cleanly.
         let recovery_available = match read_json::<SessionMarker>(&root.join("session.json")) {
@@ -680,6 +694,79 @@ fn decode_image_as(path: &Path) -> io::Result<(DynamicImage, ImageFormat)> {
     }
     let image = open()?.decode().map_err(image_error)?;
     Ok((image, format))
+}
+
+/// The photos the store wrote into `photo_root`, for a registry that was lost:
+/// pictures named `<day>/<id>.<extension>`, taken on that day.
+fn scan_photos(photo_root: &Path) -> Registry {
+    let mut photos: Vec<ManagedPhoto> = vec![];
+    for day in fs::read_dir(photo_root).into_iter().flatten().flatten() {
+        let day_name = day.file_name();
+        let Some(date) = day_name
+            .to_str()
+            .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+        else {
+            continue;
+        };
+        for file in fs::read_dir(day.path()).into_iter().flatten().flatten() {
+            let path = file.path();
+            let Some(id) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            let ours = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                // `.img` is what imports were saved as before F-09.
+                ["jpg", "png", "bmp", "img"]
+                    .iter()
+                    .any(|x| e.eq_ignore_ascii_case(x))
+            });
+            if !ours || !file.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let Some((width, height)) = image::ImageReader::open(&path)
+                .and_then(|r| r.with_guessed_format())
+                .ok()
+                .and_then(|r| r.into_dimensions().ok())
+            else {
+                continue;
+            };
+            // The file's time if it is of that day (it was written then),
+            // else the day itself: a copied file has the time of the copy.
+            let Some(created) = file
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .map(DateTime::<Local>::from)
+                .filter(|t| t.date_naive() == date)
+                .or_else(|| {
+                    date.and_hms_opt(12, 0, 0)?
+                        .and_local_timezone(Local)
+                        .earliest()
+                })
+            else {
+                continue;
+            };
+            if photos.iter().any(|p| p.id == id) {
+                continue;
+            }
+            photos.push(ManagedPhoto {
+                id,
+                photo_root: photo_root.to_owned(),
+                relative_path: Path::new(&day_name).join(file.file_name()),
+                created,
+                width,
+                height,
+            });
+        }
+    }
+    photos.sort_by_key(|p| p.created);
+    Registry {
+        photos,
+        last_cleanup_day: None,
+    }
 }
 
 fn cleanup_expired(

@@ -568,3 +568,70 @@ fn a_junction_below_the_photo_folder_is_never_followed() {
         "a file outside the photo folder was deleted"
     );
 }
+
+/// What the sidebar shows of a photo, with the day it counts as taken on.
+fn listed(store: &Store) -> Vec<(u64, PathBuf, u32, u32, NaiveDate)> {
+    store
+        .list_photos()
+        .into_iter()
+        .map(|p| (p.id, p.path, p.width, p.height, p.created.date_naive()))
+        .collect()
+}
+
+/// managed-photos.json damaged (F-01 sets it aside and starts empty): the
+/// photos were all still in their folder, but the sidebar lost every one of
+/// them until someone put the registry back by hand. Now the photo folder is
+/// scanned and its photos registered again, with their ids, sizes and the
+/// day they were taken (the retention cleanup goes by it).
+#[test]
+fn a_damaged_photo_registry_is_rebuilt_from_the_photo_folder() {
+    let root = scratch("rebuild");
+    let settings = settings_in(&root);
+    let config = root.join("config");
+    let store = Store::at(&config, settings.clone()).unwrap();
+    store.save_photo(tiny_frame(1), 0, false).unwrap();
+    store
+        .save_photo(
+            Pixels {
+                data: vec![200; 3 * 2 * 4],
+                width: 3,
+                height: 2,
+            },
+            1,
+            false,
+        )
+        .unwrap();
+    let source = root.join("source.png");
+    RgbaImage::from_pixel(5, 4, image::Rgba([1, 2, 3, 255]))
+        .save(&source)
+        .unwrap();
+    store.import_photo(&source).unwrap();
+    drop(store);
+    // A photo from long ago, whose file was copied in since.
+    let old_day = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
+    let old = settings.photo_dir.join("2020-01-01").join("42.jpg");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    image::RgbImage::from_pixel(7, 6, image::Rgb([9, 9, 9]))
+        .save_with_format(&old, ImageFormat::Jpeg)
+        .unwrap();
+    let store = Store::at(&config, settings.clone()).unwrap();
+    let mut want = listed(&store);
+    drop(store);
+    assert_eq!(want.len(), 3, "the old photo is not registered yet");
+    want.insert(0, (42, old.clone(), 7, 6, old_day));
+    // Neither someone else's file nor a half-written one is a photo of ours.
+    let today = want[1].1.parent().unwrap().to_owned();
+    fs::write(today.join("notes.txt"), b"x").unwrap();
+    fs::write(today.join(".7.jpg.8.tmp"), b"partial").unwrap();
+    fs::write(today.join("9.jpg"), b"not a picture").unwrap();
+
+    fs::write(config.join("managed-photos.json"), [0u8; 64]).unwrap();
+    let rebuilt = Store::at(&config, settings.clone()).unwrap();
+    let got = listed(&rebuilt);
+    drop(rebuilt);
+    // And the rebuilt registry is the one kept from now on.
+    let reopened = listed(&Store::at(&config, settings).unwrap());
+    let _ = fs::remove_dir_all(root);
+    assert_eq!(got, want);
+    assert_eq!(reopened, want);
+}
