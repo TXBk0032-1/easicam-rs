@@ -18,6 +18,10 @@
 //! written yet join it, however many there are. A pen's eraser end erases, and while
 //! a pen writes, touches on its picture are the hand resting on the board,
 //! as are those that came down just before it, even palm-sized ones.
+//!
+//! 写着字换了工具（比如另一根手指去点橡皮），按旧工具在写、在擦的手指马上
+//! 停下：写的那笔就此收笔留下，新工具立刻能擦掉它；手指改为搁着，抬起前不再
+//! 起作用。手掌和笔的橡皮头不随工具变，照旧擦。
 
 use crate::canvas::Rect;
 use crate::ink_predict::Predictor;
@@ -133,6 +137,8 @@ pub struct Touches {
     /// Each moving picture's gesture as last applied: the centre of its
     /// contacts and their mean distance from it.
     gestures: BTreeMap<u64, (Point, f32)>,
+    /// 上次看到的工具，用来发现工具换了。
+    tool: Option<Tool>,
 }
 
 fn dist(a: Point, b: Point) -> f32 {
@@ -219,6 +225,30 @@ impl Touches {
         }
     }
 
+    /// 工具换了就让按旧工具在写、在擦的触点停下（见模块说明）；没换什么也不做。
+    pub fn retool(&mut self, session: &mut Session, settings: &Settings) {
+        let was = self.tool.replace(settings.tool);
+        if was.is_none_or(|t| t == settings.tool) {
+            return;
+        }
+        for (k, c) in &mut self.contacts {
+            let by_tool = match c.role {
+                Role::Ink => {
+                    if let Some(i) = session.instance_mut(c.region.id) {
+                        i.pen_end(*k);
+                    }
+                    true
+                }
+                // 手掌的橡皮比工具的大，笔的橡皮头按下时就标明了。
+                Role::Erase(size) => size == settings.eraser && !c.down.eraser,
+                Role::Gesture | Role::Resting => false,
+            };
+            if by_tool {
+                c.role = Role::Resting;
+            }
+        }
+    }
+
     pub fn down(
         &mut self,
         session: &mut Session,
@@ -228,6 +258,7 @@ impl Touches {
         device: Device,
         s: Sample,
     ) {
+        self.retool(session, settings);
         // A pointer id comes back only after its contact ended.
         self.forget(session, id);
         let picture = region.id;
@@ -330,6 +361,7 @@ impl Touches {
     }
 
     pub fn moved(&mut self, session: &mut Session, settings: &Settings, id: u32, s: Sample) {
+        self.retool(session, settings);
         let Some(c) = self.contacts.get_mut(&id) else {
             return;
         };
@@ -615,6 +647,45 @@ mod tests {
         assert_eq!(strokes.len(), 2, "the cancelled one is dropped");
         assert_eq!(strokes[0].points[0], Point { x: 700.0, y: 300.0 });
         assert_eq!(strokes[1].points.len(), 11);
+    }
+
+    /// 一根手指写着，另一根去点橡皮：写的那笔收笔留下，马上能擦；写字的手指
+    /// 不再写，也不擦，抬起后照常。
+    #[test]
+    fn switching_tools_mid_stroke_ends_the_stroke_and_stills_the_finger() {
+        let (mut s, r) = board();
+        let mut t = Touches::default();
+        t.down(&mut s, &PEN, r, 1, Device::Touch, at(100.0, 100.0, 0.0));
+        t.moved(&mut s, &PEN, 1, at(900.0, 100.0, 10.0));
+        assert_eq!(s.current().pending().count(), 1);
+        let eraser = Settings {
+            tool: Tool::Eraser,
+            ..PEN
+        };
+        t.retool(&mut s, &eraser);
+        assert_eq!(t.role(1), Some(Role::Resting));
+        assert_eq!(s.current().pending().count(), 0);
+        assert_eq!(s.current().strokes.len(), 1, "the stroke is kept");
+        // 搁着的手指再动也不写、不擦。
+        t.moved(&mut s, &eraser, 1, at(900.0, 300.0, 20.0));
+        assert_eq!(s.current().strokes.len(), 1);
+        assert!(t.erasers().is_empty());
+        // 另一根手指把刚写的那笔擦断。
+        t.down(&mut s, &eraser, r, 2, Device::Touch, at(500.0, 50.0, 30.0));
+        t.moved(&mut s, &eraser, 2, at(500.0, 150.0, 40.0));
+        assert_eq!(s.current().strokes.len(), 2);
+        t.up(&mut s, 2, false);
+        t.up(&mut s, 1, false);
+        assert_eq!(s.current().strokes.len(), 2);
+        // 换回笔：擦着的手指同样停下，手掌照旧擦。
+        t.down(&mut s, &eraser, r, 3, Device::Touch, at(300.0, 400.0, 50.0));
+        let mut palm = at(700.0, 400.0, 50.0);
+        palm.contact = Some((80.0, 100.0));
+        t.down(&mut s, &eraser, r, 4, Device::Touch, palm);
+        t.moved(&mut s, &PEN, 3, at(310.0, 400.0, 60.0));
+        assert_eq!(t.role(3), Some(Role::Resting));
+        assert!(matches!(t.role(4), Some(Role::Erase(_))));
+        assert_eq!(s.current().pending().count(), 0);
     }
 
     #[test]

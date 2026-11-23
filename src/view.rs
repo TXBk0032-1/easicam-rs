@@ -2346,6 +2346,9 @@ impl Ui {
             } else if let Some(cmd) = self.model.pointer_up(s.point.x, s.point.y) {
                 self.command(hwnd, cmd);
             }
+            // 另一根手指写着时点了别的工具：那一笔马上收笔，好让新工具擦得到。
+            let settings = self.touch_settings();
+            self.touches.retool(&mut self.session, &settings);
         } else if self.media_pointer == Some(id) {
             self.media_pointer = None;
             let actions = if canceled {
