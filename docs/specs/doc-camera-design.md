@@ -257,7 +257,7 @@
 
 - Windows 原生实现，使用 windows-rs、Media Foundation、D3D11／Direct2D，触摸以 WM_POINTER 接入。
 - 业务不拆分 Rust DLL；资源嵌入发布包或 exe。
-- MJPEG 解码通过实际平台能力选择硬件／系统路径或 libjpeg-turbo 回退；优先减少 CPU 拷贝。
+- MJPEG 由 WIC 直接解成 BGRA，不经 Media Foundation 自带的 MJPEG 解码器：在接 SC06 的 i5-12450H 教室电脑上，后者解一帧 3264×2448 要 1.9 秒（设备本身 20 fps），WIC 约 20 ms。原版同样不用它，而是在 DirectShow 图里用 LAV 解码。只有 YUY2 的摄像头由 Media Foundation 输出 YUY2，再由程序转换。
 - D3D11 纹理直连作为优化目标，接口同时允许 CPU 输出回退。
 - 预览、原始压缩帧、拍照和显示帧的关联必须明确，防止照片与用户刚看到的有效帧不一致。
 - 摄像头只从批准的展台白名单中选择，绝不自动回退到会议摄像头。
