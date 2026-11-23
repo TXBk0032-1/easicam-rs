@@ -17,6 +17,7 @@ pub mod icons;
 pub mod ink_predict;
 pub mod ipc;
 pub mod layout;
+pub mod perf;
 pub mod photo_gallery;
 pub mod pool;
 pub mod resident;

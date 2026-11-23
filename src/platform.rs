@@ -126,6 +126,7 @@ impl LivePlatform {
                     cam: None,
                     epoch: 0,
                     pool: None,
+                    perf: crate::perf::Meter::new("capture"),
                     // Every start opens an SC presenter by default; a saved choice
                     // is reused only if it is a presenter itself (§4.4).
                     selected_link: settings
@@ -246,6 +247,8 @@ struct Capture {
     /// Epoch of the open camera.
     epoch: u32,
     pool: Option<FramePool>,
+    /// How long reading (waiting, decoding) and converting each frame takes.
+    perf: crate::perf::Meter,
     selected_link: Option<String>,
     resolution: Option<(u32, u32)>,
     prefer_high_frame_rate: bool,
@@ -315,6 +318,7 @@ impl Capture {
                     };
                     // Report the first frame of this start; give up after 300 empty reads.
                     awaiting_first = streaming.then_some(0);
+                    self.perf.restart();
                 }
                 Some(Cmd::Stop) => {
                     streaming = false;
@@ -473,29 +477,40 @@ impl Capture {
         let Some(mut buf) = pool.acquire() else {
             // Every buffer is queued or on screen: the UI is behind. Wait for one back
             // instead of dropping the device's frames into a fresh allocation.
+            let started = std::time::Instant::now();
             if let Ok(b) = self
                 .recycle
                 .recv_timeout(std::time::Duration::from_millis(100))
             {
                 self.give_back(b);
             }
+            self.perf.add("waiting for the window", started.elapsed());
             return Read::Nothing;
         };
+        let converted = cam.convert_time.get();
+        let started = std::time::Instant::now();
         let r = cam.read(&mut buf);
+        let took = started.elapsed();
         let (width, height) = (cam.width, cam.height);
         if r != Read::Frame {
             pool.release(buf);
             return r;
         }
+        let convert = cam.convert_time.get() - converted;
+        self.perf.add("read", took - convert);
+        self.perf.add("convert", convert);
         let old = self.shared.frame.lock().unwrap().replace(Frame {
             data: buf,
             width,
             height,
         });
         if let Some(f) = old {
+            // The window had not taken the last frame yet.
+            self.perf.count("replaced before shown");
             self.give_back(f.data);
         }
         self.view.post(WM_APP_FRAME);
+        self.perf.tick();
         Read::Frame
     }
 

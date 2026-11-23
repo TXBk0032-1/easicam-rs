@@ -137,6 +137,8 @@ pub struct Camera {
     link: String,
     /// Shared with the HID session, which applies the state the device reports.
     light: Arc<LightState>,
+    /// Time spent copying and converting samples since opening (for `probe`).
+    pub convert_time: std::cell::Cell<std::time::Duration>,
 }
 
 const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -209,6 +211,7 @@ impl Camera {
                 pid,
                 link: dev.link.clone(),
                 light: Arc::default(),
+                convert_time: Default::default(),
             })
         }
     }
@@ -303,7 +306,11 @@ impl Camera {
             let Some(sample) = sample else {
                 return Read::Nothing;
             };
-            match self.copy(&sample, out) {
+            let started = std::time::Instant::now();
+            let copied = self.copy(&sample, out);
+            self.convert_time
+                .set(self.convert_time.get() + started.elapsed());
+            match copied {
                 Ok(true) => Read::Frame,
                 Ok(false) => {
                     crate::diagnostic!(

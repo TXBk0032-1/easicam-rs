@@ -530,6 +530,10 @@ struct Ui {
     frame_cost: Duration,
     /// A camera frame arrived since the last render and must be uploaded.
     upload: bool,
+    /// When the frame waiting for upload arrived.
+    frame_at: Instant,
+    /// How long the live picture takes from arrival to the screen.
+    perf: crate::perf::Meter,
     dirty: bool,
     last_snapshot: Instant,
     countdown: Option<(Instant, u8)>,
@@ -663,6 +667,8 @@ fn ui_main(
             guessing: false,
             frame_cost: FRAME_COST,
             upload: false,
+            frame_at: Instant::now(),
+            perf: crate::perf::Meter::new("window"),
             dirty: false,
             last_snapshot: Instant::now(),
             countdown: None,
@@ -1600,6 +1606,12 @@ impl Ui {
         if let Some(old) = self.current.replace(frame) {
             let _ = self.recycle.send(old.data);
         }
+        self.perf.count("frame taken");
+        if self.upload {
+            self.perf.count("replaced before drawn");
+        } else {
+            self.frame_at = Instant::now();
+        }
         self.model.has_frame = true;
         // Rendered with the next WM_PAINT, after pending input, so a busy camera
         // never holds the pen's points back behind a frame of its own.
@@ -2424,6 +2436,7 @@ impl Ui {
         let Renderer::D2d(r) = &mut self.renderer else {
             return;
         };
+        let started = Instant::now();
         if let Err(e) = unsafe {
             r.scene(
                 Shown {
@@ -2451,6 +2464,12 @@ impl Ui {
         } else {
             self.guessing = !tips.is_empty();
             self.fresh.clear();
+            if upload && live.is_some() {
+                self.perf.add("upload", r.upload_time);
+                self.perf.add("draw with the new frame", started.elapsed());
+                self.perf.add("arrival to drawn", self.frame_at.elapsed());
+                self.perf.tick();
+            }
         }
     }
     /// Wait until the swap chain takes a frame without queueing it, and say
@@ -2625,6 +2644,8 @@ struct D2d {
     /// `waitable` was already waited on for the next frame.
     ready: bool,
     ink: InkLayers,
+    /// How long the last scene took to copy the live frame into its bitmap.
+    upload_time: Duration,
 }
 impl Drop for D2d {
     fn drop(&mut self) {
@@ -2726,6 +2747,7 @@ impl D2d {
                 swap_flags: desc.Flags,
                 ready: false,
                 ink: InkLayers::default(),
+                upload_time: Duration::ZERO,
             };
             r.bind_target()?;
             Ok(r)
@@ -2813,6 +2835,7 @@ impl D2d {
             erasers,
         } = shown;
         unsafe {
+            let uploading = Instant::now();
             if let Some(f) = live {
                 if !matches!(&self.bitmap,Some((_,w,h))if *w==f.width&&*h==f.height) {
                     self.bitmap = Some((Self::bitmap_for(&self.ctx, f)?, f.width, f.height));
@@ -2826,6 +2849,7 @@ impl D2d {
             } else {
                 self.bitmap = None;
             }
+            self.upload_time = uploading.elapsed();
             self.photos.retain(|id, _| images.contains_key(id));
             for (id, f) in images {
                 // A video's new picture goes into its bitmap when it fits.
