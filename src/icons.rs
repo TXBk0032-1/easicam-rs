@@ -2,6 +2,8 @@
 //! Source keys and reproducible export are recorded in assets/seewo/manifest.json.
 
 use crate::canvas::{Canvas, Color, Rect};
+#[path = "seewo_media_icons.rs"]
+mod media;
 /// The image menu's icons; only some are drawn so far.
 #[allow(dead_code)]
 #[path = "seewo_popup_icons.rs"]
@@ -35,6 +37,12 @@ pub enum Icon {
     EmptyAlbumArrow,
     RotateLeft,
     RotateRight,
+    /// MediaEditor's play / pause toggle and volume button (48 x 48).
+    MediaPlay,
+    MediaPause,
+    MediaVolume,
+    /// Image.PlayVideo: the play button over a video that is not playing.
+    PlayVideo,
     /// Drawn by an extension: `(canvas, box, colour, stroke width)`.
     Custom(fn(&mut dyn Canvas, Rect, Color, f32)),
 }
@@ -69,6 +77,10 @@ impl Icon {
             Icon::EmptyAlbumArrow => &seewo::EMPTY_ALBUM_ARROW,
             Icon::RotateLeft => &popup::ROTATE_LEFT,
             Icon::RotateRight => &popup::ROTATE_RIGHT,
+            Icon::MediaPlay => &media::MEDIA_PLAY,
+            Icon::MediaPause => &media::MEDIA_PAUSE,
+            Icon::MediaVolume => &media::MEDIA_VOLUME,
+            Icon::PlayVideo => &media::PLAY_VIDEO,
             Icon::Custom(f) => return f(c, r, color, stroke),
         };
         let scale = (r.w / vector.width).min(r.h / vector.height);
@@ -92,7 +104,7 @@ mod tests {
     use super::*;
     use crate::canvas::Recorder;
 
-    const ALL: [Icon; 23] = [
+    const ALL: [Icon; 27] = [
         Icon::Menu,
         Icon::Minimize,
         Icon::Move,
@@ -116,6 +128,10 @@ mod tests {
         Icon::Collapse,
         Icon::Import,
         Icon::EmptyAlbumArrow,
+        Icon::MediaPlay,
+        Icon::MediaPause,
+        Icon::MediaVolume,
+        Icon::PlayVideo,
     ];
 
     #[test]

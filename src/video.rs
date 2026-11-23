@@ -18,9 +18,9 @@
 
 use crate::storage::Pixels;
 use std::io;
-use std::path::Path;
-use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::RECT;
@@ -329,6 +329,194 @@ pub fn probe(path: &Path) -> io::Result<(Info, Pixels)> {
     Ok((engine.info(), poster))
 }
 
+/// What a player has reached, for the window to show.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Status {
+    /// Seconds.
+    pub position: f64,
+    pub duration: f64,
+    /// How many times it played to the end; each time it went back to the
+    /// start, paused.
+    pub ends: u32,
+    /// The video could not be opened or stopped playing (MediaFailed).
+    pub failed: Option<String>,
+}
+
+enum Control {
+    Play,
+    Pause,
+    Seek(f64),
+    Volume(f64),
+}
+
+#[derive(Default)]
+struct Slots {
+    frame: Mutex<Option<Pixels>>,
+    status: Mutex<Status>,
+}
+
+/// One video playing on a thread of its own, from its start; gone when
+/// dropped (4419 stops a video whose page is left).
+pub struct Player {
+    tx: Option<Sender<Control>>,
+    slots: Arc<Slots>,
+}
+
+/// How often the player thread looks for a new picture and for orders.
+const POLL: Duration = Duration::from_millis(5);
+
+impl Player {
+    /// Open `path` at `volume` (0..=1), paused at the start. `wake` runs on
+    /// the player's thread whenever a new picture or status is ready.
+    pub fn open(path: PathBuf, volume: f64, wake: impl Fn() + Send + 'static) -> Self {
+        let (tx, rx) = channel();
+        let slots = Arc::new(Slots::default());
+        let shared = slots.clone();
+        thread::spawn(move || {
+            let report = |e: io::Error| {
+                shared.status.lock().unwrap().failed = Some(e.to_string());
+                wake();
+            };
+            let _mf = match crate::mf::MfThread::init() {
+                Ok(mf) => mf,
+                Err(e) => return report(failed(e)),
+            };
+            match Engine::open(&path) {
+                Ok(engine) => play(engine, volume, &rx, &shared, &wake),
+                Err(e) => report(e),
+            }
+        });
+        Self {
+            tx: Some(tx),
+            slots,
+        }
+    }
+
+    fn send(&self, c: Control) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(c);
+        }
+    }
+
+    pub fn play(&self) {
+        self.send(Control::Play);
+    }
+
+    pub fn pause(&self) {
+        self.send(Control::Pause);
+    }
+
+    pub fn seek(&self, seconds: f64) {
+        self.send(Control::Seek(seconds));
+    }
+
+    pub fn set_volume(&self, volume: f64) {
+        self.send(Control::Volume(volume));
+    }
+
+    /// The newest picture since the last call.
+    pub fn take_frame(&self) -> Option<Pixels> {
+        self.slots.frame.lock().unwrap().take()
+    }
+
+    pub fn status(&self) -> Status {
+        self.slots.status.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        // Closing the channel ends the thread within a poll, or once a file
+        // still opening has opened; the window does not wait for that.
+        self.tx = None;
+    }
+}
+
+/// The player thread: carry out orders, hand on each new picture, and go
+/// back to the start, paused, at the end.
+fn play(
+    engine: Engine,
+    volume: f64,
+    rx: &Receiver<Control>,
+    slots: &Slots,
+    wake: &(impl Fn() + ?Sized),
+) {
+    let e = &engine.engine;
+    unsafe {
+        let _ = e.SetVolume(volume.clamp(0.0, 1.0));
+    }
+    slots.status.lock().unwrap().duration = engine.duration;
+    let mut last = None;
+    loop {
+        let mut order = match rx.recv_timeout(POLL) {
+            Ok(c) => Some(c),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        // Seeks pile up while the progress is dragged: only the newest counts.
+        let mut seek = None;
+        while let Some(c) = order.take() {
+            unsafe {
+                match c {
+                    Control::Play => {
+                        if let Some(s) = seek.take() {
+                            let _ = e.SetCurrentTime(s);
+                        }
+                        let _ = e.Play();
+                    }
+                    Control::Pause => {
+                        let _ = e.Pause();
+                    }
+                    Control::Seek(s) => seek = Some(s.clamp(0.0, engine.duration.max(0.0))),
+                    Control::Volume(v) => {
+                        let _ = e.SetVolume(v.clamp(0.0, 1.0));
+                    }
+                }
+            }
+            order = rx.try_recv().ok();
+        }
+        if let Some(s) = seek {
+            unsafe {
+                let _ = e.SetCurrentTime(s);
+            }
+        }
+        let mut changed = false;
+        while let Ok(event) = engine.events.try_recv() {
+            if event == MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32 {
+                unsafe {
+                    let _ = e.Pause();
+                    let _ = e.SetCurrentTime(0.0);
+                }
+                slots.status.lock().unwrap().ends += 1;
+                changed = true;
+            } else if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32 {
+                slots.status.lock().unwrap().failed = Some(error_text(e));
+                wake();
+                // Nothing more will come; wait to be dropped.
+                while rx.recv().is_ok() {}
+                return;
+            }
+        }
+        if let Some(pts) = engine.tick()
+            && last != Some(pts)
+        {
+            last = Some(pts);
+            match engine.frame() {
+                Ok(p) => {
+                    *slots.frame.lock().unwrap() = Some(p);
+                    changed = true;
+                }
+                Err(err) => crate::diagnostic!("video frame: {err}"),
+            }
+        }
+        let position = unsafe { e.GetCurrentTime() };
+        slots.status.lock().unwrap().position = position;
+        if changed {
+            wake();
+        }
+    }
+}
+
 /// Uncompressed AVIs written for tests: no encoder needed, and Windows plays
 /// them without any codec.
 #[cfg(test)]
@@ -500,6 +688,65 @@ mod tests {
             "{:?}",
             pixel(&poster, 640, 360)
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Wait for `done` to hold of the player, up to 10 s.
+    fn wait(player: &Player, woken: &Receiver<()>, mut done: impl FnMut(&Player) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(player) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out: {:?}",
+                player.status()
+            );
+            let _ = woken.recv_timeout(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn a_player_seeks_plays_to_the_end_and_waits_at_the_start() {
+        let dir = temp_dir("player");
+        let path = dir.join("短片.avi");
+        fixture::write_avi(&path, 32, 24, 10, 15);
+        let (tx, woken) = channel();
+        let player = Player::open(path, 0.5, move || {
+            let _ = tx.send(());
+        });
+        wait(&player, &woken, |p| p.status().duration > 1.4);
+        // Paused, a seek shows the picture there.
+        player.seek(1.2);
+        let mut shown = None;
+        wait(&player, &woken, |p| {
+            if let Some(f) = p.take_frame() {
+                shown = Some(pixel(&f, 640, 360));
+            }
+            shown.is_some_and(|px| near(px, fixture::color(12, 10)))
+        });
+        player.set_volume(0.0);
+        player.play();
+        wait(&player, &woken, |p| p.status().ends == 1);
+        let status = player.status();
+        assert_eq!(status.failed, None);
+        // Back at the start, paused: it stays there.
+        thread::sleep(Duration::from_millis(300));
+        assert!(player.status().position < 0.2, "{:?}", player.status());
+        drop(player);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_player_of_a_broken_file_says_so() {
+        let dir = temp_dir("broken-player");
+        let path = dir.join("坏.mp4");
+        std::fs::write(&path, b"not a video").unwrap();
+        let (tx, woken) = channel();
+        let player = Player::open(path, 0.5, move || {
+            let _ = tx.send(());
+        });
+        wait(&player, &woken, |p| p.status().failed.is_some());
+        player.play();
+        drop(player);
         let _ = std::fs::remove_dir_all(dir);
     }
 

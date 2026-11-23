@@ -64,6 +64,8 @@ pub const WM_APP_QUIT: u32 = WM_APP + 4;
 pub const WM_APP_DEVICE: u32 = WM_APP + 5;
 const WM_APP_WORK: u32 = WM_APP + 6;
 const WM_APP_KEYS: u32 = WM_APP + 7;
+/// The video player has a new picture or status.
+const WM_APP_VIDEO: u32 = WM_APP + 8;
 const UI_TIMER: usize = 1;
 const TOAST_TIMER: usize = 2;
 const PANEL_TIMER: usize = 3;
@@ -478,6 +480,18 @@ struct Ui {
     auto_brightness: bool,
     picture: crate::ui::PictureKind,
     focus_auto: bool,
+    /// The video page shown and its player; dropped when the page is left.
+    player: Option<(u64, crate::video::Player)>,
+    /// Ends of the playing video already handled.
+    player_ends: u32,
+    /// Poster frames of a video whose page shows the player's pictures.
+    posters: BTreeMap<u64, Frame>,
+    /// Pictures whose pixels changed since the last render (video frames).
+    fresh: BTreeSet<u64>,
+    /// When the bar's time and progress last refreshed.
+    media_refreshed: Instant,
+    /// The pointer pressing the video controls.
+    media_pointer: Option<u32>,
 }
 thread_local! {static UI:RefCell<Option<Ui>>=const{RefCell::new(None)};}
 struct ComApartment;
@@ -589,6 +603,12 @@ fn ui_main(
             auto_brightness: true,
             picture: crate::ui::PictureKind::Image,
             focus_auto: true,
+            player: None,
+            player_ends: 0,
+            posters: BTreeMap::new(),
+            fresh: BTreeSet::new(),
+            media_refreshed: Instant::now(),
+            media_pointer: None,
         })
     });
     let notify = unsafe { register_device_notification(hwnd) };
@@ -815,6 +835,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_APP_KEYS => {
                 with_ui(|ui| ui.physical_keys(hwnd));
+                LRESULT(0)
+            }
+            WM_APP_VIDEO => {
+                with_ui(|ui| ui.video_ready(hwnd));
                 LRESULT(0)
             }
             WM_APP_QUIT => {
@@ -1149,6 +1173,10 @@ impl Ui {
         self.loading.clear();
         self.loading_thumbnails.clear();
         self.failed_images.clear();
+        self.player = None;
+        self.posters.clear();
+        self.fresh.clear();
+        self.media_pointer = None;
         self.session = Session::new();
         self.generation += 1;
         self.model = Model::new(self.model.metrics);
@@ -1215,6 +1243,157 @@ impl Ui {
             settings.retention_days.unwrap_or(180).min(u16::MAX as u32) as u16;
         self.model.prefer_high_frame_rate = settings.prefer_high_frame_rate;
         self.model.storage_path = settings.photo_dir.display().to_string();
+        self.sync_media();
+    }
+    /// The video page shown, outside comparisons (whose cells show posters).
+    fn video_page(&self) -> Option<&SavedPhoto> {
+        if !self.visible || self.session.comparison_active {
+            return None;
+        }
+        let Source::Photo(id) = self.session.current().source else {
+            return None;
+        };
+        self.photos.iter().find(|p| p.id == id && p.is_video())
+    }
+    /// Open a player when a video page is shown and stop it when the page is
+    /// left (Video.Unloaded): coming back starts from the beginning.
+    fn sync_media(&mut self) {
+        let page = self
+            .video_page()
+            .map(|p| (p.id, p.path.clone(), p.duration_ms));
+        let playing = self.player.as_ref().map(|(id, _)| *id);
+        if playing == page.as_ref().map(|p| p.0) && (page.is_none() || self.model.media.is_some()) {
+            return;
+        }
+        if let Some((old, _)) = self.player.take() {
+            self.show_poster(old);
+        }
+        self.model.media = None;
+        self.media_pointer = None;
+        if let Some((id, path, duration_ms)) = page {
+            let volume = 0.5;
+            let handle = self.handle;
+            let player =
+                crate::video::Player::open(path, volume, move || handle.post(WM_APP_VIDEO));
+            self.player = Some((id, player));
+            self.player_ends = 0;
+            let duration = duration_ms.unwrap_or(0) as f64 / 1000.0;
+            self.model.media = Some(crate::ui::MediaBar::new(duration, volume));
+            self.media_refreshed = Instant::now();
+            self.place_play_button();
+        }
+    }
+    /// Put the poster frame back on a video's page.
+    fn show_poster(&mut self, id: u64) {
+        if let Some(poster) = self.posters.remove(&id) {
+            self.images.insert(id, poster);
+            self.fresh.insert(id);
+        }
+    }
+    /// The play button sits in the middle of the picture wherever it was
+    /// moved, and keeps its size.
+    fn place_play_button(&mut self) {
+        let Some((id, _)) = &self.player else {
+            return;
+        };
+        let (w, h) = self.dimensions(Source::Photo(*id));
+        let r = self.model.video_rect();
+        let t = self.session.current().transform;
+        let c = t.image_to_screen(
+            w,
+            h,
+            r.w,
+            r.h,
+            Point {
+                x: w / 2.0,
+                y: h / 2.0,
+            },
+        );
+        if let Some(media) = &mut self.model.media {
+            media.center = Some((r.x + c.x, r.y + c.y));
+        }
+    }
+    /// The player has a new picture, played to the end or failed.
+    fn video_ready(&mut self, hwnd: HWND) {
+        let Some((id, player)) = &self.player else {
+            return;
+        };
+        let id = *id;
+        let status = player.status();
+        let frame = player.take_frame();
+        if status.failed.is_some() {
+            // MediaFailed: say so and remove the page.
+            let text = self
+                .photos
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| video_failed(&p.path))
+                .unwrap_or_default();
+            crate::diagnostic!("video {id}: {:?}", status.failed);
+            self.player = None;
+            self.model.media = None;
+            self.show_poster(id);
+            let _ = self.worker.submit(Job::Delete(self.generation, id));
+            self.toast(hwnd, text);
+            return;
+        }
+        let Some(media) = &mut self.model.media else {
+            return;
+        };
+        if status.duration > 0.0 {
+            media.duration = status.duration;
+        }
+        if status.ends != self.player_ends {
+            // MediaEnded: stopped at the start, the poster and the button back.
+            self.player_ends = status.ends;
+            media.ended();
+            self.show_poster(id);
+        } else if let Some(frame) = frame
+            && media.state != crate::ui::PlayState::Stop
+        {
+            if !self.posters.contains_key(&id)
+                && let Some(poster) = self.images.remove(&id)
+            {
+                self.posters.insert(id, poster);
+            }
+            self.images.insert(id, frame_of(frame));
+            self.fresh.insert(id);
+        }
+        self.invalidate(hwnd);
+    }
+    /// Carry out what the video controls ask for.
+    fn media_actions(&mut self, actions: Vec<crate::ui::MediaAction>) {
+        use crate::ui::MediaAction as A;
+        let Some((_, player)) = &self.player else {
+            return;
+        };
+        for a in actions {
+            match a {
+                A::Play => player.play(),
+                A::Pause => player.pause(),
+                A::Seek(s) => player.seek(s),
+                A::Volume(v) => player.set_volume(v),
+            }
+        }
+        self.media_refreshed = Instant::now();
+    }
+    /// The bar's time and progress (once a second) and its automatic hide.
+    fn media_tick(&mut self, hwnd: HWND) {
+        let (Some((_, player)), Some(media)) = (&self.player, &mut self.model.media) else {
+            return;
+        };
+        let mut changed = media.tick(Instant::now());
+        if media.state != crate::ui::PlayState::Stop
+            && !media.dragging()
+            && self.media_refreshed.elapsed() >= crate::ui::refresh_interval(media.duration)
+        {
+            self.media_refreshed = Instant::now();
+            media.position = player.status().position;
+            changed = true;
+        }
+        if changed {
+            self.invalidate(hwnd);
+        }
     }
     fn device_status(&mut self) {
         let status = self.shared.status.lock().unwrap().clone();
@@ -1357,7 +1536,21 @@ impl Ui {
                     match result {
                         Ok(frame) => {
                             self.loading.remove(&id);
-                            self.images.insert(id, frame);
+                            // A video already playing keeps its picture; the
+                            // poster waits for it to stop.
+                            let playing = self.player.as_ref().is_some_and(|(p, _)| *p == id)
+                                && self
+                                    .model
+                                    .media
+                                    .as_ref()
+                                    .is_some_and(|m| m.state != crate::ui::PlayState::Stop)
+                                && self.images.contains_key(&id);
+                            if playing {
+                                self.posters.insert(id, frame);
+                            } else {
+                                self.images.insert(id, frame);
+                                self.fresh.insert(id);
+                            }
                         }
                         Err(e) => {
                             self.loading.remove(&id);
@@ -1466,6 +1659,7 @@ impl Ui {
         }
         // Modal Win32 dialogs can consume a posted completion while Ui is borrowed.
         self.work_results(hwnd);
+        self.media_tick(hwnd);
         if self.model.long_press_tick() {
             if let Some(cmd) = self.model.take_command() {
                 self.command(hwnd, cmd);
@@ -1928,6 +2122,7 @@ impl Ui {
     /// Pointer `id` is pressing something: the toolbar, a cell or a picture.
     fn pressed(&self, id: u32) -> bool {
         self.overlay == Some(id)
+            || self.media_pointer == Some(id)
             || self.dragging.is_some_and(|(d, _)| d == id)
             || self.touches.contains(id)
     }
@@ -1945,11 +2140,29 @@ impl Ui {
             self.invalidate(hwnd);
             return;
         }
+        // The video controls and play button lie over the picture.
+        self.place_play_button();
+        if self.model.media_takes(p.x, p.y) {
+            if self.media_pointer.is_none() && self.touches.is_empty() {
+                self.media_pointer = Some(id);
+                let actions = self.model.media_down(p.x, p.y);
+                self.media_actions(actions);
+            }
+            self.invalidate(hwnd);
+            return;
+        }
         let Some(region) = self.picture_at(p) else {
             return;
         };
         if self.session.comparison_active {
             self.session.select_cell(region.id);
+        }
+        // In the move mode a press on a video shows or hides its controls.
+        if self.model.mode == Mode::Move
+            && self.touches.is_empty()
+            && let Some(media) = &mut self.model.media
+        {
+            media.toggle_visible();
         }
         let settings = self.touch_settings();
         self.touches
@@ -1961,6 +2174,14 @@ impl Ui {
         if self.overlay == Some(id) {
             self.model.pointer_move(p.x, p.y);
             self.invalidate(hwnd);
+            return;
+        }
+        if self.media_pointer == Some(id) {
+            let actions = self.model.media_move(p.x);
+            if !actions.is_empty() {
+                self.media_actions(actions);
+                self.invalidate(hwnd);
+            }
             return;
         }
         if self.dragging.is_some_and(|(d, _)| d == id) {
@@ -1996,6 +2217,14 @@ impl Ui {
             } else if let Some(cmd) = self.model.pointer_up(s.point.x, s.point.y) {
                 self.command(hwnd, cmd);
             }
+        } else if self.media_pointer == Some(id) {
+            self.media_pointer = None;
+            let actions = if canceled {
+                self.model.media_cancel()
+            } else {
+                self.model.media_up(s.point.x, s.point.y)
+            };
+            self.media_actions(actions);
         } else if self.dragging.is_some_and(|(d, _)| d == id) {
             self.dragging = None;
             if let Some((cell, area, true)) = self.drag.take()
@@ -2072,6 +2301,7 @@ impl Ui {
                 Shown {
                     live: self.current.as_ref(),
                     images: &self.images,
+                    fresh: &self.fresh,
                     thumbnails: &self.thumbnails,
                     session: &self.session,
                     model: &self.model,
@@ -2090,6 +2320,7 @@ impl Ui {
             self.invalidate(hwnd);
         } else {
             self.guessing = !tips.is_empty();
+            self.fresh.clear();
         }
     }
     /// Wait until the swap chain takes a frame without queueing it, and say
@@ -2117,11 +2348,14 @@ impl Ui {
             .clamp(FRAME_COST, Duration::from_millis(12));
     }
     fn paint(&mut self, hwnd: HWND, hdc: HDC) {
+        self.place_play_button();
         if matches!(self.renderer, Renderer::D2d(_)) {
             let upload = std::mem::take(&mut self.upload);
             self.present(hwnd, upload);
             return;
         }
+        // GDI draws the pictures straight from their pixels.
+        self.fresh.clear();
         let (w, h) = client_size(hwnd);
         unsafe {
             let brush = CreateSolidBrush(gdi_color(crate::theme::VIDEO_BG));
@@ -2430,6 +2664,7 @@ impl D2d {
         let Shown {
             live,
             images,
+            fresh,
             thumbnails,
             session,
             model,
@@ -2456,6 +2691,16 @@ impl D2d {
             }
             self.photos.retain(|id, _| images.contains_key(id));
             for (id, f) in images {
+                // A video's new picture goes into its bitmap when it fits.
+                if fresh.contains(id)
+                    && let Some((bmp, w, h)) = self.photos.get(id)
+                {
+                    if (*w, *h) == (f.width, f.height) {
+                        bmp.CopyFromMemory(None, f.data.as_ptr() as *const _, f.width * 4)?;
+                        continue;
+                    }
+                    self.photos.remove(id);
+                }
                 if !self.photos.contains_key(id) {
                     self.photos
                         .insert(*id, (Self::bitmap_for(&self.ctx, f)?, f.width, f.height));
@@ -2950,6 +3195,8 @@ struct Shown<'a> {
     /// The live camera frame, if any.
     live: Option<&'a Frame>,
     images: &'a BTreeMap<u64, Frame>,
+    /// Pictures whose pixels changed since the last render (video frames).
+    fresh: &'a BTreeSet<u64>,
     thumbnails: &'a BTreeMap<u64, Frame>,
     session: &'a Session,
     model: &'a Model,

@@ -27,6 +27,9 @@ use form::Form;
 #[path = "ui_palette.rs"]
 mod palette;
 use palette::Palette;
+#[path = "ui_media.rs"]
+mod media;
+pub use media::{MediaAction, MediaBar, PlayState, refresh_interval};
 
 const PANEL_TRANSITION_DURATION: Duration = Duration::from_millis(220);
 /// WPF Popup PopupAnimation="Fade": opacity 0 -> 1 over 150 ms on open.
@@ -343,6 +346,8 @@ pub struct Model {
     pub photo_rows: Vec<(u64, String)>,
     /// The length of each video in the list, shown over its thumbnail.
     pub video_durations: BTreeMap<u64, Duration>,
+    /// The controls of the video page shown, if it is one.
+    pub media: Option<MediaBar>,
     pub selected_photo: Option<u64>,
     pub compare: bool,
     pub is_live: bool,
@@ -428,6 +433,7 @@ impl Model {
             gallery: Gallery::new(),
             photo_rows: Vec::new(),
             video_durations: BTreeMap::new(),
+            media: None,
             selected_photo: None,
             compare: false,
             can_add_live: true,
@@ -1733,6 +1739,8 @@ impl Model {
                 theme::PLACEHOLDER_TEXT,
             );
         }
+        // MainWindow: the MediaEditor lies under the SlidePanel (ZIndex 1).
+        self.draw_media(c);
 
         if let Some(side) = &l.side {
             let sm = self.sidebar_metrics();
