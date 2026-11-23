@@ -51,6 +51,8 @@ pub mod dialogs;
 #[cfg(windows)]
 pub mod mf;
 #[cfg(windows)]
+pub mod mjpeg;
+#[cfg(windows)]
 pub mod pipe;
 #[cfg(windows)]
 pub mod platform;

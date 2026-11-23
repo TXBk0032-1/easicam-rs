@@ -1,10 +1,13 @@
 //! Media Foundation capture (design doc §4.4).
 //!
 //! Synchronous `IMFSourceReader` on the calling thread. The device runs in its native
-//! format chosen by [`camera::choose_format`] (MJPEG first, then YUY2). The reader
-//! decodes to YUY2; checked Rust code converts it to top-down BGRA. Do not enable
-//! the source reader's legacy RGB processor: on the production Win10 machine its
-//! planar-420 conversion crashes inside ReadSample before buffer checks can run.
+//! format chosen by [`camera::choose_format`] (MJPEG first, then YUY2). MJPEG frames
+//! come out as the device sent them and WIC decodes them straight to top-down BGRA:
+//! Media Foundation's MJPEG decoder took 1.9 s per 3264×2448 frame on the classroom
+//! machine, where the device sends 20 fps. YUY2 comes out as is and checked Rust code
+//! converts it. Do not enable the source reader's legacy RGB processor: on the
+//! production Win10 machine its planar-420 conversion crashes inside ReadSample
+//! before buffer checks can run.
 //!
 //! Every object here is used on the thread that created it.
 
@@ -130,9 +133,7 @@ pub struct Camera {
     pub formats: Vec<Format>,
     pub width: u32,
     pub height: u32,
-    /// Bytes per row in the reader's output; negative means bottom-up.
-    stride: i32,
-    color: YuvColor,
+    output: Output,
     pid: u16,
     link: String,
     /// Shared with the HID session, which applies the state the device reports.
@@ -142,6 +143,25 @@ pub struct Camera {
 }
 
 const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+
+/// How the reader's samples become BGRA.
+enum Output {
+    /// The device's MJPEG, decoded by WIC.
+    Mjpeg {
+        wic: crate::mjpeg::Wic,
+        /// Frames that failed to decode in a row.
+        failed: std::cell::Cell<u32>,
+    },
+    /// YUY2, converted by [`convert_yuy2`].
+    Yuy2 {
+        /// Bytes per row in the reader's output; negative means bottom-up.
+        stride: i32,
+        color: YuvColor,
+    },
+}
+
+/// MJPEG frames that may fail to decode in a row before the camera counts as lost.
+const DECODE_FAILURES: u32 = 30;
 
 /// What [`probe_native`] saw.
 pub struct NativeRun {
@@ -259,13 +279,27 @@ impl Camera {
                 crate::diagnostic!("camera refused at start: {}", refused.join(", "));
             }
 
-            let current = select_yuy2_output(&reader, native.width, native.height)?;
-            let (width, height, stride) = yuy2_layout(&current)?;
-            let color = YuvColor::from_media_type(&current, width);
-            crate::diagnostic!(
-                "capture output YUY2 {width}x{height}, stride={stride}, color={color:?}; legacy RGB processing disabled; decoders: {}",
-                decoders(&reader)
-            );
+            let (width, height, output) = if native.subtype == Subtype::Mjpeg {
+                crate::diagnostic!(
+                    "capture output MJPEG {}x{}, decoded by WIC",
+                    native.width,
+                    native.height
+                );
+                let output = Output::Mjpeg {
+                    wic: crate::mjpeg::Wic::new()?,
+                    failed: Default::default(),
+                };
+                (native.width, native.height, output)
+            } else {
+                let current = select_yuy2_output(&reader, native.width, native.height)?;
+                let (width, height, stride) = yuy2_layout(&current)?;
+                let color = YuvColor::from_media_type(&current, width);
+                crate::diagnostic!(
+                    "capture output YUY2 {width}x{height}, stride={stride}, color={color:?}; legacy RGB processing disabled; decoders: {}",
+                    decoders(&reader)
+                );
+                (width, height, Output::Yuy2 { stride, color })
+            };
 
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
             reader.SetStreamSelection(STREAM, true)?;
@@ -280,8 +314,7 @@ impl Camera {
                 formats,
                 width,
                 height,
-                stride,
-                color,
+                output,
                 pid,
                 link: dev.link.clone(),
                 light: Arc::default(),
@@ -366,11 +399,11 @@ impl Camera {
                     | MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0)
                 != 0
             {
-                let layout = self
+                let unchanged = self
                     .reader
                     .GetCurrentMediaType(STREAM)
-                    .and_then(|t| yuy2_layout(&t));
-                if layout.ok() != Some((self.width, self.height, self.stride)) {
+                    .is_ok_and(|t| self.same_output(&t));
+                if !unchanged {
                     crate::diagnostic!(
                         "capture media type changed; reopening before copying frames"
                     );
@@ -381,42 +414,121 @@ impl Camera {
                 return Read::Nothing;
             };
             let started = std::time::Instant::now();
-            let copied = self.copy(&sample, out);
+            let copied = match &self.output {
+                Output::Mjpeg { wic, failed } => self.decode(&sample, wic, failed, out),
+                Output::Yuy2 { stride, color } => self.convert(&sample, *stride, *color, out),
+            };
             self.convert_time
                 .set(self.convert_time.get() + started.elapsed());
-            match copied {
-                Ok(true) => Read::Frame,
-                Ok(false) => {
-                    crate::diagnostic!(
-                        "invalid YUY2 sample dimensions/stride/length; reopening camera"
-                    );
-                    Read::Lost
+            copied
+        }
+    }
+
+    /// Whether the reader's current type still gives the frames this camera expects.
+    unsafe fn same_output(&self, t: &IMFMediaType) -> bool {
+        unsafe {
+            match &self.output {
+                Output::Mjpeg { .. } => {
+                    t.GetGUID(&MF_MT_SUBTYPE).ok() == Some(MFVideoFormat_MJPG)
+                        && t.GetUINT64(&MF_MT_FRAME_SIZE).ok().map(unpack)
+                            == Some((self.width, self.height))
                 }
-                Err(error) => {
-                    crate::diagnostic!("capture sample copy failed: {error}");
-                    Read::Lost
+                Output::Yuy2 { stride, .. } => {
+                    yuy2_layout(t).ok() == Some((self.width, self.height, *stride))
                 }
             }
         }
     }
 
-    unsafe fn copy(&self, sample: &IMFSample, out: &mut [u8]) -> Result<bool> {
-        unsafe {
-            let buf = sample.ConvertToContiguousBuffer()?;
-            let locked = LockedFrame::new(buf, self.stride, self.height)?;
-            if locked.start.is_null() || locked.len == 0 {
-                return Ok(false);
+    unsafe fn decode(
+        &self,
+        sample: &IMFSample,
+        wic: &crate::mjpeg::Wic,
+        failed: &std::cell::Cell<u32>,
+        out: &mut [u8],
+    ) -> Read {
+        let decoded = unsafe {
+            sample.ConvertToContiguousBuffer().and_then(|buf| {
+                let mut data = std::ptr::null_mut();
+                let mut len = 0;
+                buf.Lock(&mut data, None, Some(&mut len))?;
+                let jpeg = if data.is_null() {
+                    &[][..]
+                } else {
+                    std::slice::from_raw_parts(data, len as usize)
+                };
+                let decoded = wic.decode(jpeg, self.width, self.height, out);
+                buf.Unlock()?;
+                decoded
+            })
+        };
+        match decoded {
+            Ok(true) => {
+                failed.set(0);
+                Read::Frame
             }
-            let src = std::slice::from_raw_parts(locked.start, locked.len);
-            Ok(convert_yuy2(
-                src,
-                locked.row0,
-                locked.stride,
-                self.width as usize,
-                self.height as usize,
-                self.color,
-                out,
-            ))
+            Ok(false) => {
+                crate::diagnostic!(
+                    "MJPEG frame is not {}x{}; reopening camera",
+                    self.width,
+                    self.height
+                );
+                Read::Lost
+            }
+            // A damaged frame now and then is skipped; a device that sends nothing
+            // decodable counts as lost.
+            Err(error) => {
+                let n = failed.get() + 1;
+                failed.set(n);
+                if n == 1 || n >= DECODE_FAILURES {
+                    crate::diagnostic!("MJPEG frame did not decode ({n} in a row): {error}");
+                }
+                if n >= DECODE_FAILURES {
+                    Read::Lost
+                } else {
+                    Read::Nothing
+                }
+            }
+        }
+    }
+
+    unsafe fn convert(
+        &self,
+        sample: &IMFSample,
+        stride: i32,
+        color: YuvColor,
+        out: &mut [u8],
+    ) -> Read {
+        let copied = unsafe {
+            sample.ConvertToContiguousBuffer().and_then(|buf| {
+                let locked = LockedFrame::new(buf, stride, self.height)?;
+                if locked.start.is_null() || locked.len == 0 {
+                    return Ok(false);
+                }
+                let src = std::slice::from_raw_parts(locked.start, locked.len);
+                Ok(convert_yuy2(
+                    src,
+                    locked.row0,
+                    locked.stride,
+                    self.width as usize,
+                    self.height as usize,
+                    color,
+                    out,
+                ))
+            })
+        };
+        match copied {
+            Ok(true) => Read::Frame,
+            Ok(false) => {
+                crate::diagnostic!(
+                    "invalid YUY2 sample dimensions/stride/length; reopening camera"
+                );
+                Read::Lost
+            }
+            Err(error) => {
+                crate::diagnostic!("capture sample copy failed: {error}");
+                Read::Lost
+            }
         }
     }
 
