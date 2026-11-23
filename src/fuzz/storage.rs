@@ -635,3 +635,43 @@ fn a_damaged_photo_registry_is_rebuilt_from_the_photo_folder() {
     assert_eq!(got, want);
     assert_eq!(reopened, want);
 }
+
+/// The photo folder on a removable drive that is not plugged in when the
+/// day's cleanup runs: its expired photos were taken for gone and dropped
+/// from the registry, so once the drive was back their files were never
+/// cleaned up. They stay registered until the folder is there again.
+#[test]
+fn expired_photos_on_a_missing_photo_folder_are_cleaned_up_once_it_is_back() {
+    let root = scratch("unplugged");
+    let settings = settings_in(&root);
+    let store = Store::at(root.join("config"), settings.clone()).unwrap();
+    let old = store.save_photo(tiny_frame(1), 0, false).unwrap();
+    let later = Local::now().date_naive() + chrono::Duration::days(400);
+    let unplugged = root.join("unplugged");
+    fs::rename(&settings.photo_dir, &unplugged).unwrap();
+    let kept = {
+        let mut state = store.state.lock().unwrap();
+        let cleaned = cleanup_expired(&mut state.registry, Some(180), later);
+        cleaned.is_ok() && state.registry.photos.iter().any(|p| p.id == old.id)
+    };
+    let refused = store.delete_photo(old.id).is_err();
+    fs::rename(&unplugged, &settings.photo_dir).unwrap();
+    let (removed, forgotten) = {
+        let mut state = store.state.lock().unwrap();
+        let cleaned = cleanup_expired(&mut state.registry, Some(180), later);
+        (
+            cleaned.is_ok() && !old.path.exists(),
+            state.registry.photos.iter().all(|p| p.id != old.id),
+        )
+    };
+    let _ = fs::remove_dir_all(root);
+    assert!(kept, "the cleanup forgot a photo on a missing folder");
+    assert!(
+        refused,
+        "deleting a photo on a missing folder reported success"
+    );
+    assert!(
+        removed && forgotten,
+        "the photo was not cleaned up once back"
+    );
+}

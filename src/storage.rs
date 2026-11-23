@@ -320,6 +320,7 @@ impl Store {
             Managed::File(path) => fs::remove_file(path)?,
             Managed::Gone => {}
             Managed::Outside => return Err(outside_error()),
+            Managed::Unavailable => return Err(unavailable_error()),
         }
         state.registry.photos.remove(index);
         persist_registry(&self.root, &state.registry)?;
@@ -793,7 +794,9 @@ fn cleanup_expired(
                 Ok(Managed::File(path)) => path,
                 Ok(Managed::Gone) => continue,
                 // Kept, and listed: it is not deleted, so it is not forgotten.
-                Ok(Managed::Outside) => {
+                // A photo folder that is not there (a removable drive not
+                // plugged in) is kept too, to be cleaned up once it is back.
+                Ok(Managed::Outside | Managed::Unavailable) => {
                     keep.push(entry);
                     continue;
                 }
@@ -854,6 +857,9 @@ enum Managed {
     /// The path leads out of the photo folder through a link or junction
     /// below it; it is never deleted.
     Outside,
+    /// The photo folder itself is not there, as on a removable drive that
+    /// is not plugged in: whether the file still exists cannot be told.
+    Unavailable,
 }
 
 /// Find the file of a registered photo. A photo folder that is itself
@@ -879,10 +885,10 @@ fn validated_managed_path(root: &Path, relative: &Path) -> io::Result<Managed> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     };
-    let (Some(real_root), Some(real)) = (
-        found(fs::canonicalize(root))?,
-        found(fs::canonicalize(&path))?,
-    ) else {
+    let Some(real_root) = found(fs::canonicalize(root))? else {
+        return Ok(Managed::Unavailable);
+    };
+    let Some(real) = found(fs::canonicalize(&path))? else {
         return Ok(Managed::Gone);
     };
     if real.strip_prefix(&real_root).ok() != Some(Path::new(day).join(file).as_path())
@@ -898,6 +904,10 @@ fn outside_error() -> io::Error {
         io::ErrorKind::PermissionDenied,
         "照片经链接指向照片目录之外，未删除",
     )
+}
+
+fn unavailable_error() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "照片目录不在，未删除")
 }
 
 fn persist_registry(root: &Path, registry: &Registry) -> io::Result<()> {
