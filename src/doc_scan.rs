@@ -5,14 +5,18 @@
 //! `libda_cropper.dll`, and warps and enhances it in `libHexinPaper.dll`
 //! (docs/reference/4419-behavior.md §9). This is a pure Rust equivalent:
 //! [`detect`] finds the corners, [`rectify`] warps the sheet upright and
-//! [`enhance`] cleans it up for the chosen [`Kind`].
+//! [`enhance`] cleans it up for the chosen [`Kind`]. [`flow`] is the scan's
+//! state machine with the original's timings and [`worker`] runs the image
+//! work off the window's thread.
 //!
 //! Everything works on packed BGRA pictures ([`Pixels`]) in the camera's own
 //! orientation, as 4419 detects on `CurrentSnap` before rotation or mirroring.
 
 mod detect;
 mod enhance;
+pub mod flow;
 mod warp;
+pub mod worker;
 
 #[cfg(test)]
 mod synth;
