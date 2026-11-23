@@ -57,6 +57,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{GUID, Interface, Result, w};
 use windows_numerics::Matrix3x2;
 
+#[path = "view_scan.rs"]
+mod scan;
+use scan::{SCAN_TIMER, WM_APP_SCAN};
+
 pub const WM_APP_SHOW: u32 = WM_APP + 1;
 pub const WM_APP_HIDE: u32 = WM_APP + 2;
 pub const WM_APP_FRAME: u32 = WM_APP + 3;
@@ -429,6 +433,12 @@ struct Ui {
     auto_brightness: bool,
     picture: crate::ui::PictureKind,
     focus_auto: bool,
+    /// 自动扫描, while it runs.
+    scan: Option<scan::Scan>,
+    /// The scan's image thread, started with the first scan.
+    scan_worker: Option<crate::doc_scan::worker::Worker>,
+    /// Numbers the scans, so that late answers of an old one are dropped.
+    scan_ticket: u64,
 }
 thread_local! {static UI:RefCell<Option<Ui>>=const{RefCell::new(None)};}
 struct ComApartment;
@@ -540,6 +550,9 @@ fn ui_main(
             auto_brightness: true,
             picture: crate::ui::PictureKind::Image,
             focus_auto: true,
+            scan: None,
+            scan_worker: None,
+            scan_ticket: 0,
         })
     });
     let notify = unsafe { register_device_notification(hwnd) };
@@ -768,6 +781,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with_ui(|ui| ui.physical_keys(hwnd));
                 LRESULT(0)
             }
+            WM_APP_SCAN => {
+                with_ui(|ui| ui.scan_results(hwnd));
+                LRESULT(0)
+            }
             WM_APP_QUIT => {
                 with_ui(|ui| {
                     if ui.visible {
@@ -942,6 +959,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         ui.invalidate(hwnd);
                     } else if wp.0 == PANEL_TIMER {
                         ui.panel_animation_tick(hwnd);
+                    } else if wp.0 == SCAN_TIMER {
+                        ui.scan_tick(hwnd);
                     } else {
                         ui.tick(hwnd);
                     }
@@ -1080,6 +1099,7 @@ impl Ui {
         self.invalidate(hwnd);
     }
     fn hidden(&mut self, hwnd: HWND) {
+        self.exit_scan(hwnd);
         self.visible = false;
         // A held picture never outlives the window (it would look like a hang).
         self.frozen = false;
@@ -1246,6 +1266,10 @@ impl Ui {
                     DeviceKey::Capture => Command::TakePhoto,
                     DeviceKey::ToggleMinimize => unreachable!(),
                 };
+                // CanCaptureImage: the key takes no photo while scanning.
+                if cmd == Command::TakePhoto && self.scan.is_some() {
+                    continue;
+                }
                 self.command(hwnd, cmd);
             }
         }
@@ -1469,6 +1493,7 @@ impl Ui {
         if self.model.panel_transition_active()
             || self.model.emphasis_active()
             || self.model.popup_fade_active()
+            || self.model.scan_animating()
         {
             unsafe {
                 SetTimer(Some(hwnd), PANEL_TIMER, 16, None);
@@ -1481,7 +1506,11 @@ impl Ui {
             self.ensure_images();
         }
         let flashing = self.model.emphasis_active();
-        if !self.model.panel_transition_active() && !flashing && !self.model.popup_fade_active() {
+        if !self.model.panel_transition_active()
+            && !flashing
+            && !self.model.popup_fade_active()
+            && !self.model.scan_animating()
+        {
             unsafe {
                 let _ = KillTimer(Some(hwnd), PANEL_TIMER);
             }
@@ -1662,6 +1691,8 @@ impl Ui {
                 // Choosing the open camera only returns to live; reopening it would
                 // blank the picture for seconds.
                 if let (Some(link), false) = (link, same) {
+                    // CameraApi_CameraSwitched: a camera switch leaves the scan.
+                    self.exit_scan(hwnd);
                     // Only presenters are remembered across starts (see platform).
                     let mut s = self.store.settings();
                     s.device_link = Some(link.clone());
@@ -1789,8 +1820,11 @@ impl Ui {
                     "视频展台 · EasiCam Rust\n原生 Windows 视频展台\n操作基线：EasiCamera 2.1.0.4419",
                 );
             },
+            StartScan(kind) => self.start_scan(hwnd, kind),
+            ExitScan => self.exit_scan(hwnd),
+            Rescan => self.rescan(hwnd),
             PenColor(_) | PenWidth(_) | Menu | Mode(_) | OpenCountdown | Adjust | Settings
-            | TogglePanel | Custom(_) | OpenScan | StartScan(_) | ExitScan | Rescan => {}
+            | TogglePanel | Custom(_) | OpenScan => {}
         }
         self.dirty = true;
         self.sync_model();
@@ -1836,7 +1870,7 @@ impl Ui {
     }
     fn dimensions(&self, source: Source) -> (f32, f32) {
         let f = match source {
-            Source::Live => self.current.as_ref(),
+            Source::Live => self.live_frame(),
             Source::Photo(id) => self.images.get(&id),
         };
         f.map(|f| (f.width as f32, f.height as f32))
@@ -1875,6 +1909,10 @@ impl Ui {
                 self.overlay = Some(id);
             }
             self.invalidate(hwnd);
+            return;
+        }
+        // While scanning the picture takes neither ink nor gestures.
+        if self.scan.is_some() {
             return;
         }
         let Some(region) = self.picture_at(p) else {
@@ -1993,16 +2031,29 @@ impl Ui {
             PREDICT_MAX * dip,
             PREDICT_SLOWEST * dip as f64,
         );
-        let Renderer::D2d(r) = &mut self.renderer else {
+        if !matches!(self.renderer, Renderer::D2d(_)) {
             self.invalidate(hwnd);
             return;
-        };
+        }
         let moving: Vec<u64> = self.touches.moving().collect();
         let erasers = self.touches.erasers();
+        let outline = self.scan_outline();
+        let inkless = self.inkless();
+        // Field by field, apart from the renderer borrowed below.
+        let live = self
+            .scan
+            .as_ref()
+            .and_then(|s| s.shown.as_ref())
+            .or(self.current.as_ref());
+        let Renderer::D2d(r) = &mut self.renderer else {
+            return;
+        };
         if let Err(e) = unsafe {
             r.scene(
                 Shown {
-                    live: self.current.as_ref(),
+                    live,
+                    outline: outline.as_deref(),
+                    inkless,
                     images: &self.images,
                     thumbnails: &self.thumbnails,
                     session: &self.session,
@@ -2069,16 +2120,21 @@ impl Ui {
             );
             let _ = DeleteObject(brush.into());
         }
+        let inkless = self.inkless();
         for (i, r) in self.regions() {
             let frame = match i.source {
-                Source::Live => self.current.as_ref(),
+                Source::Live => self.live_frame(),
                 Source::Photo(id) => self.images.get(&id),
             };
             unsafe {
-                gdi_region(hdc, frame, i, r, &self.model);
+                gdi_region(hdc, frame, i, r, &self.model, inkless != Some(i.id));
             }
         }
         let mut c = GdiCanvas(hdc);
+        if let Some(outline) = self.scan_outline() {
+            let dip = self.model.metrics.radius / crate::theme::Metrics::BASE.radius;
+            scan::draw_scan_outline(&mut c, &outline, dip);
+        }
         draw_erasers(&mut c, &self.touches.erasers());
         self.model.has_frame = true;
         self.model.draw_base(&mut c);
@@ -2361,6 +2417,8 @@ impl D2d {
     unsafe fn scene(&mut self, shown: Shown, upload: bool) -> Result<()> {
         let Shown {
             live,
+            outline,
+            inkless,
             images,
             thumbnails,
             session,
@@ -2417,13 +2475,17 @@ impl D2d {
                 formats: &mut self.formats,
             };
             for (i, r) in &cells {
+                if inkless == Some(i.id) {
+                    continue;
+                }
                 if let Some(size) = image(i.source) {
                     let moving = moving.contains(&i.id);
                     self.ink
                         .update(&mut c, self.target.as_ref(), i, *r, size, moving)?;
                 }
             }
-            self.ink.retain(|id| cells.iter().any(|(i, _)| i.id == id));
+            self.ink
+                .retain(|id| inkless != Some(id) && cells.iter().any(|(i, _)| i.id == id));
             self.ctx.BeginDraw();
             self.ctx.SetTransform(&identity());
             let bg = crate::theme::VIDEO_BG;
@@ -2459,15 +2521,17 @@ impl D2d {
                         None,
                     );
                     self.ctx.SetTransform(&identity());
-                    self.ink.draw(&self.ctx, i.id);
-                    let mut c = D2dCanvas {
-                        ctx: &self.ctx,
-                        write: &self.write,
-                        formats: &mut self.formats,
-                    };
-                    let v = InkView::new(i, r, *w as f32, *h as f32);
-                    for (pointer, s) in i.pending() {
-                        v.stroke(&mut c, s, tip_of(tips, pointer));
+                    if inkless != Some(i.id) {
+                        self.ink.draw(&self.ctx, i.id);
+                        let mut c = D2dCanvas {
+                            ctx: &self.ctx,
+                            write: &self.write,
+                            formats: &mut self.formats,
+                        };
+                        let v = InkView::new(i, r, *w as f32, *h as f32);
+                        for (pointer, s) in i.pending() {
+                            v.stroke(&mut c, s, tip_of(tips, pointer));
+                        }
                     }
                 } else {
                     let mut c = D2dCanvas {
@@ -2488,6 +2552,10 @@ impl D2d {
                 write: &self.write,
                 formats: &mut self.formats,
             };
+            if let Some(outline) = outline {
+                let dip = model.metrics.radius / crate::theme::Metrics::BASE.radius;
+                scan::draw_scan_outline(&mut canvas, outline, dip);
+            }
             draw_erasers(&mut canvas, erasers);
             model.draw_base(&mut canvas);
             for (id, r) in model.thumbnail_rects() {
@@ -2879,8 +2947,12 @@ impl<'a> InkView<'a> {
 
 /// Everything a frame shows.
 struct Shown<'a> {
-    /// The live camera frame, if any.
+    /// The live camera frame, if any, or what a scan shows in its place.
     live: Option<&'a Frame>,
+    /// The sheet a scan follows, in window pixels.
+    outline: Option<&'a [(f32, f32)]>,
+    /// The picture whose ink a scan hides.
+    inkless: Option<u64>,
     images: &'a BTreeMap<u64, Frame>,
     thumbnails: &'a BTreeMap<u64, Frame>,
     session: &'a Session,
@@ -3349,7 +3421,15 @@ unsafe fn app_icon(instance: HINSTANCE, metric: SYSTEM_METRICS_INDEX) -> HICON {
 fn gdi_color(c: Color) -> COLORREF {
     COLORREF(c.r() as u32 | (c.g() as u32) << 8 | (c.b() as u32) << 16)
 }
-unsafe fn gdi_region(hdc: HDC, frame: Option<&Frame>, i: &Instance, r: Rect, model: &Model) {
+/// `ink`: draw the picture's strokes too.
+unsafe fn gdi_region(
+    hdc: HDC,
+    frame: Option<&Frame>,
+    i: &Instance,
+    r: Rect,
+    model: &Model,
+    ink: bool,
+) {
     unsafe {
         let save = SaveDC(hdc);
         IntersectClipRect(
@@ -3412,14 +3492,16 @@ unsafe fn gdi_region(hdc: HDC, frame: Option<&Frame>, i: &Instance, r: Rect, mod
                     eDy: 0.0,
                 },
             );
-            draw_ink(
-                &mut GdiCanvas(hdc),
-                i,
-                r,
-                f.width as f32,
-                f.height as f32,
-                &[],
-            );
+            if ink {
+                draw_ink(
+                    &mut GdiCanvas(hdc),
+                    i,
+                    r,
+                    f.width as f32,
+                    f.height as f32,
+                    &[],
+                );
+            }
         } else if i.source == Source::Live {
             model.draw_live_placeholder(&mut GdiCanvas(hdc), r);
         } else {
@@ -4614,6 +4696,54 @@ mod d2d_tests {
             m.compare = true;
             let shot = frame(&mut o, &m, &compare, &pictures, size);
             save_png(&dir.join("compare.png"), &shot, size);
+        }
+    }
+
+    /// 自动扫描's dialog and each status's tips over a made-up worksheet, to
+    /// look at: EASICAM_SHOTS=<folder> cargo test --lib scan_screenshots --
+    /// --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn scan_screenshots() {
+        use crate::doc_scan::flow::Status;
+        let dir = PathBuf::from(std::env::var_os("EASICAM_SHOTS").expect("EASICAM_SHOTS"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let size = (1600u32, 900u32);
+        unsafe {
+            let mut o = offscreen(D3D_DRIVER_TYPE_WARP, size.0, size.1);
+            let pictures = HashMap::from([(0u64, document(&mut o, 0))]);
+            let fresh = || {
+                let mut m = Model::new(Metrics::for_window(96, size.0));
+                m.resize(size.0 as f32, size.1 as f32);
+                m.has_frame = true;
+                m.camera_is_seewo = true;
+                m
+            };
+            let live = Session::new();
+            let mut m = fresh();
+            let (x, y) = m.item_center("scan").unwrap();
+            m.pointer_down(x, y);
+            m.pointer_up(x, y);
+            let shot = frame(&mut o, &m, &live, &pictures, size);
+            save_png(&dir.join("scan-dialog.png"), &shot, size);
+            for (name, status, ago) in [
+                ("prepare", Status::PrepareSearch, 0),
+                ("search", Status::Search, 500),
+                ("enhance", Status::Enhance, 400),
+                ("finish", Status::FinishEnhance, 300),
+                ("first-error", Status::FirstError, 0),
+                ("second-error", Status::SecondError, 0),
+                ("rescan", Status::Rescan, 0),
+            ] {
+                let mut m = fresh();
+                m.scan = Some(crate::ui::ScanState {
+                    status,
+                    since: Instant::now() - Duration::from_millis(ago),
+                    countdown: (status == Status::Rescan).then_some(3),
+                });
+                let shot = frame(&mut o, &m, &live, &pictures, size);
+                save_png(&dir.join(format!("scan-{name}.png")), &shot, size);
+            }
         }
     }
 }
