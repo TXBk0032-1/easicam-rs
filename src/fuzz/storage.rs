@@ -637,6 +637,33 @@ fn a_damaged_photo_registry_is_rebuilt_from_the_photo_folder() {
     assert_eq!(reopened, want);
 }
 
+/// The registry is damaged while the photo folder (a removable drive) is not
+/// plugged in: the rebuild finds nothing, and must not save that empty result,
+/// or the photos are never registered again once the drive is back.
+#[test]
+fn a_damaged_photo_registry_is_rebuilt_once_the_photo_folder_is_back() {
+    let root = scratch("rebuild-unplugged");
+    let settings = settings_in(&root);
+    let config = root.join("config");
+    let store = Store::at(&config, settings.clone()).unwrap();
+    store.save_photo(tiny_frame(1), 0, false).unwrap();
+    let want = listed(&store);
+    drop(store);
+    assert_eq!(want.len(), 1);
+    let away = root.join("photos-away");
+    fs::rename(&settings.photo_dir, &away).unwrap();
+    fs::write(config.join("managed-photos.json"), [0u8; 64]).unwrap();
+    let unplugged = Store::at(&config, settings.clone()).unwrap();
+    assert!(listed(&unplugged).is_empty());
+    drop(unplugged);
+    fs::rename(&away, &settings.photo_dir).unwrap();
+    let back = Store::at(&config, settings.clone()).unwrap();
+    let got = listed(&back);
+    drop(back);
+    let _ = fs::remove_dir_all(root);
+    assert_eq!(got, want);
+}
+
 /// The photo folder on a removable drive that is not plugged in when the
 /// day's cleanup runs: its expired photos were taken for gone and dropped
 /// from the registry, so once the drive was back their files were never

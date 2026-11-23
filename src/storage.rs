@@ -149,9 +149,10 @@ impl Store {
         // window and choosing another location. Saving creates it on demand.
         let registry_path = root.join("managed-photos.json");
         let registry = match read_json::<Registry>(&registry_path) {
-            // Set aside like any damaged state file, but the photos are still
-            // there: register them again from their folder.
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            // The photos are still in their folder: register them again from it.
+            // Without the folder (a drive not plugged in) there is nothing to
+            // rebuild from, so the damaged file stays for the next start.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData && settings.photo_dir.is_dir() => {
                 set_aside(&registry_path, &e);
                 let registry = scan_photos(&settings.photo_dir);
                 if let Err(e) = persist_registry(&root, &registry)
@@ -161,6 +162,7 @@ impl Store {
                 }
                 registry
             }
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => Registry::default(),
             registry => registry?.unwrap_or_default(),
         };
         // A marker cut short by a power cut was being written while the
