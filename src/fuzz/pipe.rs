@@ -157,10 +157,8 @@ fn silent_and_dripping_clients_are_dropped() {
 }
 
 /// Every instance taken by clients that say nothing: the launcher's ping
-/// does not get through until they time out, and the launcher then takes the
-/// resident process for hung. It reports no process id, so the process is
-/// not killed; a launch then starts a second resident process (which fails
-/// to bind) and shows the window once the idle clients are gone.
+/// does not get through until they time out. That is reported as busy, not
+/// hung, so the process is neither killed nor replaced.
 #[test]
 fn idle_clients_on_every_instance_hold_the_launcher_off_until_they_time_out() {
     let (name, _seen) = server("full");
@@ -169,10 +167,7 @@ fn idle_clients_on_every_instance_hold_the_launcher_off_until_they_time_out() {
         .collect();
     thread::sleep(Duration::from_millis(100));
     let probe = probe_on(&name, Duration::from_millis(200)).unwrap();
-    assert!(
-        matches!(probe, Probe::Unresponsive { pid: None }),
-        "{probe:?}"
-    );
+    assert!(matches!(probe, Probe::Busy), "{probe:?}");
     let started = Instant::now();
     let answered = loop {
         if let Probe::Alive(_) = probe_on(&name, Duration::from_millis(200)).unwrap() {
@@ -183,6 +178,38 @@ fn idle_clients_on_every_instance_hold_the_launcher_off_until_they_time_out() {
     assert!(
         answered <= IDLE_TIMEOUT + Duration::from_millis(500),
         "{answered:?}"
+    );
+    drop(held);
+}
+
+/// The same with the launcher: while every instance is held by idle clients
+/// the resident process is busy, not hung. The launcher must not start another
+/// resident process, and shows the window once the idle clients time out.
+#[test]
+fn a_launch_waits_for_idle_clients_instead_of_starting_another_process() {
+    use crate::watchdog::{Outcome, launch_on};
+    use std::sync::atomic::AtomicUsize;
+
+    let (name, _seen) = server("launch-full");
+    let held: Vec<File> = (0..MAX_INSTANCES)
+        .map(|_| connect(&name).unwrap())
+        .collect();
+    thread::sleep(Duration::from_millis(100));
+    let spawned = AtomicUsize::new(0);
+    let outcome = launch_on(
+        &name,
+        || {
+            spawned.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+        Duration::from_millis(200),
+    )
+    .unwrap();
+    assert_eq!(outcome, Outcome::Shown);
+    assert_eq!(
+        spawned.load(Ordering::SeqCst),
+        0,
+        "a second process was started"
     );
     drop(held);
 }

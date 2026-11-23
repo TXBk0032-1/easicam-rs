@@ -228,6 +228,10 @@ mod win {
                 Ok(true)
             }
             Probe::NoServer => Ok(false),
+            Probe::Busy => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "resident process is busy (every pipe instance is taken)",
+            )),
             Probe::Unresponsive { pid } => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("resident process is not responding (pid {pid:?})"),
@@ -245,6 +249,7 @@ mod win {
             Some("status") => watchdog::probe(PING_TIMEOUT).map(|p| match p {
                 Probe::Alive(_) => "alive".to_string(),
                 Probe::NoServer => "not running".to_string(),
+                Probe::Busy => "busy".to_string(),
                 Probe::Unresponsive { pid } => format!("unresponsive (pid {pid:?})"),
             }),
             Some("release") => send_to_resident(Command::Release)

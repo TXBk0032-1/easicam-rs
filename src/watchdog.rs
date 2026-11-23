@@ -37,6 +37,9 @@ pub enum Probe {
     /// A server exists but did not answer in time. `pid` is the server's process id,
     /// if it could be read from the pipe.
     Unresponsive { pid: Option<u32> },
+    /// A server exists but every instance is taken, so there is no free one to
+    /// connect to in time. Not hung: its idle clients time out, and an instance frees up.
+    Busy,
 }
 
 /// Connect to the pipe on `name`, ping it, and report the result.
@@ -73,7 +76,7 @@ pub fn probe_on(name: &str, timeout: Duration) -> io::Result<Probe> {
                 // SAFETY: `wname` is NUL-terminated.
                 let waited = unsafe { WaitNamedPipeW(wname.as_ptr(), left_ms) };
                 if waited == 0 || Instant::now() >= connect_deadline {
-                    return Ok(Probe::Unresponsive { pid: None });
+                    return Ok(Probe::Busy);
                 }
             }
             _ => return Err(io::Error::last_os_error()),
@@ -152,34 +155,50 @@ pub enum Outcome {
 ///
 /// `spawn` starts a new resident process. `timeout` is the ping timeout.
 pub fn launch(spawn: impl Fn() -> io::Result<()>, timeout: Duration) -> io::Result<Outcome> {
-    match probe(timeout)? {
+    launch_on(&pipe_name()?, spawn, timeout)
+}
+
+/// [`launch`] on the pipe `name`.
+pub fn launch_on(
+    name: &str,
+    spawn: impl Fn() -> io::Result<()>,
+    timeout: Duration,
+) -> io::Result<Outcome> {
+    match probe_on(name, timeout)? {
         Probe::Alive(mut file) => {
             ipc::write_command(&mut file, Command::Show)?;
             Ok(Outcome::Shown)
         }
         Probe::NoServer => {
             spawn()?;
-            show_when_ready(timeout)?;
+            show_when_ready(name, timeout)?;
             Ok(Outcome::Started)
+        }
+        Probe::Busy => {
+            // The running process is fine; wait for an instance and show it there.
+            show_when_ready(name, timeout)?;
+            Ok(Outcome::Shown)
         }
         Probe::Unresponsive { pid } => {
             if let Some(pid) = pid {
                 kill_process(pid)?;
             }
             spawn()?;
-            show_when_ready(timeout)?;
+            show_when_ready(name, timeout)?;
             Ok(Outcome::Restarted)
         }
     }
 }
 
-/// Wait for a freshly started resident process to create its pipe, then send `Show`.
-fn show_when_ready(timeout: Duration) -> io::Result<()> {
+/// Wait for a resident process to answer, then send `Show`.
+fn show_when_ready(name: &str, timeout: Duration) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        match probe(timeout)? {
+        match probe_on(name, timeout)? {
             Probe::Alive(mut file) => return ipc::write_command(&mut file, Command::Show),
-            Probe::NoServer | Probe::Unresponsive { .. } if Instant::now() < deadline => {
+            Probe::NoServer | Probe::Busy | Probe::Unresponsive { .. }
+                if Instant::now() < deadline =>
+            {
                 thread::sleep(Duration::from_millis(50));
             }
             _ => {
