@@ -160,3 +160,46 @@ fn the_loop_always_ends_with_the_camera_released() {
         }
     }
 }
+
+/// The window's thread hangs (a deadlock, a driver call that never returns)
+/// while this loop runs on. The loop used to answer the ping all the same,
+/// so the launcher sent Show to a dead window and reported it shown. Now the
+/// ping goes unanswered, and the launcher sees the process as hung, with its
+/// id to end it by and start a new one.
+#[cfg(windows)]
+#[test]
+fn a_hung_window_thread_leaves_the_ping_unanswered() {
+    use crate::watchdog::{PING_TIMEOUT, Probe, probe_on};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Window(Arc<AtomicBool>);
+    impl Platform for Window {
+        fn perform(&mut self, _: Effect) {}
+        fn responsive(&mut self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+    let name = format!(r"\\.\pipe\easicam-fuzz-hung-window-{}", std::process::id());
+    let listener = crate::pipe::bind(&name).unwrap();
+    let (requests, from_pipe) = channel();
+    thread::spawn(move || listener.serve(requests));
+    let (inbox_tx, inbox) = channel();
+    thread::spawn(move || forward_pipe(from_pipe, inbox_tx));
+    let handling = Arc::new(AtomicBool::new(true));
+    let window = Window(handling.clone());
+    thread::spawn(move || Resident::new(window).run(&inbox));
+
+    let alive = |probe: &Probe| matches!(probe, Probe::Alive(_));
+    let probe = probe_on(&name, PING_TIMEOUT).unwrap();
+    assert!(alive(&probe), "before the hang: {probe:?}");
+    handling.store(false, Ordering::SeqCst);
+    let probe = probe_on(&name, PING_TIMEOUT).unwrap();
+    assert!(
+        matches!(probe, Probe::Unresponsive { pid: Some(pid) } if pid == std::process::id()),
+        "while the window hangs: {probe:?}"
+    );
+    handling.store(true, Ordering::SeqCst);
+    let probe = probe_on(&name, PING_TIMEOUT).unwrap();
+    assert!(alive(&probe), "after the hang: {probe:?}");
+}

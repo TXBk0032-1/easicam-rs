@@ -122,6 +122,10 @@ impl ViewHandle {
             let _ = PostMessageW(Some(HWND(self.0 as *mut _)), msg, WPARAM(0), LPARAM(0));
         }
     }
+    /// The window's handle, for calls from other threads.
+    pub fn raw(&self) -> isize {
+        self.0
+    }
 }
 pub struct View {
     handle: ViewHandle,
