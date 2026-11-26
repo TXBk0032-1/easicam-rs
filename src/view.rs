@@ -2355,8 +2355,8 @@ impl Ui {
             return;
         }
         if !self.touches.contains(id) {
-            // A mouse or a pen hovering.
-            if self.model.pointer_move(p.x, p.y) {
+            // 工具条被按住时，其他指针不能移动色板或推进清屏滑块。
+            if self.overlay.is_none() && self.model.pointer_move(p.x, p.y) {
                 self.invalidate(hwnd);
             }
             return;
