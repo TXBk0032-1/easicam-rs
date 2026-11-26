@@ -108,9 +108,41 @@ pub struct Frame {
     pub height: u32,
 }
 
+pub struct LiveFrame {
+    pub(crate) frame: Frame,
+    recycler: Sender<Vec<u8>>,
+}
+
+impl LiveFrame {
+    pub(crate) fn new(data: Vec<u8>, width: u32, height: u32, recycler: Sender<Vec<u8>>) -> Self {
+        Self {
+            frame: Frame {
+                data,
+                width,
+                height,
+            },
+            recycler,
+        }
+    }
+}
+
+impl std::ops::Deref for LiveFrame {
+    type Target = Frame;
+
+    fn deref(&self) -> &Frame {
+        &self.frame
+    }
+}
+
+impl Drop for LiveFrame {
+    fn drop(&mut self) {
+        let _ = self.recycler.send(std::mem::take(&mut self.frame.data));
+    }
+}
+
 #[derive(Default)]
 pub struct Shared {
-    pub frame: Mutex<Option<Frame>>,
+    pub frame: Mutex<Option<LiveFrame>>,
     pub link: Mutex<Option<(String, u32)>>,
     pub controls: Mutex<Option<Sender<DeviceCommand>>>,
     pub devices: Mutex<Vec<(String, String)>>,
@@ -138,13 +170,9 @@ pub struct View {
     thread: Option<JoinHandle<()>>,
 }
 impl View {
-    pub fn spawn(
-        inbox: Sender<Msg>,
-        shared: Arc<Shared>,
-        recycle: Sender<Vec<u8>>,
-    ) -> io::Result<Self> {
+    pub fn spawn(inbox: Sender<Msg>, shared: Arc<Shared>) -> io::Result<Self> {
         let (tx, rx) = channel();
-        let thread = thread::spawn(move || ui_main(inbox, shared, recycle, tx));
+        let thread = thread::spawn(move || ui_main(inbox, shared, tx));
         match rx.recv() {
             Ok(Ok(hwnd)) => Ok(Self {
                 handle: ViewHandle(hwnd),
@@ -491,9 +519,8 @@ struct Ui {
     handle: ViewHandle,
     inbox: Sender<Msg>,
     shared: Arc<Shared>,
-    recycle: Sender<Vec<u8>>,
     renderer: Renderer,
-    current: Option<Frame>,
+    current: Option<LiveFrame>,
     visible: bool,
     model: Model,
     session: Session,
@@ -581,12 +608,7 @@ fn with_ui(f: impl FnOnce(&mut Ui)) {
         }
     });
 }
-fn ui_main(
-    inbox: Sender<Msg>,
-    shared: Arc<Shared>,
-    recycle: Sender<Vec<u8>>,
-    ready: Sender<Result<isize>>,
-) {
+fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>) {
     // The native folder dialog runs in the UI thread's STA.
     let _com = match unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() } {
         Ok(()) => ComApartment,
@@ -641,7 +663,6 @@ fn ui_main(
             handle: ViewHandle(hwnd.0 as isize),
             inbox,
             shared,
-            recycle,
             renderer,
             current: None,
             visible: false,
@@ -1273,12 +1294,8 @@ impl Ui {
         self.drag = None;
         self.dragging = None;
         self.countdown = None;
-        if let Some(f) = self.current.take() {
-            let _ = self.recycle.send(f.data);
-        }
-        if let Some(f) = self.shared.frame.lock().unwrap().take() {
-            let _ = self.recycle.send(f.data);
-        }
+        self.current = None;
+        self.shared.frame.lock().unwrap().take();
         self.photos.clear();
         self.images.clear();
         self.thumbnails.clear();
@@ -1548,9 +1565,7 @@ impl Ui {
             .and_then(|(s, _)| devices.iter().position(|(_, l)| camera::same_link(l, s)));
         self.model.resolutions = self.shared.formats.lock().unwrap().clone();
         if link.is_none() {
-            if let Some(f) = self.current.take() {
-                let _ = self.recycle.send(f.data);
-            }
+            self.current = None;
             if let Renderer::D2d(r) = &mut self.renderer {
                 r.bitmap = None;
             }
@@ -1602,12 +1617,9 @@ impl Ui {
             return;
         };
         if !self.visible || (self.frozen && self.current.is_some()) {
-            let _ = self.recycle.send(frame.data);
             return;
         }
-        if let Some(old) = self.current.replace(frame) {
-            let _ = self.recycle.send(old.data);
-        }
+        self.current = Some(frame);
         self.perf.count("frame taken");
         if self.upload {
             self.perf.count("replaced before drawn");
@@ -2445,7 +2457,7 @@ impl Ui {
             .scan
             .as_ref()
             .and_then(|s| s.shown.as_ref())
-            .or(self.current.as_ref());
+            .or(self.current.as_deref());
         let Renderer::D2d(r) = &mut self.renderer else {
             return;
         };
@@ -2571,7 +2583,7 @@ impl Ui {
             && let Some(cell) = self.session.cells().iter().find(|cell| cell.id() == id)
         {
             let frame = match cell.instance.source {
-                Source::Live => self.current.as_ref(),
+                Source::Live => self.current.as_deref(),
                 Source::Photo(id) => self.images.get(&id),
             };
             if let Some(frame) = frame {
@@ -2589,9 +2601,7 @@ impl Ui {
             (DBT_DEVICEREMOVECOMPLETE, Some((link, epoch)))
                 if layout::device_instance(name) == layout::device_instance(&link) =>
             {
-                if let Some(f) = self.current.take() {
-                    let _ = self.recycle.send(f.data);
-                }
+                self.current = None;
                 self.frozen = false;
                 self.send(Event::DeviceLost(epoch));
             }

@@ -220,7 +220,7 @@ impl Ui {
         self.scan
             .as_ref()
             .and_then(|s| s.shown.as_ref())
-            .or(self.current.as_ref())
+            .or(self.current.as_deref())
     }
 
     /// The picture whose ink is hidden: the live one while scanning.

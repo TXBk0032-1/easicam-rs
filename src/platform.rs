@@ -14,7 +14,7 @@ use crate::mf::{self, Camera, MfThread, Read};
 use crate::pool::FramePool;
 use crate::resident::{Heartbeat, Msg, Platform};
 use crate::state::{Effect, Event};
-use crate::view::{Frame, Shared, View, WM_APP_DEVICE, WM_APP_FRAME, WM_APP_HIDE, WM_APP_SHOW};
+use crate::view::{LiveFrame, Shared, View, WM_APP_DEVICE, WM_APP_FRAME, WM_APP_HIDE, WM_APP_SHOW};
 use std::io;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
@@ -89,8 +89,7 @@ impl LivePlatform {
         settings: crate::storage::Settings,
     ) -> io::Result<Self> {
         let shared = Arc::new(Shared::default());
-        let (recycle_tx, recycle_rx) = channel();
-        let view = View::spawn(inbox.clone(), shared.clone(), recycle_tx)?;
+        let view = View::spawn(inbox.clone(), shared.clone())?;
         let ui_heartbeat = Arc::new(Heartbeat::default());
         let (ui_watch_stop, stop) = channel();
         let window = view.handle().raw();
@@ -121,7 +120,6 @@ impl LivePlatform {
                 Capture {
                     inbox,
                     shared: capture_shared,
-                    recycle: recycle_rx,
                     view: handle,
                     cam: None,
                     epoch: 0,
@@ -241,7 +239,6 @@ fn watch_window(
 struct Capture {
     inbox: Sender<Msg>,
     shared: Arc<Shared>,
-    recycle: Receiver<Vec<u8>>,
     view: crate::view::ViewHandle,
     cam: Option<Camera>,
     /// Epoch of the open camera.
@@ -322,6 +319,7 @@ impl Capture {
                 }
                 Some(Cmd::Stop) => {
                     streaming = false;
+                    self.clear_frames();
                     if let Some(cam) = &self.cam {
                         cam.pause();
                     }
@@ -422,7 +420,6 @@ impl Capture {
             cam.width,
             cam.height
         );
-        self.pool = Some(FramePool::new(POOL_FRAMES, cam.frame_len()));
         let mut sizes = cam
             .formats
             .iter()
@@ -446,68 +443,49 @@ impl Capture {
 
     fn close(&mut self) {
         *self.shared.link.lock().unwrap() = None;
-        let pending = self.shared.frame.lock().unwrap().take();
-        if let Some(f) = pending {
-            self.give_back(f.data);
-        }
+        self.clear_frames();
         self.cam = None;
-        self.pool = None;
         *self.shared.formats.lock().unwrap() = Vec::new();
         self.view.post(WM_APP_DEVICE);
     }
 
-    fn give_back(&mut self, buf: Vec<u8>) {
-        if let Some(p) = &mut self.pool {
-            p.release(buf);
-        }
-    }
-
-    fn drain_recycled(&mut self) {
-        while let Ok(buf) = self.recycle.try_recv() {
-            self.give_back(buf);
-        }
+    fn clear_frames(&mut self) {
+        self.pool = None;
+        self.shared.frame.lock().unwrap().take();
     }
 
     /// Read one sample into a pool buffer and hand it to the window.
     fn read_one(&mut self) -> Read {
-        self.drain_recycled();
-        let (Some(cam), Some(pool)) = (&self.cam, &mut self.pool) else {
+        let Some(cam) = &self.cam else {
             return Read::Lost;
         };
-        let Some(mut buf) = pool.acquire() else {
-            // Every buffer is queued or on screen: the UI is behind. Wait for one back
-            // instead of dropping the device's frames into a fresh allocation.
+        let pool = self
+            .pool
+            .get_or_insert_with(|| FramePool::new(POOL_FRAMES, cam.frame_len()));
+        let buffer = pool.acquire().or_else(|| {
+            // 窗口来不及取帧时等待回收，限制同时在途的帧数。
             let started = std::time::Instant::now();
-            if let Ok(b) = self
-                .recycle
-                .recv_timeout(std::time::Duration::from_millis(100))
-            {
-                self.give_back(b);
-            }
+            let buffer = pool.wait_for_buffer(Duration::from_millis(100));
             self.perf.add("waiting for the window", started.elapsed());
+            buffer
+        });
+        let Some(buf) = buffer else {
             return Read::Nothing;
         };
+        let mut frame = LiveFrame::new(buf, cam.width, cam.height, pool.recycler());
         let converted = cam.convert_time.get();
         let started = std::time::Instant::now();
-        let r = cam.read(&mut buf);
+        let r = cam.read(&mut frame.frame.data);
         let took = started.elapsed();
-        let (width, height) = (cam.width, cam.height);
         if r != Read::Frame {
-            pool.release(buf);
             return r;
         }
         let convert = cam.convert_time.get() - converted;
         self.perf.add("read", took - convert);
         self.perf.add("convert", convert);
-        let old = self.shared.frame.lock().unwrap().replace(Frame {
-            data: buf,
-            width,
-            height,
-        });
-        if let Some(f) = old {
+        if self.shared.frame.lock().unwrap().replace(frame).is_some() {
             // The window had not taken the last frame yet.
             self.perf.count("replaced before shown");
-            self.give_back(f.data);
         }
         self.view.post(WM_APP_FRAME);
         self.perf.tick();
