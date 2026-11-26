@@ -1,3 +1,4 @@
+use std::io;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -59,40 +60,81 @@ pub fn open_imports(owner: HWND) -> Vec<PathBuf> {
     paths
 }
 
-/// Where to save a copy of `source`: a picture, or a video kept in its own
-/// format.
-pub fn save_copy(owner: HWND, source: &Path) -> Option<PathBuf> {
+/// 为原格式副本选择位置，照片扩展名需与实际格式匹配。
+pub fn save_copy(owner: HWND, source: &Path) -> io::Result<Option<PathBuf>> {
     let flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
-    let name = source.file_name().and_then(|n| n.to_str());
     let video = crate::storage::is_video_path(source);
-    let extension = source
-        .extension()
-        .and_then(|e| e.to_str())
-        .filter(|_| video)
-        .unwrap_or("jpg")
-        .to_ascii_lowercase();
-    let spec = if video {
-        Spec {
-            title: "保存视频",
-            filter: format!("视频\0*.{extension}\0\0"),
-            index: 1,
-            default_extension: &extension,
-        }
-    } else {
-        Spec {
-            title: "选择照片",
-            filter: "图片文件\0*.jpg;*.jpeg;*.png;*.bmp\0所有文件\0*.*\0\0".into(),
-            index: 1,
-            default_extension: "jpg",
-        }
+    let extension = copy_extension(source)?;
+    let extension = extension.as_str();
+    let extensions: &[&str] = match extension {
+        "jpg" => &["jpg", "jpeg"],
+        _ => std::slice::from_ref(&extension),
     };
-    let file = choose(owner, &spec, name, flags)?;
-    let path = selected_paths(&file).into_iter().next()?;
-    if path.extension().is_none() {
-        Some(path.with_extension(&extension))
+    let (title, label) = if video {
+        ("保存视频", "视频")
     } else {
-        Some(path)
+        ("选择照片", "图片文件")
+    };
+    let spec = Spec {
+        title,
+        filter: format!("{label}\0{}\0\0", patterns(extensions)),
+        index: 1,
+        default_extension: extension,
+    };
+    let default_name = source.with_extension(extension);
+    let name = default_name.file_name().and_then(|n| n.to_str());
+    let Some(path) =
+        choose(owner, &spec, name, flags).and_then(|file| selected_paths(&file).into_iter().next())
+    else {
+        return Ok(None);
+    };
+    if video && path.extension().is_none() {
+        return Ok(Some(path.with_extension(extension)));
     }
+    if !video {
+        validate_copy_path(&path, extensions)?;
+    }
+    Ok(Some(path))
+}
+
+fn copy_extension(source: &Path) -> io::Result<String> {
+    let extension = path_extension(source).to_ascii_lowercase();
+    if extension == "jpeg" {
+        return Ok("jpg".into());
+    }
+    if IMAGE_EXTENSIONS.contains(&extension.as_str()) || crate::storage::is_video_path(source) {
+        return Ok(extension);
+    }
+    // 旧版本导入的图片可能使用 .img 后缀。读取文件头确定副本的扩展名。
+    let format = image::ImageReader::open(source)?
+        .with_guessed_format()?
+        .format();
+    match format {
+        Some(image::ImageFormat::Jpeg) => Ok("jpg".into()),
+        Some(image::ImageFormat::Png) => Ok("png".into()),
+        Some(image::ImageFormat::Bmp) => Ok("bmp".into()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "无法识别照片格式",
+        )),
+    }
+}
+
+fn path_extension(path: &Path) -> &str {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+}
+
+fn validate_copy_path(path: &Path, extensions: &[&str]) -> io::Result<()> {
+    let extension = path_extension(path);
+    if extensions.iter().any(|e| e.eq_ignore_ascii_case(extension)) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("请使用 .{} 扩展名保存", extensions[0]),
+    ))
 }
 
 /// The paths an Explorer-style file dialog wrote: one full path, or the
@@ -187,6 +229,31 @@ fn choose(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copies_use_the_source_format() {
+        for (source, extension) in [
+            ("1.PNG", "png"),
+            ("2.bmp", "bmp"),
+            ("3.mp4", "mp4"),
+            ("4.jpeg", "jpg"),
+        ] {
+            assert_eq!(copy_extension(Path::new(source)).unwrap(), extension);
+        }
+        assert!(validate_copy_path(Path::new("作业.PNG"), &["png"]).is_ok());
+        assert!(validate_copy_path(Path::new("作业.jpg"), &["png"]).is_err());
+        assert!(validate_copy_path(Path::new("作业.jpeg"), &["jpg", "jpeg"]).is_ok());
+    }
+
+    #[test]
+    fn legacy_imports_use_the_format_in_the_file_header() {
+        let path =
+            std::env::temp_dir().join(format!("easicam-legacy-export-{}.img", std::process::id()));
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        let extension = copy_extension(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(extension.unwrap(), "png");
+    }
 
     fn buffer(parts: &[&str]) -> Vec<u16> {
         let mut file: Vec<u16> = parts

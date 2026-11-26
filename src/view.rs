@@ -2110,12 +2110,19 @@ impl Ui {
             ExportPhoto => {
                 if let Some(id) = self.model.selected_photo
                     && let Some(p) = self.photos.iter().find(|p| p.id == id)
-                    && let Some(to) = crate::dialogs::save_copy(hwnd, &p.path)
-                    && !self
-                        .worker
-                        .submit(Job::Export(self.generation, p.path.clone(), to))
                 {
-                    self.toast(hwnd, "暂时无法导出，请稍后重试");
+                    match crate::dialogs::save_copy(hwnd, &p.path) {
+                        Ok(Some(to)) => {
+                            if !self
+                                .worker
+                                .submit(Job::Export(self.generation, p.path.clone(), to))
+                            {
+                                self.toast(hwnd, "暂时无法导出，请稍后重试");
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => self.toast(hwnd, format!("导出失败：{e}")),
+                    }
                 }
             }
             OpenPhotoFolder => {
