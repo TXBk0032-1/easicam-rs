@@ -158,7 +158,8 @@ pub fn choose_format(formats: &[Format]) -> Option<usize> {
 }
 
 /// Choose a native camera format using persisted resolution and frame-rate preference.
-/// An unavailable remembered size falls back through the original reserved sizes.
+/// 手动选择的尺寸优先。默认取不超过 1080p 像素数且至少 10 fps 的最大尺寸，
+/// 设备没有合适的预览档时再沿用原版的保留分辨率。
 /// At that size MJPEG comes before YUY2, then the rate whose interval is nearest the
 /// one 4419 asks for ([`HIGH_FRAME_RATE`] or [`LOW_FRAME_RATE`]), the faster on a tie,
 /// so the choice does not depend on the order the device lists its formats in.
@@ -168,19 +169,30 @@ pub fn choose_format_with_settings(
     prefer_high_frame_rate: bool,
 ) -> Option<usize> {
     let usable = |f: &&Format| f.subtype != Subtype::Other && f.width > 0 && f.height > 0;
-    let target = resolution
-        .filter(|&(w, h)| {
+    let at_size = |(w, h)| {
+        formats
+            .iter()
+            .any(|f| usable(&f) && (f.width, f.height) == (w, h))
+    };
+    let remembered = resolution.filter(|&size| at_size(size));
+    let live_rate = |f: &Format| f.millifps() >= u64::from(LOW_FRAME_RATE) * 1000;
+    let preview = remembered
+        .is_none()
+        .then(|| {
             formats
                 .iter()
-                .any(|f| usable(&f) && (f.width, f.height) == (w, h))
+                .filter(usable)
+                .filter(|f| f.area() <= MAX_PREVIEW_AREA && live_rate(f))
+                .max_by_key(|f| (f.area(), f.width))
+                .map(|f| (f.width, f.height))
         })
-        .or_else(|| {
-            RESERVED_RESOLUTIONS.iter().copied().find(|&(w, h)| {
-                formats
-                    .iter()
-                    .any(|f| usable(&f) && (f.width, f.height) == (w, h))
-            })
-        });
+        .flatten();
+    let target = remembered.or(preview).or_else(|| {
+        RESERVED_RESOLUTIONS
+            .iter()
+            .copied()
+            .find(|&size| at_size(size))
+    });
     if let Some((w, h)) = target {
         let rate = if prefer_high_frame_rate {
             HIGH_FRAME_RATE
@@ -191,7 +203,11 @@ pub fn choose_format_with_settings(
         return formats
             .iter()
             .enumerate()
-            .filter(|(_, f)| f.subtype != Subtype::Other && f.width == w && f.height == h)
+            .filter(|(_, f)| {
+                f.subtype != Subtype::Other
+                    && (f.width, f.height) == (w, h)
+                    && (preview.is_none() || live_rate(f))
+            })
             .max_by_key(|(_, f)| {
                 (
                     f.subtype == Subtype::Mjpeg,
@@ -357,7 +373,22 @@ mod tests {
             choose_format_with_settings(&f, Some((1920, 1080)), true),
             Some(1)
         );
-        assert_eq!(choose_format_with_settings(&f, None, true), Some(2));
+        assert_eq!(choose_format_with_settings(&f, None, true), Some(1));
+        assert_eq!(
+            choose_format_with_settings(&f, Some((3840, 2160)), true),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn default_preview_skips_slow_smaller_formats() {
+        let f = [
+            fmt(Mjpeg, 1920, 1080, 5),
+            fmt(Yuy2, 1280, 720, 20),
+            fmt(Mjpeg, 3264, 2448, 20),
+            fmt(Mjpeg, 1280, 720, 5),
+        ];
+        assert_eq!(choose_format_with_settings(&f, None, true), Some(1));
     }
 
     /// 4419 asks the driver for 20 fps with 高帧率 and 10 fps with 低帧率
