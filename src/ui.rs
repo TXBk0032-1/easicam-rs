@@ -1546,12 +1546,21 @@ impl Model {
             group_width(Group::Center),
             group_width(Group::Right),
         );
-        let left_x = m.side_margin;
-        let right_x = window_w - rw - m.side_margin;
-        // Centre the middle panel, but never under the side panels.
+        // 先压缩中间组。空间连图标都放不下时，两侧组一起缩窄。
+        let side_space = lw + rw + 4.0 * m.side_margin;
+        let side_fit = (w / (side_space + cw * m.icon / m.item_w)).clamp(0.0, 1.0);
+        let center_fit = if cw > 0.0 {
+            ((w - side_space * side_fit) / cw).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let (lw, cw, rw) = (lw * side_fit, cw * center_fit, rw * side_fit);
+        let margin = m.side_margin * side_fit;
+        let left_x = margin;
+        let right_x = w - rw - margin;
         let center_x = ((w - cw) / 2.0)
-            .max(left_x + lw + m.side_margin)
-            .min(right_x - m.side_margin - cw);
+            .min(right_x - margin - cw)
+            .max(left_x + lw + margin);
 
         let mut l = Layout {
             toolbar_top: top,
@@ -1567,10 +1576,10 @@ impl Model {
             palette: None,
         };
         let mut menu_item = None;
-        for (g, gx, gw) in [
-            (Group::Left, left_x, lw),
-            (Group::Center, center_x, cw),
-            (Group::Right, right_x, rw),
+        for (g, gx, gw, fit) in [
+            (Group::Left, left_x, lw, side_fit),
+            (Group::Center, center_x, cw, center_fit),
+            (Group::Right, right_x, rw, side_fit),
         ] {
             if gw <= 0.0 {
                 continue;
@@ -1592,7 +1601,7 @@ impl Model {
                     .enumerate()
                 {
                     if index > 0 {
-                        let divider_w = right_scale;
+                        let divider_w = right_scale * fit;
                         let divider_h = 38.0 * right_scale;
                         l.right_separators.push(Rect::new(
                             x,
@@ -1602,7 +1611,7 @@ impl Model {
                         ));
                         x += divider_w;
                     }
-                    let item_w = self.right_item_width(item.command);
+                    let item_w = self.right_item_width(item.command) * fit;
                     l.items.push((
                         item_index,
                         Rect::new(
@@ -1616,6 +1625,7 @@ impl Model {
                 }
                 continue;
             }
+            let item_w = m.item_w * fit;
             let mut segment_x = gx;
             let mut x = gx;
             for (n, (i, item)) in self
@@ -1628,20 +1638,20 @@ impl Model {
                 if item.panel_break && n > 0 {
                     l.panels
                         .push(Rect::new(segment_x, top, x - segment_x, panel_h));
-                    x += m.panel_gap;
+                    x += m.panel_gap * fit;
                     segment_x = x;
                 } else if item.separator && n > 0 {
                     let sy = top + (panel_h - m.separator_h) / 2.0;
                     l.separators
-                        .push(Rect::new(x + m.separator_gap, sy, 1.0, m.separator_h));
-                    x += sep_w;
+                        .push(Rect::new(x + m.separator_gap * fit, sy, fit, m.separator_h));
+                    x += sep_w * fit;
                 }
-                let r = Rect::new(x, top, m.item_w, m.item_h);
+                let r = Rect::new(x, top, item_w, m.item_h);
                 if item.command == Command::Menu {
                     menu_item = Some(r);
                 }
                 l.items.push((i, r));
-                x += m.item_w;
+                x += item_w;
             }
             l.panels
                 .push(Rect::new(segment_x, top, x - segment_x, panel_h));
@@ -2023,7 +2033,7 @@ impl Model {
             }
         }
         for s in &l.separators {
-            c.polyline(&[(s.x, s.y), (s.x, s.bottom())], theme::SEPARATOR, 1.0);
+            c.polyline(&[(s.x, s.y), (s.x, s.bottom())], theme::SEPARATOR, s.w);
         }
         self.draw_items(c, &l, false);
 
@@ -2187,8 +2197,9 @@ impl Model {
         } else {
             icon_c
         };
-        let top = r.y + r.h - m.label_h - m.icon;
-        let ir = Rect::new(r.x + (r.w - m.icon) / 2.0, top, m.icon, m.icon);
+        let icon_size = m.icon.min(r.w);
+        let top = r.y + r.h - m.label_h - icon_size;
+        let ir = Rect::new(r.x + (r.w - icon_size) / 2.0, top, icon_size, icon_size);
         icon.draw(
             c,
             ir,
@@ -2198,8 +2209,8 @@ impl Model {
         );
         c.text(
             label,
-            Rect::new(r.x, top + m.icon, r.w, m.label_h),
-            m.label_size,
+            Rect::new(r.x, top + icon_size, r.w, m.label_h),
+            m.label_size.min(r.w / label.chars().count().max(1) as f32),
             text_c,
         );
     }
@@ -2226,10 +2237,13 @@ impl Model {
         } else {
             theme::ICON
         };
-        let scale = m.icon / 32.0;
-        let icon_size = m.icon;
-        let gap = 3.0 * scale;
-        let text_width = label.chars().count() as f32 * font;
+        let gap = 3.0 * m.icon / 32.0;
+        let label_len = label.chars().count() as f32;
+        let fit = (r.w / (m.icon + gap + label_len * font)).min(1.0);
+        let icon_size = m.icon * fit;
+        let gap = gap * fit;
+        let font = font * fit;
+        let text_width = label_len * font;
         let content_width = icon_size + gap + text_width;
         let content_x = r.x + (r.w - content_width) * 0.5;
         icon.draw(
@@ -2975,6 +2989,31 @@ mod tests {
         let side = m.layout().side.unwrap();
         assert!(collapsed_bar.y >= side.tabs[0].1.bottom() - 0.01);
         assert!(collapsed_bar.right() <= side.rect.right() + 0.01);
+    }
+
+    #[test]
+    fn narrow_toolbar_buttons_fit_and_keep_their_hit_areas() {
+        for (w, h, dpi, seewo) in [
+            (1280, 720, 144, true),
+            (1024, 768, 120, false),
+            (640, 480, 192, true),
+        ] {
+            let mut m = Model::new(Metrics::for_window(dpi, w));
+            m.resize(w as f32, h as f32);
+            m.camera_is_seewo = seewo;
+            let layout = m.layout();
+            assert_eq!(
+                layout.items.len(),
+                m.items.iter().filter(|item| m.item_shown(item)).count()
+            );
+            for adjacent in layout.panels.windows(2) {
+                assert!(adjacent[0].right() <= adjacent[1].x + 0.01);
+            }
+            for (i, r) in layout.items {
+                assert!(r.x >= 0.0 && r.right() <= w as f32 && r.w > 0.0);
+                assert_eq!(m.hit_test(r.x + 1.0, r.y + r.h / 2.0), Some(Hit::Item(i)));
+            }
+        }
     }
 
     #[test]
