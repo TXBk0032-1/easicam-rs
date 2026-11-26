@@ -33,8 +33,12 @@ pub enum Status {
     Search,
     /// 正在扫描，请勿移动: the still sheet is being cleaned up.
     Enhance,
+    /// 扫描结果正在保存。
+    Saving,
     /// 扫描完成！
     FinishEnhance,
+    /// 扫描结果保存失败，等待重新扫描。
+    SaveError,
     /// 保持文档完整的在区域内: a still sheet went out of sight.
     FirstError,
     /// 纸张检测有误: gave up after ten seconds.
@@ -219,8 +223,7 @@ impl Flow {
         }
     }
 
-    /// The clean-up [`Step::Enhance`] asked for succeeded or not. Whether its
-    /// result is the scan's: the window shows and keeps only such a one.
+    /// 接收图像增强结果，返回是否应当保存。图像写入相册后才完成本轮。
     pub fn enhanced(&mut self, ok: bool, now: Instant) -> bool {
         let Some(round) = self.round.as_mut().filter(|r| r.busy) else {
             return false;
@@ -230,10 +233,22 @@ impl Flow {
             round.next = now + DETECT_INTERVAL;
             return false;
         }
-        self.report(Status::FinishEnhance, now);
+        self.report(Status::Saving, now);
         self.round = None;
-        self.finished = Some(now);
         true
+    }
+
+    pub fn saved(&mut self, ok: bool, now: Instant) {
+        if self.status != Status::Saving {
+            return;
+        }
+        self.status = if ok {
+            self.finished = Some(now);
+            Status::FinishEnhance
+        } else {
+            Status::SaveError
+        };
+        self.since = now;
     }
 
     /// A status from the round: taken only while it runs, when new, and never
@@ -309,21 +324,42 @@ mod tests {
         assert_eq!(step, Some(Step::Enhance(sheet(79.0))));
         assert_eq!(f.status(), Status::Enhance);
         assert!(f.enhanced(true, ms(t0, 900)));
+        assert_eq!(f.status(), Status::Saving);
+        assert_eq!(f.poll(ms(t0, 11_000)), None);
+        assert_eq!(f.status(), Status::Saving);
+        f.saved(true, ms(t0, 11_000));
         assert_eq!(f.status(), Status::FinishEnhance);
         assert_eq!(
-            f.poll(ms(t0, 3000)),
+            f.poll(ms(t0, 13_499)),
             None,
             "no looking while the result shows"
         );
-        f.poll(ms(t0, 3400));
+        f.poll(ms(t0, 13_500));
         assert_eq!(f.status(), Status::Rescan);
-        assert_eq!(f.countdown(ms(t0, 3400)), Some(5));
-        assert_eq!(f.countdown(ms(t0, 4401)), Some(4));
-        assert_eq!(f.countdown(ms(t0, 8399)), Some(1));
-        f.poll(ms(t0, 8400));
+        assert_eq!(f.countdown(ms(t0, 13_500)), Some(5));
+        assert_eq!(f.countdown(ms(t0, 14_501)), Some(4));
+        assert_eq!(f.countdown(ms(t0, 18_499)), Some(1));
+        f.poll(ms(t0, 18_500));
         assert_eq!(f.status(), Status::PrepareSearch, "the next scan");
-        assert_eq!(f.countdown(ms(t0, 8400)), None);
-        assert_eq!(f.poll(ms(t0, 8600)), Some(Step::Detect));
+        assert_eq!(f.countdown(ms(t0, 18_500)), None);
+        assert_eq!(f.poll(ms(t0, 18_700)), Some(Step::Detect));
+    }
+
+    #[test]
+    fn a_scan_that_could_not_be_saved_waits_for_a_manual_rescan() {
+        let t0 = Instant::now();
+        let mut f = Flow::new(Kind::Text, SIZE, t0);
+        f.poll(ms(t0, 200));
+        f.detected(Some(sheet(0.0)), ms(t0, 200));
+        f.poll(ms(t0, 400));
+        f.detected(Some(sheet(0.0)), ms(t0, 400));
+        assert!(f.enhanced(true, ms(t0, 600)));
+        f.saved(false, ms(t0, 800));
+        assert_eq!(f.status(), Status::SaveError);
+        assert_eq!(f.poll(ms(t0, 15_000)), None);
+        assert_eq!(f.countdown(ms(t0, 15_000)), None);
+        f.start(ms(t0, 16_000));
+        assert_eq!(f.status(), Status::PrepareSearch);
     }
 
     #[test]

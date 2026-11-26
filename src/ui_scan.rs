@@ -128,7 +128,7 @@ impl Model {
         let s = self.dip();
         let k = self.scan_button_scale();
         let mut buttons = Vec::new();
-        if scan.status == Status::SecondError {
+        if matches!(scan.status, Status::SecondError | Status::SaveError) {
             buttons.push((Command::Rescan, "重新扫描"));
         }
         buttons.push((Command::ExitScan, "退出扫描"));
@@ -261,6 +261,10 @@ impl Model {
                 }
                 bottom_line(c, "正在扫描，请勿移动");
             }
+            Status::Saving => {
+                draw_band(c, band);
+                text_at(c, "正在保存扫描结果", band.y + 93.0 * s, 48.0);
+            }
             Status::FinishEnhance => {
                 // The band and all on it go once the tick has come down (0.7 s).
                 if t < 0.7 {
@@ -285,6 +289,10 @@ impl Model {
                 draw_band(c, band);
                 text_at(c, "纸张检测有误", band.y + 93.0 * s, 48.0);
                 text_at(c, "清理背景，避免遮挡", band.y + 169.0 * s, 36.0);
+            }
+            Status::SaveError => {
+                draw_band(c, band);
+                text_at(c, "扫描结果保存失败", band.y + 93.0 * s, 48.0);
             }
         }
         let k = self.scan_button_scale();
@@ -571,7 +579,9 @@ mod tests {
             ),
             (Status::Search, &["正在搜索文档"]),
             (Status::Enhance, &["正在扫描，请勿移动"]),
+            (Status::Saving, &["正在保存扫描结果"]),
             (Status::FinishEnhance, &["扫描完成！"]),
+            (Status::SaveError, &["扫描结果保存失败", "重新扫描"]),
             (
                 Status::FirstError,
                 &["保持文档完整的在区域内", "清理背景，避免遮挡"],

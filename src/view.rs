@@ -222,7 +222,7 @@ struct SavedSession {
     photos: Vec<SavedPhoto>,
 }
 enum Job {
-    Save(u64, Pixels, u8, bool, bool),
+    Save(u64, PhotoOrigin, Pixels, u8, bool, bool),
     Import(u64, Vec<PathBuf>),
     Load(u64, SavedPhoto),
     Thumbnail(u64, SavedPhoto),
@@ -235,9 +235,38 @@ enum Job {
     Finish,
     Quit,
 }
+#[derive(Clone, Copy)]
+enum PhotoOrigin {
+    Import,
+    Capture,
+    Scan(u64),
+}
+#[derive(Clone, Copy)]
+enum WorkClass {
+    User,
+    Load,
+    Scan,
+}
+impl WorkClass {
+    fn limit(self) -> usize {
+        match self {
+            Self::User => 3,
+            Self::Load | Self::Scan => 1,
+        }
+    }
+}
+impl Job {
+    fn work_class(&self) -> Option<WorkClass> {
+        match self {
+            Self::Load(..) | Self::Thumbnail(..) => Some(WorkClass::Load),
+            Self::Save(_, PhotoOrigin::Scan(_), ..) => Some(WorkClass::Scan),
+            Self::Snapshot(_, Some(_)) | Self::Finish | Self::Quit => None,
+            _ => Some(WorkClass::User),
+        }
+    }
+}
 enum WorkResult {
-    /// Generation, whether it came from the camera (not an import), result.
-    Photo(u64, bool, io::Result<(SavedPhoto, Frame)>),
+    Photo(u64, PhotoOrigin, io::Result<(SavedPhoto, Option<Frame>)>),
     Loaded(u64, u64, io::Result<Frame>),
     Thumbnail(u64, u64, io::Result<Frame>),
     Deleted(u64, u64, io::Result<bool>),
@@ -283,6 +312,15 @@ fn frame_of(p: Pixels) -> Frame {
     }
 }
 
+fn photo_with_preview(photo: SavedPhoto) -> (SavedPhoto, Option<Frame>) {
+    // 写盘和生成预览分别处理。预览读取失败时仍保留已保存的照片。
+    let frame = Store::load_pixels(&photo.path)
+        .map(frame_of)
+        .inspect_err(|e| crate::diagnostic!("photo preview: {e}"))
+        .ok();
+    (photo, frame)
+}
+
 /// The length each video shows on its thumbnail. A video whose length is not
 /// known (a registry rebuilt from its folder keeps none) shows none, rather
 /// than a length of 0.
@@ -314,16 +352,16 @@ fn import_video(store: &Store, source: &std::path::Path) -> io::Result<(SavedPho
 struct Worker {
     tx: Sender<Job>,
     rx: std::sync::mpsc::Receiver<WorkResult>,
-    pending: Arc<AtomicUsize>,
+    pending: Arc<[AtomicUsize; 3]>,
     /// What the last recovery snapshot took to write, in microseconds.
     snapshot_cost: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 impl Worker {
     fn spawn(store: Store, view: ViewHandle) -> Self {
-        let (tx, rx) = channel();
+        let (tx, rx) = channel::<Job>();
         let (out, results) = channel();
-        let pending = Arc::new(AtomicUsize::new(0));
+        let pending = Arc::<[AtomicUsize; 3]>::default();
         let p = pending.clone();
         let snapshot_cost = Arc::new(AtomicU64::new(0));
         let cost = snapshot_cost.clone();
@@ -333,43 +371,23 @@ impl Worker {
                 .map_err(|e| crate::diagnostic!("worker media foundation: {e}"))
                 .ok();
             for job in rx {
-                let mut heavy = true;
+                let class = job.work_class();
                 let result = match job {
-                    Job::Save(generation, pixels, turns, mirror, send) => {
-                        let photo = store.save_photo(pixels, turns, mirror).and_then(|photo| {
-                            let image = Store::load_pixels(&photo.path)?;
-                            Ok((
-                                photo,
-                                Frame {
-                                    data: image.data,
-                                    width: image.width,
-                                    height: image.height,
-                                },
-                            ))
-                        });
-                        if send {
-                            if let Ok((saved, _)) = &photo {
-                                let _ = out.send(WorkResult::Photo(
-                                    generation,
-                                    true,
-                                    photo
-                                        .as_ref()
-                                        .map(|(p, f)| (p.clone(), f.clone()))
-                                        .map_err(|e| io::Error::other(e.to_string())),
-                                ));
-                                view.post(WM_APP_WORK);
-                                let notice = match crate::whiteboard::send(std::slice::from_ref(
-                                    &saved.path,
-                                )) {
-                                    Ok(()) => "已发送到希沃白板".into(),
-                                    Err(e) => format!("照片已保存，发送失败：{e}"),
-                                };
-                                Some(WorkResult::Notice(generation, notice))
-                            } else {
-                                Some(WorkResult::Photo(generation, true, photo))
-                            }
+                    Job::Save(generation, origin, pixels, turns, mirror, send) => {
+                        let photo = store
+                            .save_photo(pixels, turns, mirror)
+                            .map(photo_with_preview);
+                        if send && let Ok((saved, _)) = &photo {
+                            let path = saved.path.clone();
+                            let _ = out.send(WorkResult::Photo(generation, origin, photo));
+                            view.post(WM_APP_WORK);
+                            let notice = match crate::whiteboard::send(&[path]) {
+                                Ok(()) => "已发送到希沃白板".into(),
+                                Err(e) => format!("照片已保存，发送失败：{e}"),
+                            };
+                            Some(WorkResult::Notice(generation, notice))
                         } else {
-                            Some(WorkResult::Photo(generation, true, photo))
+                            Some(WorkResult::Photo(generation, origin, photo))
                         }
                     }
                     Job::Import(generation, paths) => {
@@ -384,11 +402,11 @@ impl Worker {
                             }
                             if crate::video::is_video(source) {
                                 match import_video(&store, source) {
-                                    Ok(video) => {
+                                    Ok((video, frame)) => {
                                         let _ = out.send(WorkResult::Photo(
                                             generation,
-                                            false,
-                                            Ok(video),
+                                            PhotoOrigin::Import,
+                                            Ok((video, Some(frame))),
                                         ));
                                     }
                                     Err(_) => {
@@ -401,15 +419,15 @@ impl Worker {
                                 view.post(WM_APP_WORK);
                                 continue;
                             }
-                            let result = store.import_photo(source).and_then(|photo| {
-                                let p = Store::load_pixels(&photo.path)?;
-                                Ok((photo, frame_of(p)))
-                            });
+                            let result = store.import_photo(source).map(photo_with_preview);
                             match result {
                                 Ok(photo) => {
                                     imported += 1;
-                                    let _ =
-                                        out.send(WorkResult::Photo(generation, false, Ok(photo)));
+                                    let _ = out.send(WorkResult::Photo(
+                                        generation,
+                                        PhotoOrigin::Import,
+                                        Ok(photo),
+                                    ));
                                     view.post(WM_APP_WORK);
                                 }
                                 Err(e) => failed.push((source.to_path_buf(), e)),
@@ -467,15 +485,12 @@ impl Worker {
                         }
                         let took = started.elapsed().as_micros().min(u64::MAX as u128);
                         cost.store(took as u64, Ordering::Relaxed);
-                        // A flush is sent past `submit` and not counted.
                         if let Some(done) = done {
-                            heavy = false;
                             let _ = done.send(());
                         }
                         None
                     }
                     Job::Finish => {
-                        heavy = false;
                         if let Err(e) = store.finish_session() {
                             crate::diagnostic!("finish: {e}");
                         }
@@ -483,8 +498,8 @@ impl Worker {
                     }
                     Job::Quit => break,
                 };
-                if heavy {
-                    p.fetch_sub(1, Ordering::Relaxed);
+                if let Some(class) = class {
+                    p[class as usize].fetch_sub(1, Ordering::Relaxed);
                 }
                 if let Some(r) = result {
                     let _ = out.send(r);
@@ -517,15 +532,29 @@ impl Worker {
             && written.recv_timeout(wait).is_ok()
     }
     fn submit(&self, job: Job) -> bool {
-        if self.pending.load(Ordering::Relaxed) >= 3 {
+        let Some(class) = job.work_class() else {
+            return self.tx.send(job).is_ok();
+        };
+        // 加载只占用自己的名额。扫描结果也有独立容量，不会被连续拍照挤掉。
+        let pending = &self.pending[class as usize];
+        if pending
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < class.limit()).then_some(count + 1)
+            })
+            .is_err()
+        {
             return false;
         }
-        self.pending.fetch_add(1, Ordering::Relaxed);
         if self.tx.send(job).is_err() {
-            self.pending.fetch_sub(1, Ordering::Relaxed);
+            pending.fetch_sub(1, Ordering::Relaxed);
             return false;
         }
         true
+    }
+    fn is_idle(&self) -> bool {
+        self.pending
+            .iter()
+            .all(|count| count.load(Ordering::Relaxed) == 0)
     }
 }
 impl Drop for Worker {
@@ -1475,8 +1504,11 @@ impl Ui {
             self.player = None;
             self.model.media = None;
             self.show_poster(id);
-            let _ = self.worker.submit(Job::Delete(self.generation, id));
-            self.toast(hwnd, text);
+            if self.worker.submit(Job::Delete(self.generation, id)) {
+                self.toast(hwnd, text);
+            } else {
+                self.toast(hwnd, format!("{text}，暂时无法从相册移除"));
+            }
             return;
         }
         let Some(media) = &mut self.model.media else {
@@ -1660,20 +1692,26 @@ impl Ui {
         while let Ok(r) = self.worker.rx.try_recv() {
             received = true;
             match r {
-                WorkResult::Photo(generation, captured, result)
+                WorkResult::Photo(generation, origin, result)
                     if generation == self.generation && self.visible =>
                 {
+                    if let PhotoOrigin::Scan(ticket) = origin {
+                        self.scan_save_finished(hwnd, ticket, result.is_ok());
+                    }
                     match result {
                         Ok((photo, frame)) => {
                             let id = photo.id;
                             let video = photo.is_video();
-                            self.images.insert(id, frame);
+                            if let Some(frame) = frame {
+                                self.images.insert(id, frame);
+                            }
                             self.photos.push(photo);
                             self.sync_model();
-                            if captured {
-                                self.model.photo_captured(id);
-                            } else {
-                                self.model.scroll_to_end();
+                            match origin {
+                                PhotoOrigin::Import => self.model.scroll_to_end(),
+                                PhotoOrigin::Capture | PhotoOrigin::Scan(_) => {
+                                    self.model.photo_captured(id);
+                                }
                             }
                             self.animate(hwnd);
                             self.ensure_images();
@@ -1682,7 +1720,14 @@ impl Ui {
                                 self.toast(hwnd, "照片已保存");
                             }
                         }
-                        Err(e) => self.toast(hwnd, format!("拍照／导入失败：{e}")),
+                        Err(e) => {
+                            let operation = match origin {
+                                PhotoOrigin::Import => "导入",
+                                PhotoOrigin::Capture => "拍照",
+                                PhotoOrigin::Scan(_) => "扫描结果保存",
+                            };
+                            self.toast(hwnd, format!("{operation}失败：{e}"));
+                        }
                     }
                 }
                 WorkResult::Loaded(generation, id, result) if generation == self.generation => {
@@ -1874,7 +1919,7 @@ impl Ui {
         // less often the longer the last one took to write.
         if self.dirty
             && self.last_snapshot.elapsed() >= self.worker.snapshot_interval()
-            && self.worker.pending.load(Ordering::Relaxed) == 0
+            && self.worker.is_idle()
             && self
                 .worker
                 .submit(Job::Snapshot(Box::new(self.saved_session()), None))
@@ -1939,12 +1984,13 @@ impl Ui {
         };
         if !self.worker.submit(Job::Save(
             self.generation,
+            PhotoOrigin::Capture,
             pixels,
             t.quarter_turns,
             t.mirror,
             send,
         )) {
-            self.toast(hwnd, "正在保存照片，请稍候");
+            self.toast(hwnd, "暂时无法拍照，请稍后重试");
         }
     }
     fn command(&mut self, hwnd: HWND, cmd: Command) {
@@ -2034,7 +2080,7 @@ impl Ui {
             Import => {
                 let paths = crate::dialogs::open_imports(hwnd);
                 if !paths.is_empty() && !self.worker.submit(Job::Import(self.generation, paths)) {
-                    self.toast(hwnd, "正在处理照片，请稍候");
+                    self.toast(hwnd, "暂时无法导入，请稍后重试");
                 }
             }
             DeletePhoto(id) => {
@@ -2052,18 +2098,19 @@ impl Ui {
                         MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
                     )
                 };
-                if answer == IDYES {
-                    let _ = self.worker.submit(Job::Delete(self.generation, id));
+                if answer == IDYES && !self.worker.submit(Job::Delete(self.generation, id)) {
+                    self.toast(hwnd, "暂时无法删除，请稍后重试");
                 }
             }
             ExportPhoto => {
                 if let Some(id) = self.model.selected_photo
                     && let Some(p) = self.photos.iter().find(|p| p.id == id)
                     && let Some(to) = crate::dialogs::save_copy(hwnd, &p.path)
-                {
-                    let _ = self
+                    && !self
                         .worker
-                        .submit(Job::Export(self.generation, p.path.clone(), to));
+                        .submit(Job::Export(self.generation, p.path.clone(), to))
+                {
+                    self.toast(hwnd, "暂时无法导出，请稍后重试");
                 }
             }
             OpenPhotoFolder => {
@@ -2072,16 +2119,18 @@ impl Ui {
                     .spawn();
             }
             SendToWhiteboard => {
-                if let Some(id) = self.model.selected_photo {
-                    if let Some(p) = self.photos.iter().find(|p| p.id == id) {
-                        let _ = self
-                            .worker
-                            .submit(Job::Send(self.generation, vec![p.path.clone()]));
-                    }
-                } else {
-                    if !self.worker.submit(Job::CheckWhiteboard(self.generation)) {
-                        self.toast(hwnd, "正在处理照片，请稍候");
-                    }
+                let job = match self.model.selected_photo {
+                    Some(id) => self
+                        .photos
+                        .iter()
+                        .find(|p| p.id == id)
+                        .map(|p| Job::Send(self.generation, vec![p.path.clone()])),
+                    None => Some(Job::CheckWhiteboard(self.generation)),
+                };
+                if let Some(job) = job
+                    && !self.worker.submit(job)
+                {
+                    self.toast(hwnd, "暂时无法发送到希沃白板，请稍后重试");
                 }
             }
             SelectCamera(i) => {
@@ -4415,7 +4464,8 @@ mod import_tests {
         // Posting to no window lands in the worker's own queue.
         let worker = Worker::spawn(store.clone(), ViewHandle(0));
         assert!(worker.submit(Job::Import(1, vec![video.clone(), broken, sound, picture])));
-        let WorkResult::Photo(1, false, Ok((saved, poster))) = next(&worker) else {
+        let WorkResult::Photo(1, PhotoOrigin::Import, Ok((saved, Some(poster)))) = next(&worker)
+        else {
             panic!("the video first");
         };
         assert!(saved.is_video());
@@ -4427,7 +4477,8 @@ mod import_tests {
             panic!("then the broken one");
         };
         assert_eq!(text, "文件 坏.mp4 已损坏，导入失败");
-        let WorkResult::Photo(1, false, Ok((photo, frame))) = next(&worker) else {
+        let WorkResult::Photo(1, PhotoOrigin::Import, Ok((photo, Some(frame)))) = next(&worker)
+        else {
             panic!("then the picture");
         };
         assert!(!photo.is_video());
@@ -4513,7 +4564,7 @@ mod snapshot_tests {
             assert!(worker.submit(Job::Snapshot(Box::new(with_photo(id)), None)));
         }
         let flushed = worker.flush_snapshot(with_photo(9), Duration::from_secs(30));
-        let pending = worker.pending.load(Ordering::Relaxed);
+        let idle = worker.is_idle();
         drop(worker);
         // The process ended without finishing the session.
         let loaded = Store::at(root.join("config"), settings)
@@ -4522,8 +4573,59 @@ mod snapshot_tests {
             .map(|s| s.map(|s| s.photos.iter().map(|p| p.id).collect::<Vec<_>>()));
         let _ = std::fs::remove_dir_all(&root);
         assert!(flushed, "the flush did not report the snapshot written");
-        assert_eq!(pending, 0, "the flush upset the queue count");
+        assert!(idle, "the flush upset the queue count");
         assert_eq!(loaded.map_err(|e| e.to_string()), Ok(Some(vec![9])));
+    }
+}
+
+#[cfg(test)]
+mod worker_queue_tests {
+    use super::*;
+
+    #[test]
+    fn thumbnail_and_foreground_backlogs_leave_room_for_a_scan_save() {
+        // 不启动消费者，确保提交时已经入队的任务都还占着各自的名额。
+        let (tx, queued) = channel();
+        let (_out, rx) = channel();
+        let worker = Worker {
+            tx,
+            rx,
+            pending: Arc::default(),
+            snapshot_cost: Arc::default(),
+            thread: None,
+        };
+        let photo = SavedPhoto {
+            id: 1,
+            path: PathBuf::from("1.jpg"),
+            width: 1,
+            height: 1,
+            created: chrono::Local::now(),
+            duration_ms: None,
+        };
+        let save = |origin| {
+            Job::Save(
+                1,
+                origin,
+                Pixels {
+                    data: vec![0; 4],
+                    width: 1,
+                    height: 1,
+                },
+                0,
+                false,
+                false,
+            )
+        };
+
+        assert!(worker.submit(Job::Thumbnail(1, photo.clone())));
+        assert!(!worker.submit(Job::Load(1, photo)));
+        for _ in 0..3 {
+            assert!(worker.submit(save(PhotoOrigin::Capture)));
+        }
+        assert!(!worker.submit(save(PhotoOrigin::Capture)));
+        assert!(worker.submit(save(PhotoOrigin::Scan(9))));
+        assert!(!worker.submit(save(PhotoOrigin::Scan(10))));
+        assert_eq!(queued.try_iter().count(), 5);
     }
 }
 

@@ -162,18 +162,19 @@ impl Ui {
                     if scan.flow.enhanced(ok, now)
                         && let Some(result) = result
                     {
-                        // Shown in place of the camera, and kept like a photo:
-                        // turned and mirrored as the live picture is.
+                        // 等待保存时预览扫描结果，保存时沿用直播画面的方向。
                         scan.shown = Some(frame(result.clone()));
                         self.upload = true;
                         if !self.worker.submit(Job::Save(
                             self.generation,
+                            PhotoOrigin::Scan(ticket),
                             result,
                             turns,
                             mirror,
                             false,
                         )) {
-                            self.toast(hwnd, "正在保存照片，请稍候");
+                            scan.flow.saved(false, now);
+                            self.toast(hwnd, "暂时无法保存扫描结果，请重新扫描");
                         }
                     }
                 }
@@ -182,14 +183,23 @@ impl Ui {
         self.scan_sync(hwnd);
     }
 
+    pub(super) fn scan_save_finished(&mut self, hwnd: HWND, ticket: u64, ok: bool) {
+        if let Some(scan) = self.scan.as_mut().filter(|s| s.ticket == ticket) {
+            scan.flow.saved(ok, Instant::now());
+            self.scan_sync(hwnd);
+        }
+    }
+
     /// Bring the model and the shown picture in line with the scan.
     fn scan_sync(&mut self, hwnd: HWND) {
         let now = Instant::now();
         let state = self.scan.as_mut().map(|scan| {
             let status = scan.flow.status();
             // The stand-ins go with the statuses that show them.
-            if !matches!(status, Status::Enhance | Status::FinishEnhance)
-                && scan.shown.take().is_some()
+            if !matches!(
+                status,
+                Status::Enhance | Status::Saving | Status::FinishEnhance | Status::SaveError
+            ) && scan.shown.take().is_some()
             {
                 self.upload = true;
             }
