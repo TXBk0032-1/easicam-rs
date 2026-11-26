@@ -5,13 +5,15 @@
 use super::*;
 use crate::test_rng::{Rng, iterations, seeds};
 
-const ALL: [Command; 7] = [
+const ALL: [Command; 9] = [
     Command::Show,
     Command::ShowDebug,
     Command::Hide,
     Command::Release,
     Command::Ping,
     Command::Pong,
+    Command::Starting,
+    Command::Stopping,
     Command::Quit,
 ];
 

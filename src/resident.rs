@@ -137,7 +137,7 @@ impl<P: Platform> Resident<P> {
                             let _ = req.reply.send(Command::Pong);
                         }
                     }
-                    Command::Pong => {}
+                    Command::Pong | Command::Starting | Command::Stopping => {}
                     Command::Show | Command::ShowDebug => {
                         self.platform
                             .set_perf_logging(req.cmd == Command::ShowDebug);

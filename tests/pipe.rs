@@ -4,7 +4,7 @@
 
 use easicam::ipc::{self, Command, Request};
 use easicam::pipe::{IDLE_TIMEOUT, bind};
-use easicam::watchdog::{Probe, probe_on};
+use easicam::watchdog::{Outcome, Probe, launch_on, probe_on};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -75,6 +75,57 @@ fn hung_main_loop_is_detected_within_timeout() {
         other => panic!("expected Unresponsive, got {other:?}"),
     }
     assert!(elapsed < Duration::from_secs(1), "probe took {elapsed:?}");
+}
+
+#[test]
+fn launches_queue_show_while_the_platform_is_starting() {
+    let name = r"\\.\pipe\easicam-test-starting-1";
+    let (tx, requests) = channel();
+    let listener = bind(name).unwrap();
+    let lifecycle = listener.lifecycle();
+    lifecycle.starting();
+    thread::spawn(move || listener.serve(tx));
+
+    for debug in [false, true] {
+        let outcome = launch_on(name, || panic!("already starting"), TIMEOUT, debug).unwrap();
+        assert_eq!(outcome, Outcome::Shown);
+    }
+
+    lifecycle.ready();
+    let first = requests.recv_timeout(TIMEOUT).unwrap().cmd;
+    let second = requests.recv_timeout(TIMEOUT).unwrap().cmd;
+    assert!(matches!(
+        (first, second),
+        (Command::Show, Command::ShowDebug) | (Command::ShowDebug, Command::Show)
+    ));
+    lifecycle.stopping();
+    assert!(matches!(
+        probe_on(name, TIMEOUT).unwrap(),
+        Probe::Stopping(_)
+    ));
+}
+
+#[test]
+fn one_missed_ping_does_not_restart_the_resident() {
+    let name = r"\\.\pipe\easicam-test-missed-ping-1";
+    let requests = start_server(name);
+    let main_loop = thread::spawn(move || {
+        let first = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first.cmd, Command::Ping);
+        drop(first);
+        let second = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(second.cmd, Command::Ping);
+        second.reply.send(Command::Pong).unwrap();
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(2)).unwrap().cmd,
+            Command::Show
+        );
+    });
+    assert_eq!(
+        launch_on(name, || panic!("second ping answers"), TIMEOUT, false).unwrap(),
+        Outcome::Shown
+    );
+    main_loop.join().unwrap();
 }
 
 #[test]

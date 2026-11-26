@@ -1,8 +1,6 @@
-//! Launcher-side watchdog (design doc §5 "崩溃即恢复").
+//! 启动器看门狗（设计文档 §5「崩溃即恢复」）。
 //!
-//! The launcher connects to the resident process and sends a ping. If no pong arrives
-//! within the timeout, the resident process is considered hung: it is terminated and
-//! started again. The restart costs one cold start, and there is no separate daemon.
+//! 启动时将唤起命令排队，退出时等待进程结束，重复确认无响应后才重启。
 
 use crate::ipc::{self, Command};
 use crate::pipe::{current_user_sid, pipe_name, process_user_sid, wide};
@@ -30,6 +28,10 @@ pub const PING_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// How long to wait for a killed process to exit before starting a new one.
 const EXIT_WAIT_MS: u32 = 3_000;
+const RETRY_INTERVAL: Duration = Duration::from_millis(50);
+const RECHECK_UNRESPONSIVE: Duration = Duration::from_millis(250);
+const START_TIMEOUT: Duration = Duration::from_secs(15);
+const QUIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub enum Probe {
@@ -37,6 +39,10 @@ pub enum Probe {
     NoServer,
     /// The resident process answered the ping. The connection is kept for the next command.
     Alive(File),
+    /// 管道可接收命令，常驻进程将在初始化后处理。
+    Starting(File),
+    /// 常驻进程已进入退出流程。
+    Stopping(ServerProcess),
     /// 已核验服务端的身份，但它未能及时响应。
     Unresponsive(ServerProcess),
     /// A server exists but every instance is taken, so there is no free one to
@@ -192,6 +198,8 @@ pub fn probe_on(name: &str, timeout: Duration) -> io::Result<Probe> {
 
     match rx.recv_timeout(timeout) {
         Ok(Ok(Some(Ok(Command::Pong)))) => Ok(Probe::Alive(file)),
+        Ok(Ok(Some(Ok(Command::Starting)))) => Ok(Probe::Starting(file)),
+        Ok(Ok(Some(Ok(Command::Stopping)))) => Ok(Probe::Stopping(process)),
         _ => Ok(Probe::Unresponsive(process)),
     }
 }
@@ -235,8 +243,17 @@ pub fn launch_on(
     } else {
         Command::Show
     };
-    match probe_on(name, timeout)? {
-        Probe::Alive(mut file) => {
+    let first = probe_on(name, timeout)?;
+    let mut original_process = None;
+    let probe = if let Probe::Unresponsive(process) = first {
+        thread::sleep(RECHECK_UNRESPONSIVE);
+        original_process = Some(process);
+        probe_on(name, timeout)?
+    } else {
+        first
+    };
+    match probe {
+        Probe::Alive(mut file) | Probe::Starting(mut file) => {
             ipc::write_command(&mut file, show)?;
             Ok(Outcome::Shown)
         }
@@ -251,31 +268,48 @@ pub fn launch_on(
             Ok(Outcome::Shown)
         }
         Probe::Unresponsive(process) => {
-            process.terminate()?;
+            if let Some(original) = original_process
+                && original.id() == process.id()
+                && !original.wait(Duration::ZERO)?
+            {
+                process.terminate()?;
+                spawn()?;
+                show_when_ready(name, timeout, show)?;
+                return Ok(Outcome::Restarted);
+            }
+            show_when_ready(name, timeout, show)?;
+            Ok(Outcome::Shown)
+        }
+        Probe::Stopping(process) => {
+            if !process.wait(QUIT_TIMEOUT)? {
+                return Err(quit_timeout());
+            }
             spawn()?;
             show_when_ready(name, timeout, show)?;
-            Ok(Outcome::Restarted)
+            Ok(Outcome::Started)
         }
     }
 }
 
-/// 等待常驻进程响应，再发送本次的唤起命令。
+/// 等待管道可以接收命令，再发送本次的唤起命令。
 fn show_when_ready(name: &str, timeout: Duration, show: Command) -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + START_TIMEOUT;
     loop {
-        match probe_on(name, timeout)? {
-            Probe::Alive(mut file) => return ipc::write_command(&mut file, show),
-            Probe::NoServer | Probe::Busy | Probe::Unresponsive(_) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(50));
-            }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "resident process did not start",
-                ));
-            }
+        if let Probe::Alive(mut file) | Probe::Starting(mut file) = probe_on(name, timeout)? {
+            return ipc::write_command(&mut file, show);
         }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "resident process did not start",
+            ));
+        }
+        thread::sleep(RETRY_INTERVAL);
     }
+}
+
+fn quit_timeout() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "resident process did not exit")
 }
 
 #[cfg(test)]

@@ -40,22 +40,23 @@ mod win {
         let (req_tx, req_rx) = channel::<Request>();
         let (inbox_tx, inbox_rx) = channel::<Msg>();
 
-        // Bind before starting anything else, so a second resident process fails here
-        // with a clear error instead of exiting from a background thread.
+        // 初始化前占住管道名，让同一会话只能运行一个常驻进程。
         let listener = pipe::bind(&pipe::pipe_name()?)?;
-
-        // Start serving the pipe BEFORE creating the platform (which starts the UI thread).
-        // This way, the launcher's watchdog can connect immediately after spawn.
+        let lifecycle = listener.lifecycle();
+        lifecycle.starting();
         thread::spawn(move || listener.serve(req_tx));
 
-        // Now safe to create the platform and UI thread.
         let settings = easicam::storage::Store::read_settings()?;
         let platform = LivePlatform::new_with_settings(inbox_tx.clone(), settings)?;
         let bridge_inbox = inbox_tx.clone();
         thread::spawn(move || resident::forward_pipe(req_rx, bridge_inbox));
         drop(inbox_tx);
 
-        Resident::new(platform).run(&inbox_rx);
+        let mut resident = Resident::new(platform);
+        lifecycle.ready();
+        resident.run(&inbox_rx);
+        lifecycle.stopping();
+        drop(resident);
         Ok(())
     }
 
@@ -98,6 +99,14 @@ mod win {
                 Ok(true)
             }
             Probe::NoServer => Ok(false),
+            Probe::Starting(_) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "resident process is starting",
+            )),
+            Probe::Stopping(_) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "resident process is stopping",
+            )),
             Probe::Busy => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "resident process is busy (every pipe instance is taken)",
@@ -122,6 +131,8 @@ mod win {
             }
             Some("status") => watchdog::probe(PING_TIMEOUT).map(|p| match p {
                 Probe::Alive(_) => "alive".to_string(),
+                Probe::Starting(_) => "starting".to_string(),
+                Probe::Stopping(_) => "stopping".to_string(),
                 Probe::NoServer => "not running".to_string(),
                 Probe::Busy => "busy".to_string(),
                 Probe::Unresponsive(process) => format!("unresponsive (pid {})", process.id()),

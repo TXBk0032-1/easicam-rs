@@ -16,9 +16,9 @@ use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
@@ -190,6 +190,29 @@ pub struct Listener {
     name: Vec<u16>,
     first: File,
     sd: SecurityDescriptor,
+    lifecycle: Lifecycle,
+}
+
+/// 由常驻主线程更新，让管道能在服务主循环之外报告启动和退出状态。
+#[derive(Clone, Default)]
+pub struct Lifecycle(Arc<Mutex<Option<Command>>>);
+
+impl Lifecycle {
+    pub fn starting(&self) {
+        *self.0.lock().unwrap() = Some(Command::Starting);
+    }
+
+    pub fn ready(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+
+    pub fn stopping(&self) {
+        *self.0.lock().unwrap() = Some(Command::Stopping);
+    }
+
+    fn ping_reply(&self) -> Option<Command> {
+        *self.0.lock().unwrap()
+    }
 }
 
 /// Create the first instance of `name`. Fails if another server already owns the name.
@@ -200,10 +223,19 @@ pub fn bind(name: &str) -> io::Result<Listener> {
     let name = wide(name);
     let sd = current_user_only()?;
     let first = create_instance(&name, true, &sd)?;
-    Ok(Listener { name, first, sd })
+    Ok(Listener {
+        name,
+        first,
+        sd,
+        lifecycle: Lifecycle::default(),
+    })
 }
 
 impl Listener {
+    pub fn lifecycle(&self) -> Lifecycle {
+        self.lifecycle.clone()
+    }
+
     /// Accept connections forever and forward commands to `tx`.
     ///
     /// If a new instance cannot be created (usually because every instance is busy),
@@ -232,7 +264,8 @@ impl Listener {
                 continue;
             }
             let tx = tx.clone();
-            thread::spawn(move || handle_connection(file, tx));
+            let lifecycle = self.lifecycle.clone();
+            thread::spawn(move || handle_connection(file, tx, &lifecycle));
         }
     }
 }
@@ -266,7 +299,7 @@ impl Drop for ThreadHandle {
 }
 
 /// Serve one client until it disconnects, sends a malformed frame or goes idle.
-fn handle_connection(mut file: File, tx: Sender<Request>) {
+fn handle_connection(mut file: File, tx: Sender<Request>, lifecycle: &Lifecycle) {
     let closing = Arc::new(AtomicBool::new(false));
     let (activity, idle) = channel();
     if let Some(me) = ThreadHandle::current() {
@@ -288,6 +321,14 @@ fn handle_connection(mut file: File, tx: Sender<Request>) {
         } else {
             IDLE_TIMEOUT
         });
+        if cmd == Command::Ping
+            && let Some(reply) = lifecycle.ping_reply()
+        {
+            if ipc::write_command(&mut file, reply).is_err() {
+                return;
+            }
+            continue;
+        }
         let (reply_tx, reply_rx) = channel();
         if tx
             .send(Request {

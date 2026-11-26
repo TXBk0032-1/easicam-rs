@@ -33,6 +33,10 @@ pub enum Command {
     /// Liveness probe; the resident process answers with [`Command::Pong`].
     Ping,
     Pong,
+    /// 窗口尚未初始化，服务端可以接收并排队命令。
+    Starting,
+    /// 常驻进程正在释放摄像头并收尾会话。
+    Stopping,
     /// Exit the resident process.
     Quit,
 }
@@ -47,6 +51,8 @@ impl Command {
             Command::Pong => 5,
             Command::Quit => 6,
             Command::ShowDebug => 7,
+            Command::Starting => 8,
+            Command::Stopping => 9,
         }
     }
 
@@ -59,6 +65,8 @@ impl Command {
             5 => Command::Pong,
             6 => Command::Quit,
             7 => Command::ShowDebug,
+            8 => Command::Starting,
+            9 => Command::Stopping,
             _ => return None,
         })
     }
@@ -156,13 +164,15 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    const ALL: [Command; 7] = [
+    const ALL: [Command; 9] = [
         Command::Show,
         Command::ShowDebug,
         Command::Hide,
         Command::Release,
         Command::Ping,
         Command::Pong,
+        Command::Starting,
+        Command::Stopping,
         Command::Quit,
     ];
 
