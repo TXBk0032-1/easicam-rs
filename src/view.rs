@@ -74,6 +74,7 @@ const WM_APP_VIDEO: u32 = WM_APP + 8;
 const UI_TIMER: usize = 1;
 const TOAST_TIMER: usize = 2;
 const PANEL_TIMER: usize = 3;
+const RENDER_RETRY: Duration = Duration::from_secs(2);
 /// Pen prediction (see `ink_predict`): 12 ms past the last sample, at most
 /// 12 DIP, and none once no sample has come for 12 ms (the pen stopped);
 /// while a guess shows, every frame is drawn to check. None either for a pen
@@ -658,7 +659,7 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
     model.multi_ink = settings.multi_touch_ink;
     let (w, h) = client_size(hwnd);
     model.resize(w as f32, h as f32);
-    let renderer = Renderer::Gdi;
+    let renderer = Renderer::Gdi { retry_at: None };
     let worker = Worker::spawn(store.clone(), ViewHandle(hwnd.0 as isize));
     UI.with(|c| {
         *c.borrow_mut() = Some(Ui {
@@ -1316,7 +1317,8 @@ impl Ui {
         let (w, h) = client_size(hwnd);
         self.model.resize(w as f32, h as f32);
         self.sync_model();
-        self.renderer = Renderer::Gdi; // Release GPU buffers and swap chain while idle.
+        // 窗口空闲时释放 GPU 缓冲和交换链。
+        self.renderer = Renderer::Gdi { retry_at: None };
         self.dirty = false;
         let _ = self.worker.tx.send(Job::Finish);
         unsafe {
@@ -1781,6 +1783,23 @@ impl Ui {
     fn tick(&mut self, hwnd: HWND) {
         if !self.visible {
             return;
+        }
+        if let Renderer::Gdi {
+            retry_at: Some(retry_at),
+        } = self.renderer
+            && Instant::now() >= retry_at
+            && !unsafe { IsIconic(hwnd) }.as_bool()
+        {
+            let (w, h) = client_size(hwnd);
+            if w != 0 && h != 0 {
+                self.renderer = Renderer::create(hwnd, &self.store);
+                if matches!(self.renderer, Renderer::D2d(_)) {
+                    crate::diagnostic!("renderer recovered: {}", self.renderer.name());
+                    self.invalidate(hwnd);
+                } else {
+                    self.renderer = Renderer::retrying();
+                }
+            }
         }
         // Modal Win32 dialogs can consume a posted completion while Ui is borrowed.
         self.work_results(hwnd);
@@ -2436,14 +2455,16 @@ impl Ui {
         self.refresh_hz = refresh_hz(hwnd);
         self.ensure_images();
         if let Renderer::D2d(r) = &mut self.renderer
-            && unsafe { r.resize() }.is_err()
+            && w != 0
+            && h != 0
+            && let Err(e) = unsafe { r.resize() }
         {
-            self.renderer = Renderer::Gdi;
-            self.renderer = Renderer::create(hwnd, &self.store);
+            crate::diagnostic!("render resize failed: {e}");
+            self.renderer = Renderer::retrying();
         }
         self.invalidate(hwnd);
     }
-    fn present(&mut self, hwnd: HWND, upload: bool) {
+    fn present(&mut self, upload: bool) {
         self.guessing = false;
         if !self.visible {
             return;
@@ -2455,10 +2476,6 @@ impl Ui {
             PREDICT_MAX * dip,
             PREDICT_SLOWEST * dip as f64,
         );
-        if !matches!(self.renderer, Renderer::D2d(_)) {
-            self.invalidate(hwnd);
-            return;
-        }
         let moving: Vec<u64> = self.touches.moving().collect();
         let erasers = self.touches.erasers();
         let outline = self.scan_outline();
@@ -2502,8 +2519,7 @@ impl Ui {
             )
         } {
             crate::diagnostic!("render failed: {e}");
-            self.renderer = Renderer::Gdi;
-            self.invalidate(hwnd);
+            self.renderer = Renderer::retrying();
         } else {
             self.guessing = !tips.is_empty();
             self.fresh.clear();
@@ -2546,12 +2562,15 @@ impl Ui {
     }
     fn paint(&mut self, hwnd: HWND, hdc: HDC) {
         self.place_play_button();
+        let upload = std::mem::take(&mut self.upload);
         if matches!(self.renderer, Renderer::D2d(_)) {
-            let upload = std::mem::take(&mut self.upload);
-            self.present(hwnd, upload);
-            return;
+            self.present(upload);
+            if matches!(self.renderer, Renderer::D2d(_)) {
+                return;
+            }
         }
         // GDI draws the pictures straight from their pixels.
+        self.frame_at = None;
         self.fresh.clear();
         let (w, h) = client_size(hwnd);
         unsafe {
@@ -2640,36 +2659,43 @@ fn dist(a: Point, b: Point) -> f32 {
     ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
 }
 enum Renderer {
-    /// Boxed: far bigger than the GDI fallback.
+    /// Direct2D 的状态比 GDI 大得多，放在堆上。
     D2d(Box<D2d>),
-    Gdi,
+    Gdi { retry_at: Option<Instant> },
 }
 impl Renderer {
+    fn retrying() -> Self {
+        Self::Gdi {
+            retry_at: Some(Instant::now() + RENDER_RETRY),
+        }
+    }
+
     fn create(hwnd: HWND, store: &Store) -> Self {
         let forced = std::env::var("EASICAM_RENDERER")
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if forced != "gdi" {
-            let drivers: &[(D3D_DRIVER_TYPE, &'static str)] = if forced == "warp" {
-                &[(D3D_DRIVER_TYPE_WARP, "d2d/warp")]
-            } else {
-                &[
-                    (D3D_DRIVER_TYPE_HARDWARE, "d2d/hardware"),
-                    (D3D_DRIVER_TYPE_WARP, "d2d/warp"),
-                ]
-            };
-            for &(driver, name) in drivers {
-                if let Ok(d) = unsafe { D2d::new(hwnd, driver, name, store) } {
-                    return Self::D2d(Box::new(d));
-                }
+        if forced == "gdi" {
+            return Self::Gdi { retry_at: None };
+        }
+        let drivers: &[(D3D_DRIVER_TYPE, &'static str)] = if forced == "warp" {
+            &[(D3D_DRIVER_TYPE_WARP, "d2d/warp")]
+        } else {
+            &[
+                (D3D_DRIVER_TYPE_HARDWARE, "d2d/hardware"),
+                (D3D_DRIVER_TYPE_WARP, "d2d/warp"),
+            ]
+        };
+        for &(driver, name) in drivers {
+            if let Ok(d) = unsafe { D2d::new(hwnd, driver, name, store) } {
+                return Self::D2d(Box::new(d));
             }
         }
-        Self::Gdi
+        Self::Gdi { retry_at: None }
     }
     fn name(&self) -> &'static str {
         match self {
             Self::D2d(d) => d.name,
-            Self::Gdi => "gdi",
+            Self::Gdi { .. } => "gdi",
         }
     }
 }
@@ -2959,6 +2985,10 @@ impl D2d {
             let fresh = match unsafe { self.upload_live(f, way, stale) } {
                 Ok(fresh) => fresh,
                 Err(e) if way == Upload::Texture => {
+                    if e.code() == D2DERR_RECREATE_TARGET {
+                        return Err(e);
+                    }
+                    unsafe { self.device.GetDeviceRemovedReason() }?;
                     crate::diagnostic!("live texture unavailable, copying frames instead: {e}");
                     self.upload_choice.refuse(way);
                     save_choice = true;
