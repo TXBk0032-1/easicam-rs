@@ -178,6 +178,8 @@ impl Metrics {
         m.icon = icon * s;
         m.label_h = label_h * s;
         m.label_size = label_size * s;
+        // 4K 档的图标和文字需要更宽的弹层。
+        m.popup_w *= (icon / Self::BASE.icon).max(1.0);
         m
     }
 }

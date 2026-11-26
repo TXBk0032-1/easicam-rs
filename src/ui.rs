@@ -1740,10 +1740,11 @@ impl Model {
             });
         }
 
+        let popup_item_h = m.popup_item_h.max(m.icon * 1.2);
         if self.menu_open
             && let Some(anchor) = menu_item
         {
-            let mh = MENU.len() as f32 * m.popup_item_h + 2.0 * m.panel_pad;
+            let mh = MENU.len() as f32 * popup_item_h + 2.0 * m.panel_pad;
             let rect = Rect::new(
                 anchor.x - m.panel_pad,
                 top - m.bottom_margin - mh,
@@ -1756,9 +1757,9 @@ impl Model {
                 .map(|(n, &(cmd, label, icon))| {
                     let r = Rect::new(
                         rect.x + m.panel_pad,
-                        rect.y + m.panel_pad + n as f32 * m.popup_item_h,
+                        rect.y + m.panel_pad + n as f32 * popup_item_h,
                         rect.w - 2.0 * m.panel_pad,
-                        m.popup_item_h,
+                        popup_item_h,
                     );
                     (cmd, label, icon, r)
                 })
@@ -1804,7 +1805,7 @@ impl Model {
                 .map(|(_, rect)| *rect)
             {
                 let rows = self.popup_commands(popup);
-                let mh = rows.len() as f32 * m.popup_item_h + 2.0 * m.panel_pad;
+                let mh = rows.len() as f32 * popup_item_h + 2.0 * m.panel_pad;
                 let rect = Rect::new(
                     anchor.x - m.panel_pad,
                     top - m.bottom_margin - mh,
@@ -1817,9 +1818,9 @@ impl Model {
                     .map(|(n, (cmd, label, icon))| {
                         let r = Rect::new(
                             rect.x + m.panel_pad,
-                            rect.y + m.panel_pad + n as f32 * m.popup_item_h,
+                            rect.y + m.panel_pad + n as f32 * popup_item_h,
                             rect.w - 2.0 * m.panel_pad,
-                            m.popup_item_h,
+                            popup_item_h,
                         );
                         (cmd, label, icon, r)
                     })
@@ -3666,6 +3667,31 @@ mod tests {
         let focus = form_control(&m, Hit::Popup(Command::FocusAuto));
         // Disabled without an open camera; a checked plain choice stays inert.
         assert_eq!(click(&mut m, centre(focus)), None);
+    }
+
+    #[test]
+    fn four_k_menu_and_eraser_fit_their_labels() {
+        for (w, h, dpi) in [(3840, 2160, 96), (4800, 2700, 144)] {
+            let mut m = Model::new(Metrics::for_window(dpi, w));
+            m.resize(w as f32, h as f32);
+            click_item(&mut m, "menu");
+            let (_, menu) = m.layout().menu.unwrap();
+            click_item(&mut m, "menu");
+            click_item(&mut m, "eraser");
+            click_item(&mut m, "eraser");
+            let (_, eraser) = m.layout().popup.unwrap();
+            for (cmd, label, icon, r) in menu.into_iter().chain(eraser) {
+                let mut rec = Recorder::default();
+                m.row(&mut rec, Hit::Popup(cmd), r, icon, label, false);
+                let points = &rec.points[rec.points.len() - 2..];
+                let text_width = points[1].0 - points[0].0;
+                assert!(
+                    text_width >= m.metrics.label_size * 1.15 * label.chars().count() as f32,
+                    "{label} at {w} / {dpi}"
+                );
+                assert!(r.h >= m.metrics.icon);
+            }
+        }
     }
 
     #[test]
