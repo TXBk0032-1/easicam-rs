@@ -55,7 +55,7 @@ impl Ui {
         };
         self.frozen = false;
         self.fit_live();
-        self.touches = Touches::default();
+        self.touches.cancel(&mut self.session);
         if self.scan_worker.is_none() {
             let target = self.handle;
             self.scan_worker = Some(ScanWorker::spawn(move || target.post(WM_APP_SCAN)));
