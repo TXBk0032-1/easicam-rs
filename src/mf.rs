@@ -391,17 +391,17 @@ impl Camera {
     pub fn set_picture_mode(&self, mode: PictureMode) -> Result<()> {
         device_control::picture_mode(&self.source.media, self.pid, mode)?;
         if matches!(mode, PictureMode::Dynamic) && !self.light.is_on() {
-            self.set_light(true)?;
+            self.set_light(device_control::DEFAULT_LIGHT_LEVEL)?;
         }
         Ok(())
     }
 
     pub fn toggle_light(&self) -> Result<()> {
-        self.set_light(!self.light.is_on())
+        self.set_light(self.light.next_level(self.pid))
     }
 
-    fn set_light(&self, on: bool) -> Result<()> {
-        let level = device_control::light_level(self.pid, self.light.level());
+    fn set_light(&self, level: u8) -> Result<()> {
+        let on = level != 0;
         device_control::set_light(&self.link, self.pid, on, level)?;
         self.light.update(on, on.then_some(level));
         Ok(())

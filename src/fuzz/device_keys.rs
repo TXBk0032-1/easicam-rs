@@ -1,12 +1,10 @@
-//! Fuzz tests for the SC06 HID reports: any bytes the device (or a broken
-//! cable) delivers decode safely, and the lamp state stays sensible.
+//! 模糊测试覆盖任意 HID 报文字节及灯光档位。
 
 use super::*;
-use crate::device_control::{LightState, light_command, light_level, output_report};
+use crate::device_control::{LightState, light_command, output_report};
 use crate::test_rng::{Rng, iterations, seeds};
 
-/// Reports of every length, with the Seewo prefix or near it: decoding
-/// never panics, and keys and notices need the prefix.
+/// 解析不同长度和前缀的报文，验证按键和通知前缀。
 #[test]
 fn any_report_decodes_safely() {
     for seed in seeds(iterations(50000)) {
@@ -32,8 +30,7 @@ fn any_report_decodes_safely() {
     }
 }
 
-/// Whatever the device reports, the level used to switch the lamp on is
-/// one the firmware takes, and switching it off sends no level.
+/// 任意状态下生成的下一档位均为有效的固件值。
 #[test]
 fn lamp_level_is_always_one_the_firmware_takes() {
     let light = LightState::default();
@@ -45,16 +42,19 @@ fn lamp_level_is_always_one_the_firmware_takes() {
         if rng.chance(0.05) {
             light.reset();
         }
-        let pid = *rng.pick(&[0x0F51, 0x0F8D, 0x0F6F, 0x0F81, 0x0520]);
-        let l = light_level(pid, light.level());
-        assert!(matches!(l, 25 | 50 | 70), "seed {seed}: level {l}");
-        assert_eq!(light_command(false, l)[8], 0);
-        assert_eq!(light_command(true, l)[8], l);
+        let pid = *rng.pick(&[0x0F51, 0x0F8D]);
+        let level = light.next_level(pid);
+        assert!(
+            matches!(level, 0 | 25 | 50 | 70),
+            "seed {seed}: level {level}"
+        );
+        let command = light_command(level != 0, level);
+        assert_eq!(command[8], level);
         let len = rng.below(80);
-        match output_report(&light_command(true, l), len) {
+        match output_report(&command, len) {
             Some(report) => {
                 assert_eq!(report.len(), len);
-                assert_eq!(&report[..9], &light_command(true, l));
+                assert_eq!(&report[..9], &command);
                 assert!(report[9..].iter().all(|&b| b == 0));
             }
             None => assert!(len < 9, "seed {seed}: {len}"),

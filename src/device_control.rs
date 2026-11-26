@@ -2,7 +2,7 @@
 //! lamp commands sent through the camera's vendor HID collection.
 
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_Device_IDW, CM_Get_Parent, CR_SUCCESS, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO,
     SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
@@ -224,12 +224,12 @@ pub const GET_MCU_VERSION: [u8; 4] = [0xAA, 0xBB, 0xCC, 0x06];
 /// CommonCommandSet.HeartbeatResponse, the reply to each 04/01 heartbeat.
 pub const HEARTBEAT_RESPONSE: [u8; 5] = [0xAA, 0xBB, 0xCC, 0x04, 0x00];
 
-/// Lamp brightness 4419 sends when no level was chosen.
-const DEFAULT_LIGHT_LEVEL: u8 = 50;
-/// PIDs on which 4419 uses the 25/50/70 lamp levels (0x0F8D is the cost-reduced SC06).
-const LEVELED_LIGHT_PIDS: [u16; 3] = [0x0F6F, 0x0F81, 0x0F8D];
+/// 4419 未指定灯光档位时使用的亮度。
+pub(crate) const DEFAULT_LIGHT_LEVEL: u8 = 50;
+const THREE_LEVEL_LIGHT_PID: u16 = 0x0F8D;
+const LIGHT_ON: u16 = 1 << 8;
 
-/// CommonCommandSet.SetLedLightOn plus a level byte, or SetLedLightOff.
+/// CommonCommandSet 的开灯报文附带亮度字节，关灯报文使用零。
 pub fn light_command(turn_on: bool, level: u8) -> [u8; 9] {
     if turn_on {
         [0xAA, 0xBB, 0xCC, 0x02, 0x02, 0x02, 0x00, 0x01, level]
@@ -238,53 +238,60 @@ pub fn light_command(turn_on: bool, level: u8) -> [u8; 9] {
     }
 }
 
-/// Level byte for turning the lamp on. Keeps the level the device last reported
-/// on the leveled PIDs, as 4419 does through LedLevel; otherwise 50.
-pub fn light_level(pid: u16, reported: u8) -> u8 {
-    if LEVELED_LIGHT_PIDS.contains(&pid) && matches!(reported, 25 | 50 | 70) {
-        reported
-    } else {
-        DEFAULT_LIGHT_LEVEL
-    }
-}
-
-/// Lamp state shared by the capture thread, which sends lamp commands, and the HID
-/// reader, which applies the device's state reports and change notifications
-/// (including the physical lamp key).
+/// 采集线程与 HID 会话共享灯光状态，开关与亮度作为一个快照更新。
 #[derive(Debug, Default)]
 pub struct LightState {
-    on: AtomicBool,
-    level: AtomicU8,
+    state: AtomicU16,
 }
 
 impl LightState {
     pub fn is_on(&self) -> bool {
-        self.on.load(Ordering::Acquire)
+        self.state.load(Ordering::Acquire) & LIGHT_ON != 0
     }
 
     pub fn level(&self) -> u8 {
-        self.level.load(Ordering::Acquire)
+        self.state.load(Ordering::Acquire) as u8
     }
 
-    /// Record a state the device confirmed or that a command just set.
-    /// `level` is ignored when it is `None` or 0 (the device sends 0 when it has
-    /// no level to report).
+    /// 记录设备上报或刚发送的灯光状态。主动通知只更新开关。
     pub fn update(&self, on: bool, level: Option<u8>) {
-        if let Some(level) = level.filter(|&l| l != 0) {
-            self.level.store(level, Ordering::Release);
-        }
-        self.on.store(on, Ordering::Release);
+        let flag = if on { LIGHT_ON } else { 0 };
+        // 4419 将上报的 25、50 和其余值分别视为第一、第二和第三档。
+        let level = level.map(|level| match level {
+            25 | 50 => level,
+            _ => 70,
+        });
+        self.state
+            .update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                flag | u16::from(level.unwrap_or(state as u8))
+            });
     }
 
-    /// Forget everything at the start of a new HID session.
+    /// 普通款开关切换，三档款按 25、50、70 的顺序循环。零表示关灯。
+    pub fn next_level(&self, pid: u16) -> u8 {
+        let state = self.state.load(Ordering::Acquire);
+        let on = state & LIGHT_ON != 0;
+        if pid == THREE_LEVEL_LIGHT_PID {
+            match (on, state as u8) {
+                (false, _) | (true, 0) => 25,
+                (true, 25) => 50,
+                (true, 50) => 70,
+                (true, _) => 0,
+            }
+        } else if on {
+            0
+        } else {
+            DEFAULT_LIGHT_LEVEL
+        }
+    }
+
+    /// HID 连接中断后清除上一轮状态。
     pub fn reset(&self) {
-        self.level.store(0, Ordering::Release);
-        self.on.store(false, Ordering::Release);
+        self.state.store(0, Ordering::Release);
     }
 }
 
-/// Switch the document camera lamp through the HID collection associated with the
-/// exact Media Foundation camera interface.
+/// 通过当前 Media Foundation 摄像头对应的 HID 接口控制灯光。
 pub fn set_light(video_link: &str, pid: u16, turn_on: bool, level: u8) -> Result<()> {
     send_hid_command(video_link, pid, &light_command(turn_on, level))
 }
@@ -578,23 +585,29 @@ mod tests {
     }
 
     #[test]
-    fn light_level_keeps_reported_level_only_on_leveled_models() {
-        assert_eq!(light_level(0x0F8D, 25), 25);
-        assert_eq!(light_level(0x0F8D, 70), 70);
-        assert_eq!(light_level(0x0F8D, 0), 50);
-        assert_eq!(light_level(0x0F8D, 33), 50);
-        assert_eq!(light_level(0x0F51, 25), 50);
+    fn three_level_lamp_cycles_and_ordinary_lamp_toggles() {
+        let state = LightState::default();
+        for expected in [25, 50, 70, 0, 25] {
+            let level = state.next_level(0x0F8D);
+            assert_eq!(level, expected);
+            state.update(level != 0, (level != 0).then_some(level));
+        }
+        assert_eq!(state.next_level(0x0F51), 0);
+        state.update(false, None);
+        assert_eq!(state.next_level(0x0F51), 50);
     }
 
     #[test]
     fn light_state_ignores_missing_levels_and_resets() {
         let state = LightState::default();
         assert!(!state.is_on());
-        state.update(true, Some(70));
-        state.update(true, Some(0));
+        state.update(true, Some(25));
         state.update(true, None);
         assert!(state.is_on());
+        assert_eq!(state.level(), 25);
+        state.update(true, Some(33));
         assert_eq!(state.level(), 70);
+        assert_eq!(state.next_level(0x0F8D), 0);
         state.reset();
         assert!(!state.is_on());
         assert_eq!(state.level(), 0);
