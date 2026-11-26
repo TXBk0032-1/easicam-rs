@@ -68,28 +68,13 @@ fn hung_main_loop_is_detected_within_timeout() {
     let elapsed = started.elapsed();
 
     match probe {
-        Probe::Unresponsive { pid } => {
+        Probe::Unresponsive(process) => {
             // The server runs in this test process, so the pid must be ours.
-            assert_eq!(pid, Some(std::process::id()));
+            assert_eq!(process.id(), std::process::id());
         }
         other => panic!("expected Unresponsive, got {other:?}"),
     }
     assert!(elapsed < Duration::from_secs(1), "probe took {elapsed:?}");
-}
-
-#[test]
-fn kill_process_terminates_and_waits() {
-    use easicam::watchdog::kill_process;
-    use std::process::Command as Proc;
-
-    let mut child = Proc::new("ping")
-        .args(["-n", "60", "127.0.0.1"])
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    kill_process(child.id()).unwrap();
-    // kill_process waits for exit, so the child must already be gone.
-    assert!(child.try_wait().unwrap().is_some());
 }
 
 #[test]

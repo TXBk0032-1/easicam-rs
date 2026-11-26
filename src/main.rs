@@ -102,9 +102,9 @@ mod win {
                 io::ErrorKind::TimedOut,
                 "resident process is busy (every pipe instance is taken)",
             )),
-            Probe::Unresponsive { pid } => Err(io::Error::new(
+            Probe::Unresponsive(process) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("resident process is not responding (pid {pid:?})"),
+                format!("resident process is not responding (pid {})", process.id()),
             )),
         }
     }
@@ -124,7 +124,7 @@ mod win {
                 Probe::Alive(_) => "alive".to_string(),
                 Probe::NoServer => "not running".to_string(),
                 Probe::Busy => "busy".to_string(),
-                Probe::Unresponsive { pid } => format!("unresponsive (pid {pid:?})"),
+                Probe::Unresponsive(process) => format!("unresponsive (pid {})", process.id()),
             }),
             Some("release") => send_to_resident(Command::Release)
                 .map(|sent| if sent { "released" } else { "not running" }.to_string()),

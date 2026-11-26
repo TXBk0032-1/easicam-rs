@@ -15,7 +15,7 @@ use crate::ipc::{self, Command, Request};
 use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{FromRawHandle, IntoRawHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -93,23 +93,31 @@ impl Drop for SecurityDescriptor {
     }
 }
 
-/// String SID of the user running this process.
-fn current_user_sid() -> io::Result<String> {
-    // SAFETY: plain Win32 calls; the token handle and SID string are freed on every path.
+pub(crate) fn current_user_sid() -> io::Result<String> {
+    // SAFETY: GetCurrentProcess 返回当前进程的伪句柄。
+    process_user_sid(unsafe { GetCurrentProcess() })
+}
+
+/// 读取有效进程句柄对应的用户 SID。
+pub(crate) fn process_user_sid(process: HANDLE) -> io::Result<String> {
+    // SAFETY: 调用方在查询期间持有进程句柄。令牌和 SID 字符串在退出时释放。
     unsafe {
         let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
             return Err(io::Error::last_os_error());
         }
+        let token = OwnedHandle::from_raw_handle(token);
+        let token = token.as_raw_handle();
         let mut len = 0u32;
         GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
-        // u64 storage keeps the TOKEN_USER suitably aligned.
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // u64 缓冲区满足 TOKEN_USER 的对齐要求。
         let mut buf = vec![0u64; (len as usize).div_ceil(8)];
         let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len);
-        let err = io::Error::last_os_error();
-        CloseHandle(token);
         if ok == 0 {
-            return Err(err);
+            return Err(io::Error::last_os_error());
         }
         let user = &*(buf.as_ptr() as *const TOKEN_USER);
 

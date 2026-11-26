@@ -196,7 +196,7 @@ fn a_hung_window_thread_leaves_the_ping_unanswered() {
     handling.store(false, Ordering::SeqCst);
     let probe = probe_on(&name, PING_TIMEOUT).unwrap();
     assert!(
-        matches!(probe, Probe::Unresponsive { pid: Some(pid) } if pid == std::process::id()),
+        matches!(&probe, Probe::Unresponsive(process) if process.id() == std::process::id()),
         "while the window hangs: {probe:?}"
     );
     handling.store(true, Ordering::SeqCst);

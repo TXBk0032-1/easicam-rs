@@ -5,21 +5,24 @@
 //! started again. The restart costs one cold start, and there is no separate daemon.
 
 use crate::ipc::{self, Command};
-use crate::pipe::{pipe_name, wide};
+use crate::pipe::{current_user_sid, pipe_name, process_user_sid, wide};
 use std::fs::File;
 use std::io;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::mpsc::channel;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, GetLastError,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE,
+    GetLastError, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+};
 use windows_sys::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    TerminateProcess, WaitForSingleObject,
 };
 
 /// Default ping timeout from the design doc (200 ms).
@@ -34,19 +37,94 @@ pub enum Probe {
     NoServer,
     /// The resident process answered the ping. The connection is kept for the next command.
     Alive(File),
-    /// A server exists but did not answer in time. `pid` is the server's process id,
-    /// if it could be read from the pipe.
-    Unresponsive { pid: Option<u32> },
+    /// 已核验服务端的身份，但它未能及时响应。
+    Unresponsive(ServerProcess),
     /// A server exists but every instance is taken, so there is no free one to
     /// connect to in time. Not hung: its idle clients time out, and an instance frees up.
     Busy,
 }
 
-/// Connect to the pipe on `name`, ping it, and report the result.
-///
-/// Waiting for a free instance and waiting for the pong each get `timeout`, so a slow
-/// connect never eats into the ping budget.
-pub fn probe_on(name: &str, timeout: Duration) -> io::Result<Probe> {
+#[derive(Debug)]
+pub struct ServerProcess {
+    id: u32,
+    handle: OwnedHandle,
+}
+
+impl ServerProcess {
+    fn from_pipe(file: &File) -> io::Result<Self> {
+        let mut id = 0;
+        // SAFETY: file 持有有效的管道句柄，id 是有效的输出参数。
+        if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut id) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let handle = open_process(id, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE)?;
+        if process_user_sid(handle.as_raw_handle())? != current_user_sid()? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "resident pipe server belongs to another user",
+            ));
+        }
+        Ok(Self { id, handle })
+    }
+
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    fn wait(&self, timeout: Duration) -> io::Result<bool> {
+        wait_for_exit(&self.handle, timeout)
+    }
+
+    fn terminate(&self) -> io::Result<()> {
+        let handle = open_process(self.id, PROCESS_TERMINATE);
+        // 只有原进程仍在运行时才使用新句柄，防止 PID 重用时终止另一个进程。
+        if self.wait(Duration::ZERO)? {
+            return Ok(());
+        }
+        let handle = handle?;
+        // SAFETY: handle 是已核验服务端进程的终止句柄。
+        if unsafe { TerminateProcess(handle.as_raw_handle(), 1) } == 0 {
+            let error = io::Error::last_os_error();
+            if !self.wait(Duration::ZERO)? {
+                return Err(error);
+            }
+        }
+        if !self.wait(Duration::from_millis(u64::from(EXIT_WAIT_MS)))? {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "killed process did not exit",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn open_process(id: u32, access: u32) -> io::Result<OwnedHandle> {
+    // SAFETY: 返回空指针表示失败，其他返回值是调用方拥有的新句柄。
+    let handle = unsafe { OpenProcess(access, 0, id) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+fn wait_for_exit(handle: &OwnedHandle, timeout: Duration) -> io::Result<bool> {
+    let timeout_ms = timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+    // SAFETY: handle 是调用方持有且具有 SYNCHRONIZE 权限的进程句柄。
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), timeout_ms) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+enum Connection {
+    NoServer,
+    Busy,
+    Connected(File, ServerProcess),
+}
+
+fn connect(name: &str, timeout: Duration) -> io::Result<Connection> {
     let wname = wide(name);
     let connect_deadline = Instant::now() + timeout;
 
@@ -59,7 +137,7 @@ pub fn probe_on(name: &str, timeout: Duration) -> io::Result<Probe> {
                 0,
                 std::ptr::null(),
                 OPEN_EXISTING,
-                0,
+                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                 std::ptr::null_mut(),
             )
         };
@@ -68,7 +146,13 @@ pub fn probe_on(name: &str, timeout: Duration) -> io::Result<Probe> {
         }
         // SAFETY: GetLastError has no preconditions.
         match unsafe { GetLastError() } {
-            ERROR_FILE_NOT_FOUND => return Ok(Probe::NoServer),
+            ERROR_FILE_NOT_FOUND => return Ok(Connection::NoServer),
+            ERROR_ACCESS_DENIED => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "access denied to the resident control pipe",
+                ));
+            }
             ERROR_PIPE_BUSY => {
                 let left = connect_deadline.saturating_duration_since(Instant::now());
                 // 0 would mean "the server's default timeout", so wait at least 1 ms.
@@ -76,22 +160,26 @@ pub fn probe_on(name: &str, timeout: Duration) -> io::Result<Probe> {
                 // SAFETY: `wname` is NUL-terminated.
                 let waited = unsafe { WaitNamedPipeW(wname.as_ptr(), left_ms) };
                 if waited == 0 || Instant::now() >= connect_deadline {
-                    return Ok(Probe::Busy);
+                    return Ok(Connection::Busy);
                 }
             }
             _ => return Err(io::Error::last_os_error()),
         }
     };
 
-    let mut server_pid = 0u32;
-    // SAFETY: `handle` is a valid pipe handle and `server_pid` is a valid out-pointer.
-    let pid = match unsafe { GetNamedPipeServerProcessId(handle, &mut server_pid) } {
-        0 => None,
-        _ => Some(server_pid),
-    };
-
     // SAFETY: `handle` was just created by CreateFileW and nothing else owns it.
     let file = unsafe { File::from_raw_handle(handle as _) };
+    let process = ServerProcess::from_pipe(&file)?;
+    Ok(Connection::Connected(file, process))
+}
+
+/// 连接已核验的服务端并探测状态。连接与 Ping 各有独立的超时预算。
+pub fn probe_on(name: &str, timeout: Duration) -> io::Result<Probe> {
+    let (file, process) = match connect(name, timeout)? {
+        Connection::NoServer => return Ok(Probe::NoServer),
+        Connection::Busy => return Ok(Probe::Busy),
+        Connection::Connected(file, process) => (file, process),
+    };
     let (tx, rx) = channel();
     let mut ping_file = file.try_clone()?;
     // The ping runs on its own thread so a hung server cannot block the caller past
@@ -104,40 +192,13 @@ pub fn probe_on(name: &str, timeout: Duration) -> io::Result<Probe> {
 
     match rx.recv_timeout(timeout) {
         Ok(Ok(Some(Ok(Command::Pong)))) => Ok(Probe::Alive(file)),
-        _ => Ok(Probe::Unresponsive { pid }),
+        _ => Ok(Probe::Unresponsive(process)),
     }
 }
 
 /// Probe the production pipe name for this session.
 pub fn probe(timeout: Duration) -> io::Result<Probe> {
     probe_on(&pipe_name()?, timeout)
-}
-
-/// Terminate `pid` and wait until it has exited, so its pipe instances are gone before
-/// a new resident process creates the same name.
-pub fn kill_process(pid: u32) -> io::Result<()> {
-    // SAFETY: plain Win32 calls; the handle is closed on every path below.
-    unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
-        if h.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let killed = TerminateProcess(h, 1);
-        if killed == 0 {
-            let err = io::Error::last_os_error();
-            CloseHandle(h);
-            return Err(err);
-        }
-        let waited = WaitForSingleObject(h, EXIT_WAIT_MS);
-        CloseHandle(h);
-        if waited != WAIT_OBJECT_0 {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "killed process did not exit",
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// What the launcher did, for the caller to log.
@@ -189,10 +250,8 @@ pub fn launch_on(
             show_when_ready(name, timeout, show)?;
             Ok(Outcome::Shown)
         }
-        Probe::Unresponsive { pid } => {
-            if let Some(pid) = pid {
-                kill_process(pid)?;
-            }
+        Probe::Unresponsive(process) => {
+            process.terminate()?;
             spawn()?;
             show_when_ready(name, timeout, show)?;
             Ok(Outcome::Restarted)
@@ -206,9 +265,7 @@ fn show_when_ready(name: &str, timeout: Duration, show: Command) -> io::Result<(
     loop {
         match probe_on(name, timeout)? {
             Probe::Alive(mut file) => return ipc::write_command(&mut file, show),
-            Probe::NoServer | Probe::Busy | Probe::Unresponsive { .. }
-                if Instant::now() < deadline =>
-            {
+            Probe::NoServer | Probe::Busy | Probe::Unresponsive(_) if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(50));
             }
             _ => {
@@ -218,5 +275,25 @@ fn show_when_ready(name: &str, timeout: Duration, show: Command) -> io::Result<(
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminate_waits_for_the_process_handle() {
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let process = ServerProcess {
+            id: child.id(),
+            handle: open_process(child.id(), PROCESS_SYNCHRONIZE).unwrap(),
+        };
+        process.terminate().unwrap();
+        assert!(child.try_wait().unwrap().is_some());
     }
 }
