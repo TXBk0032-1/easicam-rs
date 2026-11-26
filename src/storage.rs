@@ -19,6 +19,7 @@ const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 /// boards its undo steps keep, can pass the state files' limit by far.
 const MAX_RECOVERY_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: u64 = 100_000_000;
+const MAX_CLOCK_GAP_DAYS: i64 = 7;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -113,6 +114,18 @@ struct ManagedPhoto {
     // 扫描只按目录和文件名推断归属，自动清理须跳过这类条目。
     #[serde(default)]
     inferred: bool,
+    // 校正保留期的起算日，侧栏仍显示原来的拍摄时间。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retention_start: Option<String>,
+}
+
+impl ManagedPhoto {
+    fn retention_start(&self) -> NaiveDate {
+        self.retention_start
+            .as_deref()
+            .and_then(parse_day)
+            .unwrap_or_else(|| self.created.date_naive())
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -121,6 +134,8 @@ struct Registry {
     last_cleanup_day: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rebuild_pending: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_observed_day: Option<String>,
 }
 
 struct StoreState {
@@ -527,6 +542,9 @@ impl Store {
         let today = Local::now().date_naive();
         let today_key = today.format("%Y-%m-%d").to_string();
         let rebuilt = rebuild_pending(&mut registry);
+        if observe_clock(&mut registry, retention_days, today) {
+            return self.publish_registry(registry, false);
+        }
         if registry.last_cleanup_day.as_deref() == Some(today_key.as_str()) {
             if rebuilt {
                 self.publish_registry(registry, false)?;
@@ -586,7 +604,12 @@ impl Store {
             })?
             .to_owned();
         let _writer = self.writers.registry.lock().map_err(lock_error)?;
-        let mut registry = self.state.lock().map_err(lock_error)?.registry.clone();
+        let (mut registry, retention_days) = {
+            let state = self.state.lock().map_err(lock_error)?;
+            (state.registry.clone(), state.settings.retention_days)
+        };
+        let today = Local::now().date_naive();
+        observe_clock(&mut registry, retention_days, today);
         registry.photos.push(ManagedPhoto {
             id: photo.id,
             photo_root: photo_root.to_owned(),
@@ -596,6 +619,7 @@ impl Store {
             height: photo.height,
             duration_ms: photo.duration_ms,
             inferred: false,
+            retention_start: (photo.created.date_naive() != today).then(|| today.to_string()),
         });
         if let Err(err) = self.publish_registry(registry, false) {
             let _ = fs::remove_file(path);
@@ -907,6 +931,7 @@ fn scan_photos(photo_root: &Path) -> io::Result<Vec<ManagedPhoto>> {
                 // The duration of a video is not recorded in the directory scan.
                 duration_ms: None,
                 inferred: true,
+                retention_start: None,
             });
         }
     }
@@ -955,6 +980,55 @@ fn is_plain_dir(entry: &fs::DirEntry) -> io::Result<bool> {
     Ok(true)
 }
 
+/// 系统日期向后拨或跨多天向前跳时，保护此前尚未过期的照片。
+fn observe_clock(registry: &mut Registry, retention: Option<u32>, today: NaiveDate) -> bool {
+    let previous_day = registry
+        .last_observed_day
+        .as_deref()
+        .and_then(parse_day)
+        .or_else(|| {
+            // 旧版登记表没有时钟观测字段。清理日期和真实登记的照片可作为初始观测。
+            let cleanup = registry.last_cleanup_day.as_deref().and_then(parse_day);
+            cleanup
+                .into_iter()
+                .chain(
+                    registry
+                        .photos
+                        .iter()
+                        .filter(|photo| !photo.inferred)
+                        .map(ManagedPhoto::retention_start),
+                )
+                .max()
+        });
+    registry.last_observed_day = Some(today.to_string());
+    let Some(previous_day) = previous_day else {
+        return false;
+    };
+    let elapsed = today.signed_duration_since(previous_day).num_days();
+    let tolerated_gap = retention.map_or(MAX_CLOCK_GAP_DAYS, |days| {
+        MAX_CLOCK_GAP_DAYS.min(i64::from(days).max(1))
+    });
+    if (0..=tolerated_gap).contains(&elapsed) {
+        return false;
+    }
+    // 以跳变前的日期判断哪些照片仍在保留期，给这些照片重新计时。
+    let days = retention.unwrap_or(u32::MAX) as i64;
+    for photo in registry.photos.iter_mut().filter(|photo| !photo.inferred) {
+        let age = previous_day
+            .signed_duration_since(photo.retention_start())
+            .num_days();
+        if age <= days {
+            photo.retention_start = Some(today.to_string());
+        }
+    }
+    registry.last_cleanup_day = Some(today.format("%Y-%m-%d").to_string());
+    true
+}
+
+fn parse_day(day: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()
+}
+
 fn cleanup_expired(
     registry: &mut Registry,
     retention: Option<u32>,
@@ -972,7 +1046,7 @@ fn cleanup_expired(
     let mut failures = 0;
     let mut first_error = None;
     registry.photos.retain(|entry| {
-        if entry.inferred || entry.created.date_naive() >= cutoff {
+        if entry.inferred || entry.retention_start() >= cutoff {
             return true;
         }
         let removed = match validated_managed_path(&entry.photo_root, &entry.relative_path) {
@@ -1422,6 +1496,9 @@ mod tests {
                 )
                 .unwrap();
         }
+        for entry in &mut store.state.lock().unwrap().registry.photos {
+            entry.retention_start = None;
+        }
         let first = OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ)
@@ -1642,6 +1719,7 @@ mod tests {
             height: 480,
             duration_ms: Some(5_000),
             inferred: false,
+            retention_start: None,
         });
         cleanup_expired(&mut registry, Some(180), Local::now().date_naive()).unwrap();
         assert!(!old_path.exists());
@@ -1673,10 +1751,58 @@ mod tests {
             height: 1,
             duration_ms: None,
             inferred: false,
+            retention_start: None,
         });
         cleanup_expired(&mut registry, Some(180), Local::now().date_naive()).unwrap();
         assert!(!old_path.exists());
         assert!(unrelated.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn retention_restarts_for_recent_photos_after_large_clock_changes() {
+        let (store, root) = temp_store();
+        let photo_root = store.settings().photo_dir;
+        let now = Local::now();
+        let days = chrono::TimeDelta::days;
+        let created = now - days(400);
+        let relative_path = PathBuf::from(created.format("%Y-%m-%d").to_string()).join("1.jpg");
+        let path = photo_root.join(&relative_path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"managed").unwrap();
+        let mut registry = Registry {
+            photos: vec![ManagedPhoto {
+                id: 1,
+                photo_root,
+                relative_path,
+                created,
+                width: 1,
+                height: 1,
+                duration_ms: None,
+                inferred: false,
+                retention_start: None,
+            }],
+            last_cleanup_day: Some(now.format("%Y-%m-%d").to_string()),
+            ..Registry::default()
+        };
+        let before_reset = now.date_naive();
+        let reset = created.date_naive();
+        let corrected = before_reset + days(1);
+        assert!(observe_clock(&mut registry, Some(180), reset));
+        assert!(observe_clock(&mut registry, Some(180), corrected));
+        assert_eq!(registry.photos[0].retention_start(), corrected);
+        assert_eq!(registry.photos[0].created, created);
+        let tomorrow = corrected + days(1);
+        assert!(!observe_clock(&mut registry, Some(180), tomorrow));
+        cleanup_expired(&mut registry, Some(180), tomorrow).unwrap();
+        assert!(path.exists());
+        assert!(observe_clock(
+            &mut registry,
+            Some(180),
+            tomorrow + days(365)
+        ));
+        cleanup_expired(&mut registry, Some(180), tomorrow + days(366)).unwrap();
+        assert!(path.exists());
         let _ = fs::remove_dir_all(root);
     }
 }

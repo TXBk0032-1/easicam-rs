@@ -549,6 +549,7 @@ fn a_junction_below_the_photo_folder_is_never_followed() {
         height: 1,
         duration_ms: None,
         inferred: false,
+        retention_start: None,
     };
     store.state.lock().unwrap().registry.photos.push(entry);
     let deleted = store.delete_photo(7);
