@@ -141,6 +141,7 @@ impl LivePlatform {
                     selection: CameraSelection::new(settings.device_link),
                     resolution: settings.resolution,
                     prefer_high_frame_rate: settings.prefer_high_frame_rate,
+                    picture_mode: None,
                 }
                 .run(cmds)
             })?;
@@ -319,6 +320,7 @@ struct Capture {
     selection: CameraSelection,
     resolution: Option<(u32, u32)>,
     prefer_high_frame_rate: bool,
+    picture_mode: Option<PictureMode>,
 }
 
 impl Capture {
@@ -479,19 +481,23 @@ impl Capture {
             });
             return false;
         };
-        let cam =
-            match Camera::open(&dev, self.resolution, self.prefer_high_frame_rate).and_then(|cam| {
-                // 打开后保持常驻，收到 StartStream 再出流。
-                cam.pause()?;
-                Ok(cam.with_light_state(self.shared.light.clone()))
-            }) {
-                Ok(cam) => cam,
-                Err(e) => {
-                    crate::diagnostic!("open {} failed: {e}", dev.name);
-                    self.update_status(format!("无法打开 {}，请检查设备是否被占用：{e}", dev.name));
-                    return false;
-                }
-            };
+        let opened = if is_dynamic(self.picture_mode) {
+            Camera::open_dynamic(&dev)
+        } else {
+            Camera::open(&dev, self.resolution, self.prefer_high_frame_rate)
+        };
+        let cam = match opened.and_then(|cam| {
+            // 打开后保持常驻，收到 StartStream 再出流。
+            cam.pause()?;
+            Ok(cam.with_light_state(self.shared.light.clone()))
+        }) {
+            Ok(cam) => cam,
+            Err(e) => {
+                crate::diagnostic!("open {} failed: {e}", dev.name);
+                self.update_status(format!("无法打开 {}，请检查设备是否被占用：{e}", dev.name));
+                return false;
+            }
+        };
         crate::diagnostic!(
             "opened {} ({}): native {:?} {}x{} @ {}/{}, output {}x{}",
             dev.name,
@@ -519,6 +525,9 @@ impl Capture {
         *self.shared.link.lock().unwrap() = Some((dev.link.clone(), epoch));
         self.epoch = epoch;
         self.cam = Some(cam);
+        if let Some(mode) = self.picture_mode {
+            self.apply_picture_mode(mode);
+        }
         self.view.post(WM_APP_DEVICE);
         self.send(Event::DeviceReady(epoch));
         true
@@ -589,14 +598,17 @@ impl Capture {
         match command {
             DeviceCommand::SelectCamera(link) => {
                 self.selection.select(link);
+                self.picture_mode = None;
                 self.reopen_with_current_stream(streaming, awaiting_first);
             }
             DeviceCommand::Resolution(w, h) => {
                 self.resolution = Some((w, h));
+                self.picture_mode = None;
                 self.reopen_with_current_stream(streaming, awaiting_first);
             }
             DeviceCommand::PreferHighFrameRate(value) => {
                 self.prefer_high_frame_rate = value;
+                self.picture_mode = None;
                 self.reopen_with_current_stream(streaming, awaiting_first);
             }
             DeviceCommand::Brightness(step) => {
@@ -606,17 +618,41 @@ impl Capture {
                 self.apply_control(Camera::set_auto_brightness, "自动亮度")
             }
             DeviceCommand::TextMode => {
-                self.apply_control(|cam| cam.set_picture_mode(PictureMode::Text), "文字模式")
+                self.set_picture_mode(PictureMode::Text, streaming, awaiting_first)
             }
             DeviceCommand::ImageMode => {
-                self.apply_control(|cam| cam.set_picture_mode(PictureMode::Image), "图像模式")
+                self.set_picture_mode(PictureMode::Image, streaming, awaiting_first)
             }
             DeviceCommand::DynamicMode => {
-                self.apply_control(|cam| cam.set_picture_mode(PictureMode::Dynamic), "动态模式")
+                self.set_picture_mode(PictureMode::Dynamic, streaming, awaiting_first)
             }
             DeviceCommand::Light => self.apply_control(Camera::toggle_light, "展台灯"),
             DeviceCommand::Focus(auto) => self.apply_control(|cam| cam.set_focus(auto), "对焦"),
         }
+    }
+
+    fn set_picture_mode(
+        &mut self,
+        mode: PictureMode,
+        streaming: &mut bool,
+        awaiting_first: &mut bool,
+    ) {
+        let previous = self.picture_mode.replace(mode);
+        if is_dynamic(previous) != is_dynamic(self.picture_mode) {
+            // 动态模式覆盖采集档位。退出时沿用原分辨率和帧率偏好重新协商。
+            self.reopen_with_current_stream(streaming, awaiting_first);
+        } else {
+            self.apply_picture_mode(mode);
+        }
+    }
+
+    fn apply_picture_mode(&self, mode: PictureMode) {
+        let name = match mode {
+            PictureMode::Text => "文字模式",
+            PictureMode::Image => "图像模式",
+            PictureMode::Dynamic => "动态模式",
+        };
+        self.apply_control(|cam| cam.set_picture_mode(mode), name);
     }
 
     fn reopen_with_current_stream(&mut self, streaming: &mut bool, awaiting_first: &mut bool) {
@@ -664,6 +700,10 @@ impl Capture {
             }
         });
     }
+}
+
+fn is_dynamic(mode: Option<PictureMode>) -> bool {
+    matches!(mode, Some(PictureMode::Dynamic))
 }
 
 #[cfg(test)]

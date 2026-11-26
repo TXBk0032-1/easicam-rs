@@ -229,6 +229,16 @@ pub fn choose_format_with_settings(
     }
 }
 
+/// 动态模式优先选 720p，缺少时使用支持采集的最小分辨率。
+pub(crate) fn choose_dynamic_format(formats: &[Format]) -> Option<usize> {
+    let size = formats
+        .iter()
+        .filter(|f| f.subtype != Subtype::Other && f.area() > 0)
+        .min_by_key(|f| ((f.width, f.height) != (1280, 720), f.area(), f.width))
+        .map(|f| (f.width, f.height))?;
+    choose_format_with_settings(formats, Some(size), true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +252,20 @@ mod tests {
             fps_num: fps,
             fps_den: 1,
         }
+    }
+
+    #[test]
+    fn dynamic_mode_requests_720p_at_the_high_frame_rate() {
+        let formats = [
+            fmt(Other, 320, 240, 30),
+            fmt(Yuy2, 640, 480, 20),
+            fmt(Mjpeg, 1920, 1080, 10),
+            fmt(Mjpeg, 1280, 720, 10),
+            fmt(Mjpeg, 1280, 720, 20),
+        ];
+        assert_eq!(choose_dynamic_format(&formats), Some(4));
+        assert_eq!(choose_dynamic_format(&formats[..3]), Some(1));
+        assert_eq!(choose_format_with_settings(&formats, None, false), Some(2));
     }
 
     #[test]

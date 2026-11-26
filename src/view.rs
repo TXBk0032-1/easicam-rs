@@ -1408,11 +1408,6 @@ impl Ui {
         self.model.auto_brightness = self.auto_brightness;
         self.model.picture = self.picture;
         self.model.focus_auto = self.focus_auto;
-        if self.shared.link.lock().unwrap().is_none() {
-            self.model.current_resolution = None;
-        } else if let Some(f) = &self.current {
-            self.model.current_resolution = Some((f.width, f.height));
-        }
         self.model.fullscreen = self.session.fullscreen_cell_id().is_some();
         self.model.add_enabled = self.session.comparison_active && self.session.cells().len() < 4;
         self.model.can_add_live = !self
@@ -1617,6 +1612,7 @@ impl Ui {
             .and_then(|(s, _)| devices.iter().position(|(_, l)| camera::same_link(l, s)));
         self.model.resolutions = self.shared.formats.lock().unwrap().clone();
         if link.is_none() {
+            self.model.current_resolution = None;
             self.current = None;
             if let Renderer::D2d(r) = &mut self.renderer {
                 r.clear_live();
@@ -1668,10 +1664,16 @@ impl Ui {
         let Some(frame) = frame else {
             return;
         };
-        if !self.visible
-            || frame.session != self.camera_session
-            || (self.frozen && self.current.is_some())
-        {
+        if !self.visible || frame.session != self.camera_session {
+            return;
+        }
+        let resolution = Some((frame.width, frame.height));
+        let resolution_changed = self.model.current_resolution != resolution;
+        self.model.current_resolution = resolution;
+        if self.frozen && self.current.is_some() {
+            if resolution_changed {
+                self.invalidate(hwnd);
+            }
             return;
         }
         self.current = Some(frame);

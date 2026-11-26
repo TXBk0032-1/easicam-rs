@@ -273,6 +273,20 @@ impl Camera {
         resolution: Option<(u32, u32)>,
         prefer_high_frame_rate: bool,
     ) -> Result<Self> {
+        Self::open_with_format(dev, |formats| {
+            let high = camera::high_frame_rate_for(&dev.link, prefer_high_frame_rate);
+            camera::choose_format_with_settings(formats, resolution, high)
+        })
+    }
+
+    pub(crate) fn open_dynamic(dev: &VideoDevice) -> Result<Self> {
+        Self::open_with_format(dev, camera::choose_dynamic_format)
+    }
+
+    fn open_with_format(
+        dev: &VideoDevice,
+        choose_format: impl FnOnce(&[Format]) -> Option<usize>,
+    ) -> Result<Self> {
         unsafe {
             // CaptureSample 只允许在同一个 MTA 内传递。
             let mut apartment = APTTYPE::default();
@@ -285,15 +299,14 @@ impl Camera {
                 media: dev.activate.ActivateObject()?,
                 activate: dev.activate.clone(),
             };
-            Self::with_source(source, dev, resolution, prefer_high_frame_rate)
+            Self::with_source(source, dev, choose_format)
         }
     }
 
     unsafe fn with_source(
         source: ActiveSource,
         dev: &VideoDevice,
-        resolution: Option<(u32, u32)>,
-        prefer_high_frame_rate: bool,
+        choose_format: impl FnOnce(&[Format]) -> Option<usize>,
     ) -> Result<Self> {
         unsafe {
             // 解码器保持默认启用，旧版色彩空间处理器保持关闭。
@@ -302,8 +315,7 @@ impl Camera {
 
             let natives = native_types(&reader)?;
             let formats: Vec<Format> = natives.iter().map(|(f, _)| *f).collect();
-            let high = camera::high_frame_rate_for(&dev.link, prefer_high_frame_rate);
-            let Some(i) = camera::choose_format_with_settings(&formats, resolution, high) else {
+            let Some(i) = choose_format(&formats) else {
                 return Err(MF_E_INVALIDMEDIATYPE.into());
             };
             let (native, native_type) = &natives[i];
