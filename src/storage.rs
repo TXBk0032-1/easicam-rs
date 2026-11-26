@@ -11,7 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The largest settings, photo registry or session marker read.
 const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
@@ -20,6 +20,14 @@ const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_RECOVERY_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: u64 = 100_000_000;
 const MAX_CLOCK_GAP_DAYS: i64 = 7;
+const STALE_TEMP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const CONFIG_FILES: [&str; 5] = [
+    "settings.json",
+    "managed-photos.json",
+    "session.json",
+    "recovery.json",
+    "gpu-upload.json",
+];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -176,6 +184,7 @@ impl Store {
         let root = root.into();
         validate_settings(&settings)?;
         fs::create_dir_all(&root)?;
+        clean_stale_temps(&root, config_temp);
         let registry_path = root.join("managed-photos.json");
         let (mut registry, damaged) = match read_json::<Registry>(&registry_path) {
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
@@ -535,10 +544,11 @@ impl Store {
 
     fn maintain_registry(&self) -> io::Result<()> {
         let _writer = self.writers.registry.lock().map_err(lock_error)?;
-        let (mut registry, retention_days) = {
+        let (mut registry, settings) = {
             let state = self.state.lock().map_err(lock_error)?;
-            (state.registry.clone(), state.settings.retention_days)
+            (state.registry.clone(), state.settings.clone())
         };
+        let retention_days = settings.retention_days;
         let today = Local::now().date_naive();
         let today_key = today.format("%Y-%m-%d").to_string();
         let rebuilt = rebuild_pending(&mut registry);
@@ -552,6 +562,16 @@ impl Store {
             return Ok(());
         }
         let previous_day = registry.last_cleanup_day.clone();
+        let photo_roots: HashSet<_> = registry
+            .photos
+            .iter()
+            .map(|photo| photo.photo_root.as_path())
+            .chain(registry.rebuild_pending.iter().map(PathBuf::as_path))
+            .chain([settings.photo_dir.as_path()])
+            .collect();
+        for root in photo_roots {
+            clean_photo_temps(root);
+        }
         let cleanup = cleanup_expired(&mut registry, retention_days, today);
         if cleanup.is_ok() {
             registry.last_cleanup_day = Some(today_key);
@@ -970,14 +990,84 @@ fn is_plain_dir(entry: &fs::DirEntry) -> io::Result<bool> {
     if !entry.file_type()?.is_dir() {
         return Ok(false);
     }
+    Ok(!is_reparse_point(&entry.metadata()?))
+}
+
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        return Ok(entry.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0);
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
     #[cfg(not(windows))]
-    Ok(true)
+    {
+        metadata.is_symlink()
+    }
+}
+
+/// 断电会留下写入临时文件。只处理名称匹配且至少一天未改动的普通文件。
+fn clean_stale_temps(dir: &Path, matches: impl Fn(&str) -> bool) {
+    let now = SystemTime::now();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !entry.file_name().to_str().is_some_and(&matches) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.is_file()
+            && !is_reparse_point(&metadata)
+            && metadata
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= STALE_TEMP_AGE)
+        {
+            let _ = remove_if_present(&path);
+        }
+    }
+}
+
+fn clean_photo_temps(root: &Path) {
+    // 用户选中的照片目录可以是链接，日期子目录须留在该目录中。
+    for day in fs::read_dir(root).into_iter().flatten().flatten() {
+        if day.file_name().to_str().and_then(parse_day).is_some()
+            && is_plain_dir(&day).unwrap_or(false)
+        {
+            clean_stale_temps(&day.path(), photo_temp);
+        }
+    }
+}
+
+fn temp_target(name: &str) -> Option<&str> {
+    let (target, nonce) = name
+        .strip_prefix('.')?
+        .strip_suffix(".tmp")?
+        .rsplit_once('.')?;
+    nonce
+        .parse::<u64>()
+        .ok()
+        .filter(|id| id.to_string() == nonce)?;
+    Some(target)
+}
+
+fn config_temp(name: &str) -> bool {
+    temp_target(name).is_some_and(|target| CONFIG_FILES.contains(&target))
+        || name
+            .strip_prefix(".write-check-")
+            .and_then(|name| name.strip_suffix(".tmp"))
+            .is_some_and(|id| id.parse::<u64>().is_ok_and(|n| n.to_string() == id))
+}
+
+fn photo_temp(name: &str) -> bool {
+    let Some((id, extension)) = temp_target(name).and_then(|target| target.split_once('.')) else {
+        return false;
+    };
+    id.parse::<u64>().is_ok_and(|n| n.to_string() == id)
+        && (["jpg", "png", "bmp", "img"].contains(&extension)
+            || VIDEO_EXTENSIONS.contains(&extension))
 }
 
 /// 系统日期向后拨或跨多天向前跳时，保护此前尚未过期的照片。
@@ -1465,6 +1555,44 @@ mod tests {
                 .unwrap()
                 .multi_touch_ink
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stale_temps_are_removed_from_config_and_photo_directories() {
+        use std::fs::FileTimes;
+
+        let (store, root) = temp_store();
+        let config = root.join("config");
+        let settings = store.settings();
+        let day = settings
+            .photo_dir
+            .join(Local::now().format("%Y-%m-%d").to_string());
+        fs::create_dir_all(&day).unwrap();
+        let stale = [
+            config.join(".recovery.json.123.tmp"),
+            day.join(".456.jpg.789.tmp"),
+        ];
+        let unrelated = [
+            config.join(".custom.json.123.tmp"),
+            day.join(".cover.jpg.789.tmp"),
+        ];
+        let recent = config.join(".settings.json.123.tmp");
+        for path in stale.iter().chain(&unrelated) {
+            File::create(path)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(SystemTime::now() - STALE_TEMP_AGE * 2))
+                .unwrap();
+        }
+        fs::write(&recent, b"in progress").unwrap();
+        drop(store);
+        Store::at(&config, settings)
+            .unwrap()
+            .finish_session()
+            .unwrap();
+        assert!(stale.iter().all(|path| !path.exists()));
+        assert!(unrelated.iter().all(|path| path.exists()));
+        assert!(recent.exists());
         let _ = fs::remove_dir_all(root);
     }
 
