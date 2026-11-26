@@ -39,6 +39,7 @@ pub struct Settings {
     pub device_link: Option<String>,
     /// 多点墨迹：笔模式下分开落下的几根手指各写各的；关掉则同时只有一根手指写。
     pub multi_touch_ink: bool,
+    pub appearance: crate::theme::Appearance,
 }
 
 impl Default for Settings {
@@ -50,6 +51,7 @@ impl Default for Settings {
             prefer_high_frame_rate: true,
             device_link: None,
             multi_touch_ink: true,
+            appearance: crate::theme::Appearance::default(),
         }
     }
 }
@@ -236,6 +238,11 @@ impl Store {
             store.write_marker(true)?;
         }
         Ok(store)
+    }
+
+    /// 设置、照片登记表和恢复记录所在的实际目录。
+    pub fn data_dir(&self) -> &Path {
+        self.root.as_ref()
     }
 
     pub fn settings(&self) -> Settings {
@@ -1548,13 +1555,12 @@ mod tests {
         // 目录所在路径现在是文件，无法创建照片目录。
         fs::write(&settings.photo_dir, b"blocked").unwrap();
         settings.multi_touch_ink = false;
+        settings.appearance = crate::theme::Appearance::Dark;
         store.save_settings(settings).unwrap();
         assert!(!store.settings().multi_touch_ink);
-        assert!(
-            !startup_settings(&root.join("config"))
-                .unwrap()
-                .multi_touch_ink
-        );
+        let saved = startup_settings(&root.join("config")).unwrap();
+        assert!(!saved.multi_touch_ink);
+        assert_eq!(saved.appearance, crate::theme::Appearance::Dark);
         let _ = fs::remove_dir_all(root);
     }
 

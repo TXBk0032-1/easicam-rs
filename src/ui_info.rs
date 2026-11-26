@@ -96,13 +96,14 @@ impl Model {
         if s <= 0.0 {
             return;
         }
+        let c = &mut self.appearance.chrome(c);
         let bg = |hit| {
             if self.pressed == Some(hit) {
                 theme::FORM_PRESSED
             } else if self.hover == Some(hit) {
                 theme::FORM_HOVER
             } else {
-                theme::FORM_BG
+                self.appearance.form_bg()
             }
         };
         let text = |c: &mut dyn Canvas, content, top, size, color| {
@@ -113,7 +114,7 @@ impl Model {
                 color,
             );
         };
-        c.fill_round_rect(r, 8.0 * s, theme::FORM_BG);
+        c.fill_round_rect(r, 8.0 * s, self.appearance.form_bg());
         c.stroke_round_rect(r, 8.0 * s, theme::FORM_BORDER, s);
         let title = match dialog {
             InfoDialog::Help => "帮助",

@@ -1,6 +1,4 @@
-//! 画面调节 and 设置 as the 4419 forms (ImageMenu / SystemSettingMenu): white
-//! panels of labelled rows with segmented buttons, steppers and drop-downs, all
-//! acting at once and staying open while the teacher adjusts.
+//! 画面调节、图像设置和应用设置的表单，支持分段按钮、步进按钮及下拉框。
 
 use super::*;
 use crate::canvas::Align;
@@ -43,7 +41,7 @@ pub(super) type Entry = (Rect, Command, String, bool);
 
 pub(super) struct Form {
     pub rect: Rect,
-    pub title: Option<Rect>,
+    pub title: Option<(Rect, &'static str)>,
     pub separator: Option<Rect>,
     pub labels: Vec<(Rect, &'static str, bool)>,
     pub controls: Vec<Control>,
@@ -124,7 +122,10 @@ const ENTRY_H: f32 = 32.0;
 
 impl Model {
     pub(super) fn form_open(&self) -> bool {
-        matches!(self.popup, Some(Popup::Adjust | Popup::Settings))
+        matches!(
+            self.popup,
+            Some(Popup::Adjust | Popup::Settings | Popup::AppSettings)
+        )
     }
 
     fn adjust_rows(&self) -> Vec<Row> {
@@ -237,7 +238,7 @@ impl Model {
         rows
     }
 
-    fn settings_rows(&self) -> Vec<Row> {
+    fn image_settings_rows(&self) -> Vec<Row> {
         use Command as C;
         let camera = self
             .current_camera
@@ -280,7 +281,33 @@ impl Model {
                 enabled: open && !self.resolutions.is_empty(),
                 controls: vec![combo(ComboId::Resolution, resolution)],
             },
-            // 原版设置里没有，是重写版自己的：多点墨迹和照片存储。
+        ]
+    }
+
+    fn app_settings_rows(&self) -> Vec<Row> {
+        use Command as C;
+        vec![
+            Row {
+                label: "数据目录",
+                enabled: true,
+                controls: vec![button(144.0, 0.0, C::OpenDataFolder, text("打开"), false)],
+            },
+            Row {
+                label: "主题",
+                enabled: true,
+                controls: pair(
+                    (
+                        "浅色",
+                        C::SetAppearance(Appearance::Light),
+                        self.appearance == Appearance::Light,
+                    ),
+                    (
+                        "深色",
+                        C::SetAppearance(Appearance::Dark),
+                        self.appearance == Appearance::Dark,
+                    ),
+                ),
+            },
             Row {
                 label: "多点墨迹",
                 enabled: true,
@@ -351,19 +378,17 @@ impl Model {
         }
     }
 
-    /// The form for `popup`, opening above `anchor` (the toolbar button).
+    /// 将表单放在入口按钮上方。
     pub(super) fn form_layout(&self, popup: Popup, anchor: Rect, bottom: f32) -> Form {
         let (window_w, window_h) = self.size;
         let dpi = self.metrics.radius / Metrics::BASE.radius;
-        let settings = popup == Popup::Settings;
-        let rows = if settings {
-            self.settings_rows()
-        } else {
-            self.adjust_rows()
+        let (rows, title) = match popup {
+            Popup::Settings => (self.image_settings_rows(), Some("图像设置")),
+            Popup::AppSettings => (self.app_settings_rows(), Some("应用设置")),
+            _ => (self.adjust_rows(), None),
         };
-        // ImageMenu rows: Margin 0 11 inside a 20 px grid margin. SystemSettingMenu:
-        // a 42 px title row, a separator, then rows with Margin 0 10.
-        let (row_gap, top_pad, header) = if settings {
+        // 设置表单预留标题与分隔线，画面调节直接显示控件。
+        let (row_gap, top_pad, header) = if title.is_some() {
             (20.0, 10.0, 42.0)
         } else {
             (22.0, 9.0, 0.0)
@@ -394,9 +419,18 @@ impl Model {
 
         let mut form = Form {
             rect,
-            title: settings
-                .then(|| Rect::new(rect.x + 18.0 * k, rect.y, 2.0 * LABEL_FONT * k, 42.0 * k)),
-            separator: settings.then(|| Rect::new(rect.x, rect.y + 42.0 * k, w, 0.0)),
+            title: title.map(|label| {
+                (
+                    Rect::new(
+                        rect.x + 18.0 * k,
+                        rect.y,
+                        label.chars().count() as f32 * LABEL_FONT * k,
+                        header * k,
+                    ),
+                    label,
+                )
+            }),
+            separator: title.map(|_| Rect::new(rect.x, rect.y + header * k, w, 0.0)),
             labels: Vec::new(),
             controls: Vec::new(),
             dropdown: None,
@@ -492,9 +526,9 @@ impl Model {
         let k = form.scale;
         let r = form.rect;
         c.fill_round_rect(r.inflate(k), 6.0 * k, Color(0x1F000000));
-        c.fill_round_rect(r, 5.0 * k, theme::FORM_BG);
-        if let Some(t) = form.title {
-            c.text_in("设置", t, LABEL_FONT * k, theme::LABEL, Align::Left);
+        c.fill_round_rect(r, 5.0 * k, self.appearance.form_bg());
+        if let Some((r, title)) = form.title {
+            c.text_in(title, r, LABEL_FONT * k, theme::LABEL, Align::Left);
         }
         if let Some(s) = form.separator {
             c.polyline(&[(s.x, s.y), (s.right(), s.y)], theme::FORM_SEPARATOR, k);
@@ -512,7 +546,7 @@ impl Model {
         }
         if let Some((list, entries)) = &form.dropdown {
             c.fill_round_rect(list.inflate(k), 3.0 * k, theme::FORM_BORDER);
-            c.fill_round_rect(*list, 2.0 * k, theme::FORM_BG);
+            c.fill_round_rect(*list, 2.0 * k, self.appearance.form_bg());
             for (er, cmd, label, selected) in entries {
                 if self.hover == Some(Hit::Popup(*cmd)) {
                     c.fill_round_rect(*er, 0.0, theme::FORM_HOVER);
@@ -543,7 +577,7 @@ impl Model {
         } else if self.hover == Some(control.hit) {
             (theme::FORM_HOVER, theme::FORM_BORDER, theme::LABEL)
         } else {
-            (theme::FORM_BG, theme::FORM_BORDER, theme::LABEL)
+            (self.appearance.form_bg(), theme::FORM_BORDER, theme::LABEL)
         };
         c.fill_round_rect(r, 2.0 * k, border);
         c.fill_round_rect(r.inflate(-k), 1.5 * k, bg);

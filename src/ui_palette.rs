@@ -125,14 +125,19 @@ impl Model {
         let k = p.scale;
         let r = p.rect;
         c.fill_round_rect(r.inflate(k), 5.0 * k, Color(0x1F000000));
-        c.fill_round_rect(r, 4.0 * k, theme::FORM_BG);
-        // Title row: rounded on top only, 1 px MainBorderBrush below.
+        c.fill_round_rect(r, 4.0 * k, self.appearance.form_bg());
+        // 标题栏只有上缘倒圆角，底部有一条细分隔线。
         let t = p.title;
-        c.fill_round_rect(t, 4.0 * k, TITLE_BG);
+        let title_bg = if self.appearance == Appearance::Dark {
+            theme::FORM_HOVER
+        } else {
+            TITLE_BG
+        };
+        c.fill_round_rect(t, 4.0 * k, title_bg);
         c.fill_round_rect(
             Rect::new(t.x, t.y + t.h / 2.0, t.w, t.h / 2.0),
             0.0,
-            TITLE_BG,
+            title_bg,
         );
         c.fill_round_rect(
             Rect::new(t.x, t.bottom() - k, t.w, k),
@@ -167,7 +172,12 @@ impl Model {
                 c.stroke_ellipse(cx, cy, rr, rr, theme::ACCENT, k);
             }
             let dot = width as f32 * k;
-            c.fill_ellipse(cx, cy, dot, dot, Color(0xFF000000));
+            let color = if self.appearance == Appearance::Dark {
+                theme::CHECKED
+            } else {
+                Color(0xFF000000)
+            };
+            c.fill_ellipse(cx, cy, dot, dot, color);
         }
         for &(color, cr) in &p.colors {
             c.fill_round_rect(cr, 2.0 * k, Color(color));

@@ -711,6 +711,7 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
     model.retention_days = settings.retention_days.unwrap_or(180).min(u16::MAX as u32) as u16;
     model.prefer_high_frame_rate = settings.prefer_high_frame_rate;
     model.multi_ink = settings.multi_touch_ink;
+    model.appearance = settings.appearance;
     let (w, h) = client_size(hwnd);
     model.resize(w as f32, h as f32);
     let renderer = Renderer::Gdi { retry_at: None };
@@ -1445,6 +1446,7 @@ impl Ui {
             settings.retention_days.unwrap_or(180).min(u16::MAX as u32) as u16;
         self.model.prefer_high_frame_rate = settings.prefer_high_frame_rate;
         self.model.multi_ink = settings.multi_touch_ink;
+        self.model.appearance = settings.appearance;
         self.model.storage_path = settings.photo_dir.display().to_string();
         self.model.clamp_sidebar_scroll();
         self.sync_media();
@@ -2161,10 +2163,22 @@ impl Ui {
                     }
                 }
             }
-            OpenPhotoFolder => {
-                let _ = std::process::Command::new("explorer.exe")
-                    .arg(self.store.settings().photo_dir)
-                    .spawn();
+            OpenDataFolder | OpenPhotoFolder => {
+                let path = if cmd == OpenDataFolder {
+                    self.store.data_dir().to_path_buf()
+                } else {
+                    self.store.settings().photo_dir
+                };
+                if let Err(e) = std::process::Command::new("explorer.exe").arg(path).spawn() {
+                    self.toast(hwnd, format!("无法打开目录：{e}"));
+                }
+            }
+            SetAppearance(appearance) => {
+                let mut settings = self.store.settings();
+                settings.appearance = appearance;
+                if let Err(e) = self.store.save_settings(settings) {
+                    self.toast(hwnd, format!("主题保存失败：{e}"));
+                }
             }
             SendToWhiteboard => {
                 let job = match self.model.selected_photo {
@@ -2341,7 +2355,7 @@ impl Ui {
             ExitScan => self.exit_scan(hwnd),
             Rescan => self.rescan(hwnd),
             PenColor(_) | PenWidth(_) | Menu | Mode(_) | OpenCountdown | Adjust | Settings
-            | TogglePanel | Custom(_) | OpenScan => {}
+            | AppSettings | TogglePanel | Custom(_) | OpenScan => {}
         }
         self.dirty = true;
         self.sync_model();
@@ -2711,7 +2725,7 @@ impl Ui {
         self.fresh.clear();
         let (w, h) = client_size(hwnd);
         unsafe {
-            let brush = CreateSolidBrush(gdi_color(crate::theme::VIDEO_BG));
+            let brush = CreateSolidBrush(gdi_color(self.model.appearance.video_bg()));
             FillRect(
                 hdc,
                 &RECT {
@@ -2773,6 +2787,7 @@ impl Ui {
                 c.stroke_round_rect(r, 3.0, Color(0xFFFFFFFF), 2.0);
             }
         }
+        self.model.draw_info_dialog(&mut c);
     }
     fn device_change(&mut self, event: u32, name: &str, class: GUID) {
         let open = self.shared.link.lock().unwrap().clone();
@@ -2790,7 +2805,6 @@ impl Ui {
             }
             _ => {}
         }
-        self.model.draw_info_dialog(&mut c);
     }
 }
 fn dist(a: Point, b: Point) -> f32 {
@@ -3289,7 +3303,7 @@ impl D2d {
                 .retain(|id| inkless != Some(id) && cells.iter().any(|(i, _)| i.id == id));
             self.ctx.BeginDraw();
             self.ctx.SetTransform(&identity());
-            let bg = crate::theme::VIDEO_BG;
+            let bg = model.appearance.video_bg();
             self.ctx.Clear(Some(&D2D1_COLOR_F {
                 r: bg.r() as f32 / 255.0,
                 g: bg.g() as f32 / 255.0,
@@ -5643,7 +5657,7 @@ mod d2d_tests {
         unsafe {
             o.ctx.BeginDraw();
             o.ctx.SetTransform(&identity());
-            let bg = crate::theme::VIDEO_BG;
+            let bg = model.appearance.video_bg();
             o.ctx.Clear(Some(&D2D1_COLOR_F {
                 r: bg.r() as f32 / 255.0,
                 g: bg.g() as f32 / 255.0,

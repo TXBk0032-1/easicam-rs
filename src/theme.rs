@@ -5,7 +5,9 @@
 //! teachers find things where they expect them. Metrics are at 96 DPI and scaled by
 //! [`Metrics::scaled`].
 
-use crate::canvas::Color;
+use serde::{Deserialize, Serialize};
+
+use crate::canvas::{Align, Canvas, Color, Rect};
 
 pub const PANEL: Color = Color(0xFFD0D0D0);
 pub const PANEL_BORDER: Color = Color(0x14000000);
@@ -45,6 +47,143 @@ pub const TOAST_TEXT: Color = Color(0xFFFFFFFF);
 pub const SIDEBAR_TAB: Color = Color(0xFF707070);
 pub const SIDEBAR_SELECTED: Color = Color(0xFF29A8F6);
 pub const SIDEBAR_HINT: Color = Color(0xFF999999);
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Appearance {
+    #[default]
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    pub const fn video_bg(self) -> Color {
+        self.pick(VIDEO_BG, Color(0xFF202124))
+    }
+
+    // 白色背景与色样、半透明控件与阴影可能共用色值，调用处按用途取色。
+    pub(crate) const fn form_bg(self) -> Color {
+        self.pick(FORM_BG, Color(0xFF25282D))
+    }
+
+    pub(crate) const fn hover(self) -> Color {
+        self.pick(HOVER, Color(0x14FFFFFF))
+    }
+
+    pub(crate) const fn pressed(self) -> Color {
+        self.pick(PRESSED, Color(0x23FFFFFF))
+    }
+
+    pub(crate) const fn separator(self) -> Color {
+        self.pick(SEPARATOR, Color(0x26FFFFFF))
+    }
+
+    pub(crate) const fn import_outline(self) -> Color {
+        self.pick(Color(0x1A000000), Color(0x32FFFFFF))
+    }
+
+    const fn pick(self, light: Color, dark: Color) -> Color {
+        match self {
+            Self::Light => light,
+            Self::Dark => dark,
+        }
+    }
+
+    pub(crate) fn chrome(self, canvas: &mut dyn Canvas) -> ChromeCanvas<'_> {
+        ChromeCanvas {
+            canvas,
+            appearance: self,
+        }
+    }
+
+    fn chrome_color(self, color: Color) -> Color {
+        if self == Self::Light {
+            return color;
+        }
+        match color {
+            PANEL => Color(0xFF30343B),
+            ICON => Color(0xFFD0D5DE), // 与 LABEL 共用浅色值。
+            DISABLED => Color(0x788B929F),
+            FORM_BORDER => Color(0xFF454A53),
+            FORM_HOVER => Color(0xFF30353D),
+            FORM_PRESSED => Color(0xFF3C424C),
+            FORM_DISABLED => Color(0xFF292D34),
+            FORM_SEPARATOR => Color(0xFF383D45),
+            NO_CAMERA_GLYPH => Color(0xFF7E858F),
+            NO_CAMERA_TEXT => Color(0xFFA3AAB3),
+            SIDEBAR_TAB => Color(0xFFD0D5DE),
+            SIDEBAR_HINT => Color(0xFFA9B0BB),
+            Color(0xFF2B2D33) => Color(0xFFE7EAF0), // 关于与帮助弹窗标题。
+            Color(0xFF808080) => Color(0xFFA9B0BB), // 色板关闭按钮。
+            Color(0x996B6D70) => Color(0xB3A9B0BB), // 空照片列表图标。
+            _ => color,
+        }
+    }
+}
+
+pub(crate) struct ChromeCanvas<'a> {
+    canvas: &'a mut dyn Canvas,
+    appearance: Appearance,
+}
+
+impl Canvas for ChromeCanvas<'_> {
+    fn fill_path(&mut self, contours: &[Vec<(f32, f32)>], color: Color) {
+        self.canvas
+            .fill_path(contours, self.appearance.chrome_color(color));
+    }
+
+    fn fill_round_rect(&mut self, r: Rect, radius: f32, color: Color) {
+        self.canvas
+            .fill_round_rect(r, radius, self.appearance.chrome_color(color));
+    }
+
+    fn stroke_round_rect(&mut self, r: Rect, radius: f32, color: Color, width: f32) {
+        self.canvas
+            .stroke_round_rect(r, radius, self.appearance.chrome_color(color), width);
+    }
+
+    fn fill_ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, color: Color) {
+        self.canvas
+            .fill_ellipse(cx, cy, rx, ry, self.appearance.chrome_color(color));
+    }
+
+    fn stroke_ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, color: Color, width: f32) {
+        self.canvas
+            .stroke_ellipse(cx, cy, rx, ry, self.appearance.chrome_color(color), width);
+    }
+
+    fn polyline(&mut self, pts: &[(f32, f32)], color: Color, width: f32) {
+        self.canvas
+            .polyline(pts, self.appearance.chrome_color(color), width);
+    }
+
+    fn text(&mut self, s: &str, r: Rect, size: f32, color: Color) {
+        self.canvas
+            .text(s, r, size, self.appearance.chrome_color(color));
+    }
+
+    fn text_in(&mut self, s: &str, r: Rect, size: f32, color: Color, align: Align) {
+        self.canvas
+            .text_in(s, r, size, self.appearance.chrome_color(color), align);
+    }
+
+    fn stroke_path(&mut self, pts: &[(f32, f32)], color: Color, width: f32) {
+        self.canvas
+            .stroke_path(pts, self.appearance.chrome_color(color), width);
+    }
+
+    fn fill_union(&mut self, contours: &[Vec<(f32, f32)>], color: Color) {
+        self.canvas
+            .fill_union(contours, self.appearance.chrome_color(color));
+    }
+
+    fn push_opacity(&mut self, opacity: f32) {
+        self.canvas.push_opacity(opacity);
+    }
+
+    fn pop_opacity(&mut self) {
+        self.canvas.pop_opacity();
+    }
+}
 
 /// Original SlidePanel / SlideManagerView adaptive values, in physical pixels.
 pub struct SidebarMetrics {

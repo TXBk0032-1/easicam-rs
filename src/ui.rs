@@ -16,7 +16,7 @@
 use crate::canvas::{Canvas, Color, Rect};
 use crate::icons::Icon;
 use crate::photo_gallery::Gallery;
-use crate::theme::{self, Metrics, SidebarMetrics};
+use crate::theme::{self, Appearance, Metrics, SidebarMetrics};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -92,6 +92,7 @@ pub enum Command {
     SendToWhiteboard,
     DeletePhoto(u64),
     ExportPhoto,
+    OpenDataFolder,
     OpenPhotoFolder,
     SelectCamera(usize),
     SetResolution(u32, u32),
@@ -100,6 +101,7 @@ pub enum Command {
     SetMirror(bool),
     /// 设置里的「多点墨迹」：启用或不启用。
     SetMultiInk(bool),
+    SetAppearance(Appearance),
     FocusAuto,
     FocusLock,
     RetentionOff,
@@ -116,6 +118,7 @@ pub enum Command {
     Light,
     Adjust,
     Settings,
+    AppSettings,
     TogglePanel,
     Help,
     About,
@@ -274,7 +277,7 @@ pub fn default_items() -> Vec<Item> {
 ///
 /// 「设置」原版菜单里没有，这里多放一个，教师在左下角也能打开设置。
 const MENU: [(Command, &str, Icon); 4] = [
-    (Command::Settings, "设置", Icon::Settings),
+    (Command::AppSettings, "设置", Icon::Settings),
     (Command::Help, "帮助", Icon::Help),
     (Command::About, "关于我们", Icon::About),
     (Command::Exit, "退出", Icon::Exit),
@@ -361,6 +364,7 @@ struct SidebarTouch {
 
 pub struct Model {
     pub metrics: Metrics,
+    pub appearance: Appearance,
     items: Vec<Item>,
     extensions: Vec<Box<dyn Extension>>,
     pub mode: Mode,
@@ -368,8 +372,6 @@ pub struct Model {
     panel_progress: f32,
     panel_transition: Option<PanelTransition>,
     menu_open: bool,
-    /// 设置是从左下角菜单打开的：表单就开在菜单按钮上方。
-    settings_from_menu: bool,
     hover: Option<Hit>,
     pressed: Option<Hit>,
     /// When the current press started, for long-press menus.
@@ -454,6 +456,7 @@ enum Popup {
     Eraser,
     Adjust,
     Settings,
+    AppSettings,
     Countdown,
 }
 
@@ -461,6 +464,7 @@ impl Model {
     pub fn new(metrics: Metrics) -> Self {
         let mut m = Self {
             metrics,
+            appearance: Appearance::default(),
             items: Vec::new(),
             extensions: Vec::new(),
             mode: Mode::Move,
@@ -468,7 +472,6 @@ impl Model {
             panel_progress: 0.0,
             panel_transition: None,
             menu_open: false,
-            settings_from_menu: false,
             hover: None,
             pressed: None,
             pressed_at: None,
@@ -1300,16 +1303,10 @@ impl Model {
                 ) {
                     self.popup = None;
                 }
-                if cmd == Command::Settings {
-                    self.settings_from_menu = false;
-                }
                 self.run(cmd)
             }
             Hit::Entry(cmd) => {
                 self.menu_open = false;
-                if cmd == Command::Settings {
-                    self.settings_from_menu = true;
-                }
                 self.run(cmd)
             }
             Hit::Tab(t) => {
@@ -1399,7 +1396,10 @@ impl Model {
     fn run(&mut self, cmd: Command) -> Option<Command> {
         match cmd {
             Command::Mode(Mode::Move) => self.mode = Mode::Move,
-            Command::Menu => self.menu_open = !self.menu_open,
+            Command::Menu => {
+                self.popup = None;
+                self.menu_open = !self.menu_open;
+            }
             Command::TogglePanel => {
                 self.popup = None;
                 // Reverse from wherever the sidebar is: a press while collapsing
@@ -1425,6 +1425,7 @@ impl Model {
             }
             Command::Adjust => self.popup = toggle_popup(self.popup, Popup::Adjust),
             Command::Settings => self.popup = toggle_popup(self.popup, Popup::Settings),
+            Command::AppSettings => self.popup = Some(Popup::AppSettings),
             // A tool with options: the first click selects it, a second click on
             // the selected tool (or a long press, see long_press_tick) opens them.
             Command::Mode(Mode::Pen) => self.select_tool(Mode::Pen, Popup::Pen),
@@ -1634,7 +1635,7 @@ impl Model {
             ],
             Popup::Eraser => vec![(C::Clear, "滑动清除全部笔迹", Icon::Eraser)],
             // Forms and the 色板 have their own layouts.
-            Popup::Pen | Popup::Adjust | Popup::Settings => Vec::new(),
+            Popup::Pen | Popup::Adjust | Popup::Settings | Popup::AppSettings => Vec::new(),
         }
     }
 
@@ -1907,7 +1908,7 @@ impl Model {
         if let Some(popup) = self.popup.filter(|_| self.form_open()) {
             let anchor_command = match popup {
                 Popup::Adjust => Command::Adjust,
-                _ if self.settings_from_menu => Command::Menu,
+                Popup::AppSettings => Command::Menu,
                 _ => Command::Settings,
             };
             if let Some(anchor) = l
@@ -1934,6 +1935,7 @@ impl Model {
                 Popup::Eraser => Command::Mode(Mode::Eraser),
                 Popup::Adjust => Command::Adjust,
                 Popup::Settings => Command::Settings,
+                Popup::AppSettings => Command::Menu,
                 Popup::Countdown => Command::OpenCountdown,
             };
             if let Some(anchor) = l
@@ -1979,6 +1981,7 @@ impl Model {
     /// Toolbar and sidebar. The view paints the sidebar thumbnails over this, then
     /// calls [`Self::draw_top`].
     pub fn draw_base(&self, c: &mut dyn Canvas) {
+        let c = &mut self.appearance.chrome(c);
         let m = self.metrics;
         let l = self.layout();
 
@@ -2019,12 +2022,16 @@ impl Model {
                 if on {
                     c.fill_round_rect(r, 0.0, theme::SIDEBAR_SELECTED);
                 } else if self.hover == Some(Hit::Tab(tab)) {
-                    c.fill_round_rect(r, 0.0, theme::HOVER);
+                    c.fill_round_rect(r, 0.0, self.appearance.hover());
                 }
-                c.polyline(&[(r.x, r.y), (r.right(), r.y)], theme::SEPARATOR, sm.scale);
+                c.polyline(
+                    &[(r.x, r.y), (r.right(), r.y)],
+                    self.appearance.separator(),
+                    sm.scale,
+                );
                 c.polyline(
                     &[(r.x, r.bottom()), (r.right(), r.bottom())],
-                    theme::SEPARATOR,
+                    self.appearance.separator(),
                     sm.scale,
                 );
                 c.text(
@@ -2092,7 +2099,13 @@ impl Model {
                     Hit::Item(_) => self.button(c, hit, r, Icon::Collapse, "收起", false, true),
                     Hit::Import => {
                         self.highlight(c, hit, r, false);
-                        dashed_rect(c, r, 4.0 * sm.scale, 2.0 * sm.scale, Color(0x1A000000));
+                        dashed_rect(
+                            c,
+                            r,
+                            4.0 * sm.scale,
+                            2.0 * sm.scale,
+                            self.appearance.import_outline(),
+                        );
                         let size = 24.0 * sm.scale;
                         Icon::Import.draw(
                             c,
@@ -2162,7 +2175,11 @@ impl Model {
             }
         }
         for s in &l.separators {
-            c.polyline(&[(s.x, s.y), (s.x, s.bottom())], theme::SEPARATOR, s.w);
+            c.polyline(
+                &[(s.x, s.y), (s.x, s.bottom())],
+                self.appearance.separator(),
+                s.w,
+            );
         }
         self.draw_items(c, &l, false);
 
@@ -2170,14 +2187,19 @@ impl Model {
             panel(c, bar, &m);
         }
         for s in &l.right_separators {
-            c.polyline(&[(s.x, s.y), (s.x, s.bottom())], theme::SEPARATOR, 1.0);
+            c.polyline(
+                &[(s.x, s.y), (s.x, s.bottom())],
+                self.appearance.separator(),
+                1.0,
+            );
         }
         self.draw_items(c, &l, true);
     }
 
     /// Menus, popups, forms and the toast: drawn after the sidebar thumbnails so
     /// nothing the view paints later covers them.
-    pub fn draw_top(&self, c: &mut dyn Canvas) {
+    pub fn draw_top(&self, canvas: &mut dyn Canvas) {
+        let c = &mut self.appearance.chrome(canvas);
         let m = self.metrics;
         let (w, _) = self.size;
         let l = self.layout();
@@ -2235,8 +2257,8 @@ impl Model {
             c.text(t, r, m.label_size * 1.15, theme::TOAST_TEXT);
         }
 
-        // A modal window in 4419: over everything.
-        self.draw_scan_dialog(c);
+        // 扫描模式选择框保留原版配色和插图。
+        self.draw_scan_dialog(canvas);
     }
 
     /// Toolbar buttons of the left/centre groups, or of the right bar.
@@ -2294,9 +2316,9 @@ impl Model {
         if active {
             c.fill_round_rect(r, radius, theme::ACCENT_BG);
         } else if self.pressed == Some(hit) {
-            c.fill_round_rect(r, radius, theme::PRESSED);
+            c.fill_round_rect(r, radius, self.appearance.pressed());
         } else if self.hover == Some(hit) {
-            c.fill_round_rect(r, radius, theme::HOVER);
+            c.fill_round_rect(r, radius, self.appearance.hover());
         }
     }
 
@@ -2449,7 +2471,7 @@ impl Model {
                 (r.x, r.y + 14.0 * sm.scale),
                 (r.x, r.bottom() - 14.0 * sm.scale),
             ],
-            theme::SEPARATOR,
+            self.appearance.separator(),
             sm.scale,
         );
         icon.draw(
@@ -2862,12 +2884,12 @@ mod tests {
         let mut m = model();
         click_item(&mut m, "menu");
         let (_, entries) = m.layout().menu.unwrap();
-        assert_eq!(entries[0].0, Command::Settings);
+        assert_eq!(entries[0].0, Command::AppSettings);
         assert_eq!(entries[0].1, "设置");
         let settings = entries[0].3;
         assert_eq!(click(&mut m, centre(settings)), None);
         assert!(!m.menu_open);
-        assert_eq!(m.popup, Some(Popup::Settings));
+        assert_eq!(m.popup, Some(Popup::AppSettings));
         let (menu_x, _) = center_of(&m, "menu");
         let (toolbar_x, _) = center_of(&m, "settings");
         let form = m.layout().form.expect("the form").rect;
@@ -2876,10 +2898,42 @@ mod tests {
             (form_x - menu_x).abs() < (form_x - toolbar_x).abs(),
             "{form:?} {menu_x} {toolbar_x}"
         );
-        // 工具条上的「设置」照旧开在它自己上方。
+        let labels: Vec<_> = m
+            .layout()
+            .form
+            .unwrap()
+            .labels
+            .iter()
+            .map(|l| l.1)
+            .collect();
+        assert_eq!(
+            labels,
+            ["数据目录", "主题", "多点墨迹", "照片位置", "自动清理"]
+        );
+        let off = form_control(&m, Hit::Popup(Command::SetMultiInk(false)));
+        assert_eq!(
+            click(&mut m, centre(off)),
+            Some(Command::SetMultiInk(false))
+        );
+        assert!(!m.multi_ink);
+        let dark = form_control(&m, Hit::Popup(Command::SetAppearance(Appearance::Dark)));
+        assert_eq!(
+            click(&mut m, centre(dark)),
+            Some(Command::SetAppearance(Appearance::Dark))
+        );
+        let retention = form_control(&m, Hit::Combo(ComboId::Retention));
+        click(&mut m, centre(retention));
+        let (_, choices) = m.layout().form.unwrap().dropdown.unwrap();
+        assert_eq!(
+            click(&mut m, centre(choices[0].0)),
+            Some(Command::RetentionOff)
+        );
+        assert!(!m.retention_enabled);
+        assert_eq!(m.popup, Some(Popup::AppSettings));
+
+        // 工具栏入口可直接打开图像设置。
         click_item(&mut m, "settings");
-        assert_eq!(m.popup, None);
-        click_item(&mut m, "settings");
+        assert_eq!(m.popup, Some(Popup::Settings));
         let form = m.layout().form.expect("the form").rect;
         assert!((form.x + form.w / 2.0 - toolbar_x).abs() < 1.0);
     }
@@ -3646,26 +3700,7 @@ mod tests {
             .iter()
             .map(|l| l.1)
             .collect();
-        assert_eq!(
-            labels,
-            [
-                "信号源",
-                "对焦",
-                "帧率",
-                "分辨率",
-                "多点墨迹",
-                "照片位置",
-                "自动清理"
-            ]
-        );
-        // 多点墨迹默认启用，点「不启用」关掉，表单不收起。
-        let off = form_control(&m, Hit::Popup(Command::SetMultiInk(false)));
-        assert_eq!(
-            click(&mut m, centre(off)),
-            Some(Command::SetMultiInk(false))
-        );
-        assert!(!m.multi_ink);
-        assert_eq!(m.popup, Some(Popup::Settings));
+        assert_eq!(labels, ["信号源", "对焦", "帧率", "分辨率"]);
         let combo = form_control(&m, Hit::Combo(ComboId::Resolution));
         assert_eq!(click(&mut m, centre(combo)), None);
         let (list, entries) = m.layout().form.unwrap().dropdown.expect("list");
@@ -3685,14 +3720,6 @@ mod tests {
         assert!(m.layout().form.unwrap().dropdown.is_some());
         click(&mut m, centre(cams));
         assert!(m.layout().form.unwrap().dropdown.is_none());
-        let retention = form_control(&m, Hit::Combo(ComboId::Retention));
-        click(&mut m, centre(retention));
-        let (_, entries) = m.layout().form.unwrap().dropdown.unwrap();
-        assert_eq!(
-            click(&mut m, centre(entries[0].0)),
-            Some(Command::RetentionOff)
-        );
-        assert!(!m.retention_enabled);
     }
 
     #[test]
