@@ -4,7 +4,7 @@
 //! - `easicam show`      launcher: show the window, starting or restarting the resident process as needed
 //! - `easicam status`    probe the resident process
 //! - `easicam release`   ask the resident process to release the camera
-//! - `easicam quit`      ask the resident process to exit
+//! - `easicam quit`      请求常驻进程退出并等待结束
 //! - `easicam --debug`  打开展台窗口并开启直播性能统计
 //!
 //! The resident process drives the real presenter window and Media Foundation capture
@@ -76,27 +76,22 @@ mod win {
         Ok(())
     }
 
-    /// Send one command to a running resident process, if there is one.
-    fn send_to_resident(cmd: Command) -> io::Result<bool> {
+    /// 请常驻进程释放摄像头，等采集线程确认。
+    fn release_camera() -> io::Result<bool> {
         match watchdog::probe(PING_TIMEOUT)? {
             Probe::Alive(mut file) => {
-                ipc::write_command(&mut file, cmd)?;
-                if cmd == Command::Release {
-                    let (reply, answer) = channel();
-                    thread::spawn(move || {
-                        let _ = reply.send(ipc::read_frame(&mut file));
-                    });
-                    match answer.recv_timeout(std::time::Duration::from_secs(5)) {
-                        Ok(Ok(Some(Ok(Command::Pong)))) => {}
-                        _ => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "camera release was not acknowledged",
-                            ));
-                        }
-                    }
+                ipc::write_command(&mut file, Command::Release)?;
+                let (reply, answer) = channel();
+                thread::spawn(move || {
+                    let _ = reply.send(ipc::read_frame(&mut file));
+                });
+                match answer.recv_timeout(std::time::Duration::from_secs(5)) {
+                    Ok(Ok(Some(Ok(Command::Pong)))) => Ok(true),
+                    _ => Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "camera release was not acknowledged",
+                    )),
                 }
-                Ok(true)
             }
             Probe::NoServer => Ok(false),
             Probe::Starting(_) => Err(io::Error::new(
@@ -137,10 +132,16 @@ mod win {
                 Probe::Busy => "busy".to_string(),
                 Probe::Unresponsive(process) => format!("unresponsive (pid {})", process.id()),
             }),
-            Some("release") => send_to_resident(Command::Release)
+            Some("release") => release_camera()
                 .map(|sent| if sent { "released" } else { "not running" }.to_string()),
-            Some("quit") => send_to_resident(Command::Quit)
-                .map(|sent| if sent { "quit sent" } else { "not running" }.to_string()),
+            Some("quit") => watchdog::quit().map(|sent| {
+                if sent {
+                    "resident stopped"
+                } else {
+                    "not running"
+                }
+                .to_string()
+            }),
             _ => {
                 eprintln!(
                     "usage: easicam [show] [--debug] | easicam <resident|status|release|quit>"

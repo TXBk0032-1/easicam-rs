@@ -4,7 +4,7 @@
 
 use easicam::ipc::{self, Command, Request};
 use easicam::pipe::{IDLE_TIMEOUT, bind};
-use easicam::watchdog::{Outcome, Probe, launch_on, probe_on};
+use easicam::watchdog::{Outcome, Probe, launch_on, probe_on, quit_on};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -126,6 +126,44 @@ fn one_missed_ping_does_not_restart_the_resident() {
         Outcome::Shown
     );
     main_loop.join().unwrap();
+}
+
+const QUIT_FIXTURE_PIPE: &str = "EASICAM_TEST_QUIT_PIPE";
+
+#[test]
+fn quit_fixture() {
+    let Ok(name) = std::env::var(QUIT_FIXTURE_PIPE) else {
+        return;
+    };
+    let (tx, requests) = channel();
+    let listener = bind(&name).unwrap();
+    listener.lifecycle().starting();
+    thread::spawn(move || listener.serve(tx));
+    assert_eq!(
+        requests.recv_timeout(Duration::from_secs(5)).unwrap().cmd,
+        Command::Quit
+    );
+    thread::sleep(Duration::from_millis(300));
+}
+
+#[test]
+fn quit_waits_for_a_starting_resident_to_finish_cleanup() {
+    let name = format!(r"\\.\pipe\easicam-test-quit-{}", std::process::id());
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "quit_fixture"])
+        .env(QUIT_FIXTURE_PIPE, &name)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !matches!(probe_on(&name, TIMEOUT).unwrap(), Probe::Starting(_)) {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let start = Instant::now();
+    assert!(quit_on(&name, Duration::from_secs(3)).unwrap());
+    assert!(start.elapsed() >= Duration::from_millis(250));
+    assert!(child.try_wait().unwrap().unwrap().success());
+    assert!(!quit_on(&name, TIMEOUT).unwrap());
 }
 
 #[test]

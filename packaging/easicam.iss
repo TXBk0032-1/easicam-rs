@@ -36,9 +36,8 @@ UninstallDisplayName={#AppName}
 WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
-; The resident process keeps the exe open; [Code] asks it to quit first, and
-; the Restart Manager closes any copy left (another user's, a hung one).
-CloseApplications=force
+; 先请求常驻进程正常退出，其余占用交给 Restart Manager。
+CloseApplications=yes
 RestartApplications=no
 
 [Languages]
@@ -68,15 +67,25 @@ Filename: "{app}\{#AppExe}"; Description: "启动 {#AppName}"; Flags: nowait pos
 Filename: "{app}\{#AppExe}"; Parameters: "quit"; Flags: runhidden waituntilterminated; RunOnceId: "QuitResident"
 
 [Code]
-// Ask a running resident process to quit, so it releases the camera and ends
-// the session normally before its exe is replaced.
+// 用新版客户端等待常驻进程结束，兼顾只发送退出命令的旧版本。
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Exe: String;
+  Exe, QuitClient: String;
   Code: Integer;
 begin
   Result := '';
   Exe := ExpandConstant('{app}\{#AppExe}');
-  if FileExists(Exe) then
-    Exec(Exe, 'quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  if not FileExists(Exe) then
+    Exit;
+
+  ExtractTemporaryFile('{#AppExe}');
+  QuitClient := ExpandConstant('{tmp}\{#AppExe}');
+  if not ExecAsOriginalUser(QuitClient, 'quit', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+  begin
+    Log(Format('无法启动新版退出客户端，尝试已安装的客户端（%d）。', [Code]));
+    if not ExecAsOriginalUser(Exe, 'quit', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+      Log(Format('无法启动已安装的退出客户端（%d）。', [Code]));
+  end;
+  if Code <> 0 then
+    Log(Format('常驻进程退出客户端返回 %d。', [Code]));
 end;

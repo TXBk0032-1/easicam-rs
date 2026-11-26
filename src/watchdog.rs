@@ -209,6 +209,42 @@ pub fn probe(timeout: Duration) -> io::Result<Probe> {
     probe_on(&pipe_name()?, timeout)
 }
 
+/// 请求常驻进程正常退出，并等待 Windows 确认该进程已结束。
+pub fn quit() -> io::Result<bool> {
+    quit_on(&pipe_name()?, QUIT_TIMEOUT)
+}
+
+/// [`quit`] 的指定管道版本。
+pub fn quit_on(name: &str, timeout: Duration) -> io::Result<bool> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match connect(name, left.min(PING_TIMEOUT))? {
+            Connection::NoServer => return Ok(false),
+            Connection::Connected(mut file, process) => {
+                // 即使 UI 忙或正在初始化，管道仍能排队接收退出命令。
+                let (sent, result) = channel();
+                thread::spawn(move || {
+                    let _ = sent.send(ipc::write_command(&mut file, Command::Quit));
+                });
+                let left = deadline.saturating_duration_since(Instant::now());
+                match result.recv_timeout(left) {
+                    Ok(Err(error)) if !process.wait(Duration::ZERO)? => return Err(error),
+                    Err(_) if !process.wait(Duration::ZERO)? => return Err(quit_timeout()),
+                    _ => {}
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if process.wait(left)? {
+                    return Ok(true);
+                }
+                return Err(quit_timeout());
+            }
+            Connection::Busy if Instant::now() < deadline => thread::sleep(RETRY_INTERVAL),
+            Connection::Busy => return Err(quit_timeout()),
+        }
+    }
+}
+
 /// What the launcher did, for the caller to log.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
