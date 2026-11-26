@@ -88,6 +88,14 @@ impl SavedPhoto {
 pub struct Store {
     root: Arc<PathBuf>,
     state: Arc<Mutex<StoreState>>,
+    writers: Arc<StoreWriters>,
+}
+
+#[derive(Default)]
+struct StoreWriters {
+    settings: Mutex<()>,
+    registry: Mutex<()>,
+    recovery: Mutex<()>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -103,7 +111,7 @@ struct ManagedPhoto {
     duration_ms: Option<u64>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Registry {
     photos: Vec<ManagedPhoto>,
     last_cleanup_day: Option<String>,
@@ -179,13 +187,18 @@ impl Store {
         };
         let store = Self {
             root: Arc::new(root),
+            writers: Arc::new(StoreWriters::default()),
             state: Arc::new(Mutex::new(StoreState {
                 settings,
                 registry,
                 recovery_available,
             })),
         };
-        store.write_marker(true)?;
+        // 有恢复记录的会话需要保留标记。新快照写完前保留干净标记，
+        // 避免上次收尾未能删除的旧快照在再次启动后冒充新记录。
+        if recovery_available {
+            store.write_marker(true)?;
+        }
         Ok(store)
     }
 
@@ -209,13 +222,12 @@ impl Store {
         }
     }
 
-    /// Validates and atomically persists editable settings.
+    /// 验证并保存设置。照片目录在实际拍照或导入时创建。
     pub fn save_settings(&self, settings: Settings) -> io::Result<()> {
         validate_settings(&settings)?;
-        fs::create_dir_all(&settings.photo_dir)?;
-        let mut state = self.state.lock().map_err(lock_error)?;
+        let _writer = self.writers.settings.lock().map_err(lock_error)?;
         write_json_atomic(&self.root.join("settings.json"), &settings)?;
-        state.settings = settings;
+        self.state.lock().map_err(lock_error)?.settings = settings;
         Ok(())
     }
 
@@ -359,11 +371,15 @@ impl Store {
     }
 
     pub fn list_photos(&self) -> Vec<SavedPhoto> {
-        let state = self.state.lock().expect("store lock poisoned");
-        let mut photos: Vec<_> = state
+        let entries = self
+            .state
+            .lock()
+            .expect("store lock poisoned")
             .registry
             .photos
-            .iter()
+            .clone();
+        let mut photos: Vec<_> = entries
+            .into_iter()
             .filter_map(|entry| {
                 let path = entry.photo_root.join(&entry.relative_path);
                 fs::metadata(&path)
@@ -383,27 +399,22 @@ impl Store {
         photos
     }
 
-    /// Removes only the exact registered photo belonging to this store, and
-    /// refuses one whose path leads out of its photo folder.
+    /// 删除登记中的指定照片，拒绝删除指向照片目录之外的文件。
     pub fn delete_photo(&self, id: u64) -> io::Result<bool> {
-        let mut state = self.state.lock().map_err(lock_error)?;
-        let Some(index) = state
-            .registry
-            .photos
-            .iter()
-            .position(|entry| entry.id == id)
-        else {
+        let _writer = self.writers.registry.lock().map_err(lock_error)?;
+        let mut registry = self.state.lock().map_err(lock_error)?.registry.clone();
+        let Some(index) = registry.photos.iter().position(|entry| entry.id == id) else {
             return Ok(false);
         };
-        let entry = state.registry.photos[index].clone();
+        let entry = &registry.photos[index];
         match validated_managed_path(&entry.photo_root, &entry.relative_path)? {
             Managed::File(path) => fs::remove_file(path)?,
             Managed::Gone => {}
             Managed::Outside => return Err(outside_error()),
             Managed::Unavailable => return Err(unavailable_error()),
         }
-        state.registry.photos.remove(index);
-        persist_registry(&self.root, &state.registry)?;
+        registry.photos.remove(index);
+        self.publish_registry(registry, true)?;
         Ok(true)
     }
 
@@ -440,20 +451,19 @@ impl Store {
     }
 
     pub fn save_recovery<T: Serialize>(&self, payload: &T) -> io::Result<()> {
+        let _writer = self.writers.recovery.lock().map_err(lock_error)?;
         let record = Recovery {
             activity: Local::now(),
             payload,
         };
-        let mut state = self.state.lock().map_err(lock_error)?;
-        // Never write what could not be read back after a crash; the last
-        // snapshot that fits stays.
+        // 超出读取上限时保留上一次可恢复的快照。
         write_json_limited(
             &self.root.join("recovery.json"),
             &record,
             MAX_RECOVERY_BYTES,
         )?;
         self.write_marker(true)?;
-        state.recovery_available = true;
+        self.state.lock().map_err(lock_error)?.recovery_available = true;
         Ok(())
     }
 
@@ -465,6 +475,7 @@ impl Store {
 
     /// Loads recovery contents and the local time of their latest activity.
     pub fn load_recovery_record<T: DeserializeOwned>(&self) -> io::Result<Option<Recovery<T>>> {
+        let _writer = self.writers.recovery.lock().map_err(lock_error)?;
         if !self.state.lock().map_err(lock_error)?.recovery_available {
             return Ok(None);
         }
@@ -480,32 +491,44 @@ impl Store {
         Ok(Some(record))
     }
 
-    /// Ends the session, performs at most one safe retention cleanup per day,
-    /// and removes recovery data without touching retained photos.
+    /// 清除恢复快照，并独立处理到期照片。
     pub fn finish_session(&self) -> io::Result<()> {
-        // Record normal shutdown before optional maintenance, so a failed
-        // photo cleanup cannot offer an already-closed session for recovery.
-        let mut state = self.state.lock().map_err(lock_error)?;
-        self.write_marker(false)?;
-        {
-            state.recovery_available = false;
-            let today = Local::now().date_naive();
-            let today_key = today.format("%Y-%m-%d").to_string();
-            if state.registry.last_cleanup_day.as_deref() != Some(today_key.as_str()) {
-                let retention_days = state.settings.retention_days;
-                cleanup_expired(&mut state.registry, retention_days, today)?;
-                let previous_cleanup_day = state.registry.last_cleanup_day.replace(today_key);
-                if let Err(error) = persist_registry(&self.root, &state.registry) {
-                    state.registry.last_cleanup_day = previous_cleanup_day;
-                    return Err(error);
-                }
-            }
+        let recovery = self.finish_recovery();
+        let cleanup = self.maintain_registry();
+        recovery.and(cleanup)
+    }
+
+    fn finish_recovery(&self) -> io::Result<()> {
+        let _writer = self.writers.recovery.lock().map_err(lock_error)?;
+        self.state.lock().map_err(lock_error)?.recovery_available = false;
+        let marker = self.write_marker(false);
+        let remove = remove_if_present(&self.root.join("recovery.json"));
+        marker.and(remove)
+    }
+
+    fn maintain_registry(&self) -> io::Result<()> {
+        let _writer = self.writers.registry.lock().map_err(lock_error)?;
+        let (mut registry, retention_days) = {
+            let state = self.state.lock().map_err(lock_error)?;
+            (state.registry.clone(), state.settings.retention_days)
+        };
+        let today = Local::now().date_naive();
+        let today_key = today.format("%Y-%m-%d").to_string();
+        if registry.last_cleanup_day.as_deref() == Some(today_key.as_str()) {
+            return Ok(());
         }
-        let recovery = self.root.join("recovery.json");
-        if recovery.exists() {
-            fs::remove_file(recovery)?;
+        let previous_day = registry.last_cleanup_day.clone();
+        let cleanup = cleanup_expired(&mut registry, retention_days, today);
+        if cleanup.is_ok() {
+            registry.last_cleanup_day = Some(today_key);
         }
-        Ok(())
+        let persisted = persist_registry(&self.root, &registry);
+        if persisted.is_err() {
+            registry.last_cleanup_day = previous_day;
+        }
+        // 删除已经发生，即使登记表暂时写不进磁盘，列表也应反映结果。
+        self.state.lock().map_err(lock_error)?.registry = registry;
+        cleanup.and(persisted)
     }
 
     fn write_marker(&self, unclean: bool) -> io::Result<()> {
@@ -537,7 +560,6 @@ impl Store {
 
     fn register(&self, photo_root: &Path, photo: &SavedPhoto) -> io::Result<()> {
         let path = &photo.path;
-        let mut state = self.state.lock().map_err(lock_error)?;
         let relative_path = path
             .strip_prefix(photo_root)
             .map_err(|_| {
@@ -547,7 +569,9 @@ impl Store {
                 )
             })?
             .to_owned();
-        state.registry.photos.push(ManagedPhoto {
+        let _writer = self.writers.registry.lock().map_err(lock_error)?;
+        let mut registry = self.state.lock().map_err(lock_error)?.registry.clone();
+        registry.photos.push(ManagedPhoto {
             id: photo.id,
             photo_root: photo_root.to_owned(),
             relative_path,
@@ -556,12 +580,19 @@ impl Store {
             height: photo.height,
             duration_ms: photo.duration_ms,
         });
-        if let Err(err) = persist_registry(&self.root, &state.registry) {
-            state.registry.photos.pop();
+        if let Err(err) = self.publish_registry(registry, false) {
             let _ = fs::remove_file(path);
             return Err(err);
         }
         Ok(())
+    }
+
+    fn publish_registry(&self, registry: Registry, files_already_changed: bool) -> io::Result<()> {
+        let persisted = persist_registry(&self.root, &registry);
+        if persisted.is_ok() || files_already_changed {
+            self.state.lock().map_err(lock_error)?.registry = registry;
+        }
+        persisted
     }
 }
 
@@ -875,50 +906,55 @@ fn cleanup_expired(
     let Some(days) = retention else {
         return Ok(());
     };
-    // A hand-edited or damaged setting may reach past the calendar: then
-    // nothing is old enough.
+    // 手动设置的保留期可能超出日历的表示范围。
     let Some(cutoff) =
         chrono::TimeDelta::try_days(days as i64).and_then(|keep| today.checked_sub_signed(keep))
     else {
         return Ok(());
     };
-    let photos = std::mem::take(&mut registry.photos);
-    let mut keep = Vec::with_capacity(photos.len());
-    let mut entries = photos.into_iter();
-    while let Some(entry) = entries.next() {
-        if entry.created.date_naive() < cutoff {
-            let path = match validated_managed_path(&entry.photo_root, &entry.relative_path) {
-                Ok(Managed::File(path)) => path,
-                Ok(Managed::Gone) => continue,
-                // Kept, and listed: it is not deleted, so it is not forgotten.
-                // A photo folder that is not there (a removable drive not
-                // plugged in) is kept too, to be cleaned up once it is back.
-                Ok(Managed::Outside | Managed::Unavailable) => {
-                    keep.push(entry);
-                    continue;
-                }
-                Err(error) => {
-                    keep.push(entry);
-                    keep.extend(entries);
-                    registry.photos = keep;
-                    return Err(error);
-                }
-            };
-            match fs::remove_file(path) {
-                Ok(()) => continue,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    keep.push(entry);
-                    keep.extend(entries);
-                    registry.photos = keep;
-                    return Err(err);
-                }
+    let mut failures = 0;
+    let mut first_error = None;
+    registry.photos.retain(|entry| {
+        if entry.created.date_naive() >= cutoff {
+            return true;
+        }
+        let removed = match validated_managed_path(&entry.photo_root, &entry.relative_path) {
+            Ok(Managed::File(path)) => remove_if_present(&path).map(|()| true),
+            Ok(Managed::Gone) => Ok(true),
+            Ok(Managed::Outside | Managed::Unavailable) => Ok(false),
+            Err(error) => Err(error),
+        };
+        match removed {
+            Ok(removed) => !removed,
+            Err(error) => {
+                failures += 1;
+                first_error.get_or_insert_with(|| {
+                    io::Error::new(
+                        error.kind(),
+                        format!(
+                            "{}：{error}",
+                            entry.photo_root.join(&entry.relative_path).display()
+                        ),
+                    )
+                });
+                true
             }
         }
-        keep.push(entry);
+    });
+    if let Some(error) = first_error {
+        return Err(io::Error::new(
+            error.kind(),
+            format!("清理有 {failures} 个文件失败。{error}"),
+        ));
     }
-    registry.photos = keep;
     Ok(())
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 mod local_datetime {
@@ -1272,8 +1308,79 @@ mod tests {
         assert_eq!(record.activity.date_naive(), Local::now().date_naive());
         // Model a recovery file that could not be removed during clean exit.
         store.write_marker(false).unwrap();
-        let reopened = Store::at(root.join("config"), store.settings()).unwrap();
-        assert!(reopened.load_recovery::<Vec<u8>>().unwrap().is_none());
+        // 干净启动之后还没来得及保存新快照，又遇到断电。
+        for _ in 0..2 {
+            let reopened = Store::at(root.join("config"), store.settings()).unwrap();
+            assert!(reopened.load_recovery::<Vec<u8>>().unwrap().is_none());
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn settings_save_when_photo_directory_is_unavailable() {
+        let (store, root) = temp_store();
+        let mut settings = store.settings();
+        // 目录所在路径现在是文件，无法创建照片目录。
+        fs::write(&settings.photo_dir, b"blocked").unwrap();
+        settings.multi_touch_ink = false;
+        store.save_settings(settings).unwrap();
+        assert!(!store.settings().multi_touch_ink);
+        assert!(
+            !startup_settings(&root.join("config"))
+                .unwrap()
+                .multi_touch_ink
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn finish_session_keeps_scanning_after_a_file_cannot_be_deleted() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let (store, root) = temp_store();
+        let photo_root = store.settings().photo_dir;
+        let created = Local::now() - chrono::Duration::days(181);
+        let day = photo_root.join(created.format("%Y-%m-%d").to_string());
+        fs::create_dir_all(&day).unwrap();
+        for id in [1, 2] {
+            let path = day.join(format!("{id}.jpg"));
+            fs::write(&path, b"managed").unwrap();
+            store
+                .register(
+                    &photo_root,
+                    &SavedPhoto {
+                        id,
+                        path,
+                        width: 1,
+                        height: 1,
+                        created,
+                        duration_ms: None,
+                    },
+                )
+                .unwrap();
+        }
+        let first = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(day.join("1.jpg"))
+            .unwrap();
+        store.save_recovery(&1).unwrap();
+        assert!(store.finish_session().is_err());
+        assert!(!root.join("config/recovery.json").exists());
+        assert!(!day.join("2.jpg").exists());
+        assert_eq!(
+            store
+                .list_photos()
+                .iter()
+                .map(|photo| photo.id)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        drop(first);
+        store.finish_session().unwrap();
+        assert!(!day.join("1.jpg").exists());
         let _ = fs::remove_dir_all(root);
     }
 
