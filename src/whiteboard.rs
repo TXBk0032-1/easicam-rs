@@ -250,17 +250,24 @@ fn parse_version(body: &[u8], property: &str) -> io::Result<Version> {
         return Version::parse(version)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid EasiNote version"));
     }
-    let part = |name: &str| -> Option<u32> {
-        version
-            .get(name)
-            .and_then(Value::as_u64)
-            .and_then(|value| u32::try_from(value).ok())
+    // DataContractJsonSerializer 写入 System.Version 的私有字段。
+    // 版本未指定内部版本号或修订号时，对应字段为 -1。
+    let part = |field, alias, optional| -> io::Result<u32> {
+        match version.get(field).or_else(|| version.get(alias)) {
+            Some(value) if optional && value.as_i64() == Some(-1) => Ok(0),
+            None if optional => Ok(0),
+            Some(value) => value
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(invalid_version),
+            None => Err(invalid_version()),
+        }
     };
     Ok(Version {
-        major: part("Major").ok_or_else(invalid_version)?,
-        minor: part("Minor").ok_or_else(invalid_version)?,
-        build: part("Build").unwrap_or(0),
-        revision: part("Revision").unwrap_or(0),
+        major: part("_Major", "Major", false)?,
+        minor: part("_Minor", "Minor", false)?,
+        build: part("_Build", "Build", true)?,
+        revision: part("_Revision", "Revision", true)?,
     })
 }
 
@@ -377,7 +384,7 @@ mod tests {
             send_test_frame(
                 &mut stream,
                 RESPONSE_SERVER_INFO,
-                br#"{"Version":"3.0.0.0"}"#,
+                br#"{"Version":{"_Build":-1,"_Major":3,"_Minor":0,"_Revision":-1}}"#,
             );
             let (id, body) = receive_frame(&mut stream);
             assert_eq!(id, REQUEST_NOTE_INFO2);
@@ -388,7 +395,7 @@ mod tests {
             send_test_frame(
                 &mut stream,
                 RESPONSE_NOTE_INFO2,
-                br#"{"Version":"3.0.0.0"}"#,
+                br#"{"Version":{"_Build":2,"_Major":3,"_Minor":0,"_Revision":1}}"#,
             );
             let (id, body) = receive_frame(&mut stream);
             assert_eq!(id, INSERT_PICTURE);
