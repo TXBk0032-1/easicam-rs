@@ -17,6 +17,7 @@
 use crate::camera;
 use crate::canvas::{Canvas, Color, Rect};
 use crate::layout;
+use crate::live_texture::{AdapterId, CachedUpload, LiveTexture, Upload, UploadChoice};
 use crate::platform::DeviceCommand;
 use crate::render_canvas::{D2dCanvas, GdiCanvas};
 use crate::resident::Msg;
@@ -34,7 +35,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -1219,7 +1220,7 @@ impl Ui {
             return;
         }
         self.visible = true;
-        self.renderer = Renderer::create(hwnd);
+        self.renderer = Renderer::create(hwnd, &self.store);
         crate::diagnostic!("renderer: {}", self.renderer.name());
         if let Some(saved) = self.initial_recovery.take() {
             let prompt = format!(
@@ -1567,7 +1568,7 @@ impl Ui {
         if link.is_none() {
             self.current = None;
             if let Renderer::D2d(r) = &mut self.renderer {
-                r.bitmap = None;
+                r.clear_live();
             }
         }
     }
@@ -2428,7 +2429,7 @@ impl Ui {
             && unsafe { r.resize() }.is_err()
         {
             self.renderer = Renderer::Gdi;
-            self.renderer = Renderer::create(hwnd);
+            self.renderer = Renderer::create(hwnd, &self.store);
         }
         self.invalidate(hwnd);
     }
@@ -2622,7 +2623,7 @@ enum Renderer {
     Gdi,
 }
 impl Renderer {
-    fn create(hwnd: HWND) -> Self {
+    fn create(hwnd: HWND, store: &Store) -> Self {
         let forced = std::env::var("EASICAM_RENDERER")
             .unwrap_or_default()
             .to_ascii_lowercase();
@@ -2636,7 +2637,7 @@ impl Renderer {
                 ]
             };
             for &(driver, name) in drivers {
-                if let Ok(d) = unsafe { D2d::new(hwnd, driver, name) } {
+                if let Ok(d) = unsafe { D2d::new(hwnd, driver, name, store) } {
                     return Self::D2d(Box::new(d));
                 }
             }
@@ -2671,11 +2672,12 @@ struct D2d {
     upload_time: Duration,
     device: ID3D11Device,
     /// The two places a live frame can go; `self.bitmap` is the one in use.
-    live: Option<crate::live_texture::LiveTexture>,
+    live: Option<LiveTexture>,
     copied: Option<(ID2D1Bitmap1, u32, u32)>,
     /// Which of the two `self.bitmap` is, if any.
-    shown_way: Option<crate::live_texture::Upload>,
-    upload_choice: crate::live_texture::UploadChoice,
+    shown_way: Option<Upload>,
+    upload_choice: UploadChoice,
+    upload_cache: Option<(Store, AdapterId)>,
 }
 impl Drop for D2d {
     fn drop(&mut self) {
@@ -2691,7 +2693,12 @@ const BGRA_IGNORE: D2D1_PIXEL_FORMAT = D2D1_PIXEL_FORMAT {
     alphaMode: D2D1_ALPHA_MODE_IGNORE,
 };
 impl D2d {
-    unsafe fn new(hwnd: HWND, driver: D3D_DRIVER_TYPE, name: &'static str) -> Result<Self> {
+    unsafe fn new(
+        hwnd: HWND,
+        driver: D3D_DRIVER_TYPE,
+        name: &'static str,
+        store: &Store,
+    ) -> Result<Self> {
         unsafe {
             let mut device = None;
             D3D11CreateDevice(
@@ -2712,7 +2719,22 @@ impl D2d {
             let ctx = factory
                 .CreateDevice(&dxgi)?
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            let dxgi_factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+            let adapter = dxgi.GetAdapter()?;
+            let dxgi_factory: IDXGIFactory2 = adapter.GetParent()?;
+            let forced = UploadChoice::forced();
+            let upload_cache = if forced.is_none() && driver == D3D_DRIVER_TYPE_HARDWARE {
+                adapter.GetDesc().ok().map(|desc| {
+                    (
+                        store.clone(),
+                        [desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision],
+                    )
+                })
+            } else {
+                None
+            };
+            let cached = upload_cache
+                .as_ref()
+                .and_then(|(store, id)| store.cached_upload()?.matches(*id, SystemTime::now()));
             let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC {
@@ -2782,7 +2804,8 @@ impl D2d {
                 live: None,
                 copied: None,
                 shown_way: None,
-                upload_choice: crate::live_texture::UploadChoice::from_env(),
+                upload_choice: UploadChoice::new(forced.or(cached)),
+                upload_cache,
             };
             r.bind_target()?;
             Ok(r)
@@ -2851,33 +2874,27 @@ impl D2d {
             Ok(b)
         }
     }
-    /// Make `self.bitmap` show the live frame `f`. It is copied up when `upload`
-    /// says it is new, or when the bitmap it goes to was made or held another frame.
-    /// The first new frames go up both ways in turn to time them
-    /// ([`crate::live_texture::UploadChoice`]).
-    unsafe fn show_live(&mut self, f: &Frame, upload: bool) -> Result<()> {
-        use crate::live_texture::{LiveTexture, Upload};
-        let size = (f.width, f.height);
-        let way = self.upload_choice.next();
-        let stale = upload || self.shown_way != Some(way);
-        let started = Instant::now();
+    fn clear_live(&mut self) {
+        self.bitmap = None;
+        self.live = None;
+        self.copied = None;
+        self.shown_way = None;
+    }
+
+    /// 更新指定的上传资源。新建资源的耗时不计入测速。
+    unsafe fn upload_live(&mut self, f: &Frame, way: Upload, stale: bool) -> Result<bool> {
         let fresh;
         unsafe {
             match way {
                 Upload::Texture => {
-                    fresh = !matches!(&self.live, Some(t) if (t.width, t.height) == size);
+                    fresh = self.live.is_none();
                     if fresh {
-                        match LiveTexture::new(&self.device, &self.ctx, f.width, f.height) {
-                            Ok(t) => self.live = Some(t),
-                            Err(e) => {
-                                crate::diagnostic!(
-                                    "live texture unavailable, copying frames instead: {e}"
-                                );
-                                self.live = None;
-                                self.upload_choice.refuse(Upload::Texture);
-                                return self.show_live(f, true);
-                            }
-                        }
+                        self.live = Some(LiveTexture::new(
+                            &self.device,
+                            &self.ctx,
+                            f.width,
+                            f.height,
+                        )?);
                     }
                     let live = self.live.as_ref().unwrap();
                     if fresh || stale {
@@ -2886,7 +2903,7 @@ impl D2d {
                     self.bitmap = Some((live.bitmap.clone(), f.width, f.height));
                 }
                 Upload::Copy => {
-                    fresh = !matches!(&self.copied, Some((_, w, h)) if (*w, *h) == size);
+                    fresh = self.copied.is_none();
                     if fresh {
                         self.copied = Some((Self::bitmap_for(&self.ctx, f)?, f.width, f.height));
                     } else if stale {
@@ -2901,14 +2918,58 @@ impl D2d {
             }
         }
         self.shown_way = Some(way);
-        // A bitmap just made is not a fair time for its way.
-        if upload
-            && !fresh
-            && let Some(report) = self.upload_choice.record(way, started.elapsed())
+        Ok(fresh)
+    }
+
+    unsafe fn show_live(&mut self, f: &Frame, upload: bool) -> Result<()> {
+        if self
+            .bitmap
+            .as_ref()
+            .is_some_and(|(_, w, h)| (*w, *h) != (f.width, f.height))
         {
-            crate::diagnostic!("{report}");
+            self.clear_live();
         }
-        Ok(())
+        let mut save_choice = false;
+        loop {
+            let way = self.upload_choice.next();
+            let stale = upload || self.shown_way != Some(way);
+            let started = (upload && self.upload_choice.chosen().is_none()).then(Instant::now);
+            let fresh = match unsafe { self.upload_live(f, way, stale) } {
+                Ok(fresh) => fresh,
+                Err(e) if way == Upload::Texture => {
+                    crate::diagnostic!("live texture unavailable, copying frames instead: {e}");
+                    self.upload_choice.refuse(way);
+                    save_choice = true;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if !fresh
+                && let Some(started) = started
+                && let Some(report) = self.upload_choice.record(way, started.elapsed())
+            {
+                crate::diagnostic!("{report}");
+                save_choice = true;
+            }
+            if let Some(chosen) = self.upload_choice.chosen() {
+                // 最后一轮测速可能上传到了落选资源，先切回胜出的路径再释放。
+                if chosen != way {
+                    continue;
+                }
+                match chosen {
+                    Upload::Texture => self.copied = None,
+                    Upload::Copy => self.live = None,
+                }
+                if save_choice && let Some((store, adapter)) = &self.upload_cache {
+                    store.save_cached_upload(&CachedUpload::new(
+                        *adapter,
+                        chosen,
+                        SystemTime::now(),
+                    ));
+                }
+            }
+            return Ok(());
+        }
     }
     /// Draw `shown`; `upload` the live frame first when it is new.
     unsafe fn scene(&mut self, shown: Shown, upload: bool) -> Result<()> {
@@ -2933,10 +2994,7 @@ impl D2d {
             if let Some(f) = live {
                 self.show_live(f, upload)?;
             } else {
-                self.bitmap = None;
-                self.live = None;
-                self.copied = None;
-                self.shown_way = None;
+                self.clear_live();
             }
             self.upload_time = uploading.elapsed();
             self.photos.retain(|id, _| images.contains_key(id));

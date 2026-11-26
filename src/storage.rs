@@ -197,6 +197,18 @@ impl Store {
             .clone()
     }
 
+    #[cfg(windows)]
+    pub(crate) fn cached_upload(&self) -> Option<crate::live_texture::CachedUpload> {
+        read_json(&self.root.join("gpu-upload.json")).ok().flatten()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn save_cached_upload(&self, cache: &crate::live_texture::CachedUpload) {
+        if let Err(e) = write_json_atomic(&self.root.join("gpu-upload.json"), cache) {
+            crate::diagnostic!("无法保存 GPU 上传方式：{e}");
+        }
+    }
+
     /// Validates and atomically persists editable settings.
     pub fn save_settings(&self, settings: Settings) -> io::Result<()> {
         validate_settings(&settings)?;

@@ -7,7 +7,8 @@
 //! fresh memory while the old contents are still in use. Which is faster depends
 //! on the GPU; [`benchmark`] (`easicam probe --upload`) times both.
 
-use std::time::{Duration, Instant};
+use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, E_UNEXPECTED, HMODULE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT,
@@ -120,12 +121,43 @@ impl LiveTexture {
 }
 
 /// A way the window gets live frames onto the GPU.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Upload {
     /// `ID2D1Bitmap1::CopyFromMemory`: fastest on the discrete GPU tried.
     Copy,
     /// [`LiveTexture`]: meant for integrated GPUs, whose copies were slow.
     Texture,
+}
+
+/// 显卡的硬件标识，可跨重启复用。
+pub(crate) type AdapterId = [u32; 4];
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct CachedUpload {
+    adapter: AdapterId,
+    tested_at: u64,
+    way: Upload,
+}
+
+impl CachedUpload {
+    const MAX_AGE: Duration = Duration::from_hours(24 * 30);
+
+    pub(crate) fn new(adapter: AdapterId, way: Upload, now: SystemTime) -> Self {
+        Self {
+            adapter,
+            tested_at: now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+            way,
+        }
+    }
+
+    pub(crate) fn matches(&self, adapter: AdapterId, now: SystemTime) -> Option<Upload> {
+        let age = now
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_secs()
+            .checked_sub(self.tested_at)?;
+        (self.adapter == adapter && age < Self::MAX_AGE.as_secs()).then_some(self.way)
+    }
 }
 
 /// Times both ways on the first new frames and settles on the faster, unless
@@ -148,12 +180,16 @@ impl UploadChoice {
         }
     }
 
-    pub fn from_env() -> Self {
-        Self::new(match std::env::var("EASICAM_UPLOAD").as_deref() {
+    pub fn forced() -> Option<Upload> {
+        match std::env::var("EASICAM_UPLOAD").as_deref() {
             Ok("copy") => Some(Upload::Copy),
             Ok("texture") => Some(Upload::Texture),
             _ => None,
-        })
+        }
+    }
+
+    pub fn chosen(&self) -> Option<Upload> {
+        self.chosen
     }
 
     /// The way to show the current frame; changes only when [`Self::record`] or
@@ -322,6 +358,22 @@ pub fn benchmark(width: u32, height: u32, runs: u32) -> Result<Vec<String>> {
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+
+    #[test]
+    fn cached_upload_requires_same_adapter_and_recent_measurement() {
+        let tested = UNIX_EPOCH + Duration::from_hours(24 * 60);
+        let adapter = [0x10de, 2, 3, 4];
+        let cache = CachedUpload::new(adapter, Upload::Copy, tested);
+        let cache: CachedUpload =
+            serde_json::from_slice(&serde_json::to_vec(&cache).unwrap()).unwrap();
+        assert_eq!(cache.matches(adapter, tested), Some(Upload::Copy));
+        assert_eq!(cache.matches([0x8086, 2, 3, 4], tested), None);
+        assert_eq!(cache.matches(adapter, tested + CachedUpload::MAX_AGE), None);
+        assert_eq!(
+            cache.matches(adapter, tested - Duration::from_secs(1)),
+            None
+        );
+    }
 
     /// Draw `live` 1:1 onto a target and read the target back.
     fn drawn(ctx: &ID2D1DeviceContext, live: &LiveTexture) -> Vec<u8> {
