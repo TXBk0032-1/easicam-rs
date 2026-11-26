@@ -138,8 +138,6 @@ pub struct Camera {
     link: String,
     /// Shared with the HID session, which applies the state the device reports.
     light: Arc<LightState>,
-    /// 摄像头解码及转换的累计耗时。
-    pub convert_time: std::cell::Cell<std::time::Duration>,
 }
 
 const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -245,7 +243,6 @@ impl Camera {
                 pid,
                 link: dev.link.clone(),
                 light: Arc::default(),
-                convert_time: Default::default(),
             })
         }
     }
@@ -293,7 +290,7 @@ impl Camera {
     }
 
     /// Block for the next sample and copy it into `out` (length [`Self::frame_len`]).
-    pub fn read(&self, out: &mut [u8]) -> Read {
+    pub fn read(&self, out: &mut [u8], convert_time: Option<&mut std::time::Duration>) -> Read {
         unsafe {
             let mut flags = 0u32;
             let mut sample = None;
@@ -328,13 +325,14 @@ impl Camera {
             let Some(sample) = sample else {
                 return Read::Nothing;
             };
-            let started = std::time::Instant::now();
+            let started = convert_time.is_some().then(std::time::Instant::now);
             let copied = match &self.output {
                 Output::Mjpeg { wic, failed } => self.decode(&sample, wic, failed, out),
                 Output::Yuy2 { stride, color } => self.convert(&sample, *stride, *color, out),
             };
-            self.convert_time
-                .set(self.convert_time.get() + started.elapsed());
+            if let (Some(convert_time), Some(started)) = (convert_time, started) {
+                *convert_time = started.elapsed();
+            }
             copied
         }
     }

@@ -11,6 +11,7 @@ pub const PERIOD: Duration = Duration::from_secs(10);
 /// Timings of named stages since the last report.
 pub struct Meter {
     name: &'static str,
+    enabled: bool,
     since: Instant,
     stages: Vec<Stage>,
 }
@@ -24,19 +25,37 @@ struct Stage {
 
 impl Meter {
     pub fn new(name: &'static str) -> Self {
-        Self::starting(name, Instant::now())
+        Self {
+            enabled: false,
+            ..Self::starting(name, Instant::now())
+        }
     }
 
     fn starting(name: &'static str, since: Instant) -> Self {
         Self {
             name,
+            enabled: true,
             since,
             stages: Vec::new(),
         }
     }
 
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            self.restart();
+        }
+    }
+
+    pub fn start_timing(&self) -> Option<Instant> {
+        self.enabled.then(Instant::now)
+    }
+
     /// One run of `label` that took `took`.
     pub fn add(&mut self, label: &'static str, took: Duration) {
+        if !self.enabled {
+            return;
+        }
         let stage = match self.stages.iter().position(|s| s.label == label) {
             Some(i) => &mut self.stages[i],
             None => {
@@ -67,7 +86,9 @@ impl Meter {
 
     /// Write the report to the diagnostic log once a period has passed.
     pub fn tick(&mut self) {
-        if let Some(line) = self.report_at(Instant::now()) {
+        if self.enabled
+            && let Some(line) = self.report_at(Instant::now())
+        {
             crate::diagnostic!("{line}");
         }
     }
@@ -109,6 +130,20 @@ impl Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collects_only_while_enabled_and_resets_when_toggled() {
+        let mut meter = Meter::new("capture");
+        meter.count("off");
+        assert!(meter.start_timing().is_none());
+        assert!(meter.stages.is_empty());
+        meter.set_enabled(true);
+        meter.count("on");
+        assert!(meter.start_timing().is_some());
+        assert_eq!(meter.stages.len(), 1);
+        meter.set_enabled(false);
+        assert!(meter.stages.is_empty());
+    }
 
     #[test]
     fn reports_rates_and_times_after_a_period() {

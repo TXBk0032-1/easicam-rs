@@ -5,6 +5,7 @@
 //! - `easicam status`    probe the resident process
 //! - `easicam release`   ask the resident process to release the camera
 //! - `easicam quit`      ask the resident process to exit
+//! - `easicam --debug`  打开展台窗口并开启直播性能统计
 //!
 //! The resident process drives the real presenter window and Media Foundation capture
 //! ([`easicam::platform::LivePlatform`]).
@@ -110,10 +111,14 @@ mod win {
 
     pub fn main() -> ExitCode {
         easicam::diagnostics::install_panic_hook();
-        let result = match std::env::args().nth(1).as_deref() {
+        let mut args = std::env::args().skip(1);
+        let action = args.next();
+        let result = match action.as_deref() {
             Some("resident") => run_resident().map(|_| "resident stopped".to_string()),
-            None | Some("show") => {
-                watchdog::launch(spawn_resident, PING_TIMEOUT).map(|o| format!("{o:?}"))
+            None | Some("show" | "--debug") => {
+                let debug = action.as_deref() == Some("--debug")
+                    || args.next().as_deref() == Some("--debug");
+                watchdog::launch(spawn_resident, PING_TIMEOUT, debug).map(|o| format!("{o:?}"))
             }
             Some("status") => watchdog::probe(PING_TIMEOUT).map(|p| match p {
                 Probe::Alive(_) => "alive".to_string(),
@@ -126,7 +131,9 @@ mod win {
             Some("quit") => send_to_resident(Command::Quit)
                 .map(|sent| if sent { "quit sent" } else { "not running" }.to_string()),
             _ => {
-                eprintln!("usage: easicam <resident|show|status|release|quit>");
+                eprintln!(
+                    "usage: easicam [show] [--debug] | easicam <resident|status|release|quit>"
+                );
                 return ExitCode::from(2);
             }
         };

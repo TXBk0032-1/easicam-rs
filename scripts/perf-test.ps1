@@ -68,7 +68,7 @@ try {
     } else {
         $env:EASICAM_UPLOAD = $Upload
     }
-    Start-Process -FilePath $exePath -ArgumentList 'show'
+    Start-Process -FilePath $exePath -ArgumentList 'show', '--debug'
     Write-Host "Use the app now at the resolution to check (writing on it too, if you like)."
     Start-Sleep -Seconds $WindowSeconds
     Get-Content -LiteralPath $log -Encoding UTF8 |

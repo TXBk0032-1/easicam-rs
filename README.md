@@ -45,6 +45,7 @@ cargo build --release
 | 命令 | 用途 |
 | --- | --- |
 | `easicam.exe` / `easicam.exe show` | 显示窗口，必要时启动常驻进程 |
+| `easicam.exe --debug` / `easicam.exe show --debug` | 显示窗口并开启本次直播的性能统计 |
 | `easicam.exe resident` | 直接运行常驻进程，供启动器或诊断使用 |
 | `easicam.exe status` | 查询常驻进程是否响应 |
 | `easicam.exe release` | 请求释放摄像头，供旧版展台接管 |
@@ -76,7 +77,7 @@ cargo build --release
 
 诊断日志位于 `%APPDATA%\easicam\logs`，记录操作、错误和崩溃信息，包含本地时间和进程号。`current.log` 和 `previous.log` 各最多 5 MiB，总量不超过 10 MiB。反馈问题时请附上这两个文件。
 
-直播时日志每 10 秒记录采集和渲染各环节的帧数与耗时。画面卡顿时，可在接展台的电脑上运行以下脚本，在窗口内选择要测试的分辨率。脚本会把这段时间的 `perf` 日志写入报告。
+直播性能统计默认关闭。用 `easicam.exe --debug` 唤起窗口后，日志每 10 秒记录采集和渲染各环节的帧数与耗时。普通唤起或关窗时关闭统计。画面卡顿时，可在接展台的电脑上运行以下脚本，在窗口内选择要测试的分辨率。脚本会自动开启统计并把这段时间的 `perf` 日志写入报告。
 
 ```powershell
 .\scripts\perf-test.ps1 -Exe .\easicam.exe

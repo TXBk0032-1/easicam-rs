@@ -17,6 +17,7 @@ use crate::state::{Effect, Event};
 use crate::view::{LiveFrame, Shared, View, WM_APP_DEVICE, WM_APP_FRAME, WM_APP_HIDE, WM_APP_SHOW};
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -149,6 +150,10 @@ impl LivePlatform {
 }
 
 impl Platform for LivePlatform {
+    fn set_perf_logging(&mut self, enabled: bool) {
+        self.shared.perf_logging.store(enabled, Ordering::Relaxed);
+    }
+
     fn after_release(&mut self, reply: Sender<Command>) {
         // The capture thread closes the camera in order; without it there is
         // no answer, and the pipe gives up on the release.
@@ -459,30 +464,35 @@ impl Capture {
         let Some(cam) = &self.cam else {
             return Read::Lost;
         };
+        self.perf
+            .set_enabled(self.shared.perf_logging.load(Ordering::Relaxed));
         let pool = self
             .pool
             .get_or_insert_with(|| FramePool::new(POOL_FRAMES, cam.frame_len()));
         let buffer = pool.acquire().or_else(|| {
             // 窗口来不及取帧时等待回收，限制同时在途的帧数。
-            let started = std::time::Instant::now();
+            let started = self.perf.start_timing();
             let buffer = pool.wait_for_buffer(Duration::from_millis(100));
-            self.perf.add("waiting for the window", started.elapsed());
+            if let Some(started) = started {
+                self.perf.add("waiting for the window", started.elapsed());
+            }
             buffer
         });
         let Some(buf) = buffer else {
             return Read::Nothing;
         };
         let mut frame = LiveFrame::new(buf, cam.width, cam.height, pool.recycler());
-        let converted = cam.convert_time.get();
-        let started = std::time::Instant::now();
-        let r = cam.read(&mut frame.frame.data);
-        let took = started.elapsed();
+        let started = self.perf.start_timing();
+        let mut convert = Duration::ZERO;
+        let r = cam.read(&mut frame.frame.data, started.map(|_| &mut convert));
         if r != Read::Frame {
             return r;
         }
-        let convert = cam.convert_time.get() - converted;
-        self.perf.add("read", took - convert);
-        self.perf.add("convert", convert);
+        if let Some(started) = started {
+            self.perf
+                .add("read", started.elapsed().saturating_sub(convert));
+            self.perf.add("convert", convert);
+        }
         if self.shared.frame.lock().unwrap().replace(frame).is_some() {
             // The window had not taken the last frame yet.
             self.perf.count("replaced before shown");

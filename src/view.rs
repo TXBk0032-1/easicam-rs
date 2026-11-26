@@ -31,7 +31,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -144,6 +144,7 @@ impl Drop for LiveFrame {
 #[derive(Default)]
 pub struct Shared {
     pub frame: Mutex<Option<LiveFrame>>,
+    pub perf_logging: AtomicBool,
     pub link: Mutex<Option<(String, u32)>>,
     pub controls: Mutex<Option<Sender<DeviceCommand>>>,
     pub devices: Mutex<Vec<(String, String)>>,
@@ -559,7 +560,7 @@ struct Ui {
     /// A camera frame arrived since the last render and must be uploaded.
     upload: bool,
     /// When the frame waiting for upload arrived.
-    frame_at: Instant,
+    frame_at: Option<Instant>,
     /// How long the live picture takes from arrival to the screen.
     perf: crate::perf::Meter,
     dirty: bool,
@@ -690,7 +691,7 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
             guessing: false,
             frame_cost: FRAME_COST,
             upload: false,
-            frame_at: Instant::now(),
+            frame_at: None,
             perf: crate::perf::Meter::new("window"),
             dirty: false,
             last_snapshot: Instant::now(),
@@ -1288,6 +1289,8 @@ impl Ui {
     fn hidden(&mut self, hwnd: HWND) {
         self.exit_scan(hwnd);
         self.visible = false;
+        self.perf.set_enabled(false);
+        self.frame_at = None;
         // A held picture never outlives the window (it would look like a hang).
         self.frozen = false;
         self.touches = Touches::default();
@@ -1621,11 +1624,14 @@ impl Ui {
             return;
         }
         self.current = Some(frame);
+        self.perf
+            .set_enabled(self.shared.perf_logging.load(Ordering::Relaxed));
         self.perf.count("frame taken");
         if self.upload {
             self.perf.count("replaced before drawn");
-        } else {
-            self.frame_at = Instant::now();
+        }
+        if !self.upload || self.frame_at.is_none() {
+            self.frame_at = self.perf.start_timing();
         }
         self.model.has_frame = true;
         // Rendered with the next WM_PAINT, after pending input, so a busy camera
@@ -2462,7 +2468,13 @@ impl Ui {
         let Renderer::D2d(r) = &mut self.renderer else {
             return;
         };
-        let started = Instant::now();
+        self.perf
+            .set_enabled(self.shared.perf_logging.load(Ordering::Relaxed));
+        let started = if upload && live.is_some() {
+            self.perf.start_timing()
+        } else {
+            None
+        };
         if let Err(e) = unsafe {
             r.scene(
                 Shown {
@@ -2482,6 +2494,7 @@ impl Ui {
                     erasers: &erasers,
                 },
                 upload,
+                started.is_some(),
             )
         } {
             crate::diagnostic!("render failed: {e}");
@@ -2490,12 +2503,17 @@ impl Ui {
         } else {
             self.guessing = !tips.is_empty();
             self.fresh.clear();
-            if upload && live.is_some() {
+            if let Some(started) = started {
                 self.perf.add("upload", r.upload_time);
                 self.perf.add("draw with the new frame", started.elapsed());
-                self.perf.add("arrival to drawn", self.frame_at.elapsed());
+                if let Some(frame_at) = self.frame_at {
+                    self.perf.add("arrival to drawn", frame_at.elapsed());
+                }
                 self.perf.tick();
             }
+        }
+        if upload {
+            self.frame_at = None;
         }
     }
     /// Wait until the swap chain takes a frame without queueing it, and say
@@ -2972,7 +2990,7 @@ impl D2d {
         }
     }
     /// Draw `shown`; `upload` the live frame first when it is new.
-    unsafe fn scene(&mut self, shown: Shown, upload: bool) -> Result<()> {
+    unsafe fn scene(&mut self, shown: Shown, upload: bool, measure: bool) -> Result<()> {
         let Shown {
             live,
             outline,
@@ -2990,13 +3008,15 @@ impl D2d {
             erasers,
         } = shown;
         unsafe {
-            let uploading = Instant::now();
+            let uploading = measure.then(Instant::now);
             if let Some(f) = live {
                 self.show_live(f, upload)?;
             } else {
                 self.clear_live();
             }
-            self.upload_time = uploading.elapsed();
+            if let Some(uploading) = uploading {
+                self.upload_time = uploading.elapsed();
+            }
             self.photos.retain(|id, _| images.contains_key(id));
             for (id, f) in images {
                 // A video's new picture goes into its bitmap when it fits.

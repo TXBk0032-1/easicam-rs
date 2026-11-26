@@ -24,6 +24,8 @@ pub const MAX_FRAME_LEN: u32 = 64 * 1024;
 pub enum Command {
     /// Show the window (desktop icon).
     Show,
+    /// 显示窗口并开启本次直播的性能统计。
+    ShowDebug,
     /// Close the window and return to the resident state.
     Hide,
     /// Release the camera so the old application can use it (Q1).
@@ -44,6 +46,7 @@ impl Command {
             Command::Ping => 4,
             Command::Pong => 5,
             Command::Quit => 6,
+            Command::ShowDebug => 7,
         }
     }
 
@@ -55,6 +58,7 @@ impl Command {
             4 => Command::Ping,
             5 => Command::Pong,
             6 => Command::Quit,
+            7 => Command::ShowDebug,
             _ => return None,
         })
     }
@@ -152,8 +156,9 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    const ALL: [Command; 6] = [
+    const ALL: [Command; 7] = [
         Command::Show,
+        Command::ShowDebug,
         Command::Hide,
         Command::Release,
         Command::Ping,

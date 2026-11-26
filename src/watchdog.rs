@@ -154,8 +154,12 @@ pub enum Outcome {
 /// Ensure a healthy resident process exists and ask it to show the window.
 ///
 /// `spawn` starts a new resident process. `timeout` is the ping timeout.
-pub fn launch(spawn: impl Fn() -> io::Result<()>, timeout: Duration) -> io::Result<Outcome> {
-    launch_on(&pipe_name()?, spawn, timeout)
+pub fn launch(
+    spawn: impl Fn() -> io::Result<()>,
+    timeout: Duration,
+    debug: bool,
+) -> io::Result<Outcome> {
+    launch_on(&pipe_name()?, spawn, timeout, debug)
 }
 
 /// [`launch`] on the pipe `name`.
@@ -163,20 +167,26 @@ pub fn launch_on(
     name: &str,
     spawn: impl Fn() -> io::Result<()>,
     timeout: Duration,
+    debug: bool,
 ) -> io::Result<Outcome> {
+    let show = if debug {
+        Command::ShowDebug
+    } else {
+        Command::Show
+    };
     match probe_on(name, timeout)? {
         Probe::Alive(mut file) => {
-            ipc::write_command(&mut file, Command::Show)?;
+            ipc::write_command(&mut file, show)?;
             Ok(Outcome::Shown)
         }
         Probe::NoServer => {
             spawn()?;
-            show_when_ready(name, timeout)?;
+            show_when_ready(name, timeout, show)?;
             Ok(Outcome::Started)
         }
         Probe::Busy => {
             // The running process is fine; wait for an instance and show it there.
-            show_when_ready(name, timeout)?;
+            show_when_ready(name, timeout, show)?;
             Ok(Outcome::Shown)
         }
         Probe::Unresponsive { pid } => {
@@ -184,18 +194,18 @@ pub fn launch_on(
                 kill_process(pid)?;
             }
             spawn()?;
-            show_when_ready(name, timeout)?;
+            show_when_ready(name, timeout, show)?;
             Ok(Outcome::Restarted)
         }
     }
 }
 
-/// Wait for a resident process to answer, then send `Show`.
-fn show_when_ready(name: &str, timeout: Duration) -> io::Result<()> {
+/// 等待常驻进程响应，再发送本次的唤起命令。
+fn show_when_ready(name: &str, timeout: Duration, show: Command) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match probe_on(name, timeout)? {
-            Probe::Alive(mut file) => return ipc::write_command(&mut file, Command::Show),
+            Probe::Alive(mut file) => return ipc::write_command(&mut file, show),
             Probe::NoServer | Probe::Busy | Probe::Unresponsive { .. }
                 if Instant::now() < deadline =>
             {

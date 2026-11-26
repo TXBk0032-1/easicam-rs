@@ -190,7 +190,7 @@ fn a_launch_waits_for_idle_clients_instead_of_starting_another_process() {
     use crate::watchdog::{Outcome, launch_on};
     use std::sync::atomic::AtomicUsize;
 
-    let (name, _seen) = server("launch-full");
+    let (name, seen) = server("launch-full");
     let held: Vec<File> = (0..MAX_INSTANCES)
         .map(|_| connect(&name).unwrap())
         .collect();
@@ -203,9 +203,18 @@ fn a_launch_waits_for_idle_clients_instead_of_starting_another_process() {
             Ok(())
         },
         Duration::from_millis(200),
+        true,
     )
     .unwrap();
     assert_eq!(outcome, Outcome::Shown);
+    assert_eq!(
+        seen.recv_timeout(Duration::from_secs(2)).unwrap(),
+        Command::Ping
+    );
+    assert_eq!(
+        seen.recv_timeout(Duration::from_secs(2)).unwrap(),
+        Command::ShowDebug
+    );
     assert_eq!(
         spawned.load(Ordering::SeqCst),
         0,

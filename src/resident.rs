@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 pub trait Platform {
     /// Perform one effect. Never called with `ScheduleRetry` or `CancelRetry`.
     fn perform(&mut self, effect: Effect);
+    fn set_perf_logging(&mut self, _enabled: bool) {}
     /// Answer `reply` with [`Command::Pong`] once the camera release queued
     /// before has finished. It must not wait for that here: the loop keeps
     /// answering pings meanwhile, or the launcher takes the resident process
@@ -137,7 +138,11 @@ impl<P: Platform> Resident<P> {
                         }
                     }
                     Command::Pong => {}
-                    Command::Show => self.apply(Event::Show),
+                    Command::Show | Command::ShowDebug => {
+                        self.platform
+                            .set_perf_logging(req.cmd == Command::ShowDebug);
+                        self.apply(Event::Show);
+                    }
                     Command::Hide => self.apply(Event::Hide),
                     Command::Release => {
                         self.apply(Event::Release);
@@ -151,6 +156,9 @@ impl<P: Platform> Resident<P> {
     }
 
     fn apply(&mut self, event: Event) {
+        if matches!(event, Event::Hide | Event::Release) {
+            self.platform.set_perf_logging(false);
+        }
         for effect in self.machine.handle(event) {
             match effect {
                 Effect::ScheduleRetry(after) => self.retry_at = Some(Instant::now() + after),
