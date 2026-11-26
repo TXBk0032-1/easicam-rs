@@ -6,6 +6,7 @@
 use chrono::{DateTime, Local, NaiveDate};
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -109,12 +110,17 @@ struct ManagedPhoto {
     height: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     duration_ms: Option<u64>,
+    // 扫描只按目录和文件名推断归属，自动清理须跳过这类条目。
+    #[serde(default)]
+    inferred: bool,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Registry {
     photos: Vec<ManagedPhoto>,
     last_cleanup_day: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rebuild_pending: Vec<PathBuf>,
 }
 
 struct StoreState {
@@ -142,8 +148,7 @@ impl Store {
         startup_settings(&root)
     }
 
-    /// Opens the per-user store and marks this process session as unclean until
-    /// `finish_session` is called.
+    /// 打开当前用户的存储，恢复标记随快照写入和会话结束更新。
     pub fn open() -> io::Result<Self> {
         let root = config_dir()?;
         let settings = startup_settings(&root)?;
@@ -156,26 +161,33 @@ impl Store {
         let root = root.into();
         validate_settings(&settings)?;
         fs::create_dir_all(&root)?;
-        // A removable/unwritable photo directory must not prevent opening the
-        // window and choosing another location. Saving creates it on demand.
         let registry_path = root.join("managed-photos.json");
-        let registry = match read_json::<Registry>(&registry_path) {
-            // The photos are still in their folder: register them again from it.
-            // Without the folder (a drive not plugged in) there is nothing to
-            // rebuild from, so the damaged file stays for the next start.
-            Err(e) if e.kind() == io::ErrorKind::InvalidData && settings.photo_dir.is_dir() => {
-                set_aside(&registry_path, &e);
-                let registry = scan_photos(&settings.photo_dir);
-                if let Err(e) = persist_registry(&root, &registry)
+        let (mut registry, damaged) = match read_json::<Registry>(&registry_path) {
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                // 先留存损坏文件，再原子发布带待重建目录的新登记表。
+                let backup = damaged_path(&registry_path);
+                if let Err(e) = fs::hard_link(&registry_path, &backup)
+                    .or_else(|_| fs::copy(&registry_path, &backup).map(|_| ()))
                     && !cfg!(test)
                 {
-                    crate::diagnostic!("rebuilt photo registry not saved: {e}");
+                    crate::diagnostic!("照片登记表副本留存失败：{e}");
                 }
-                registry
+                (
+                    Registry {
+                        rebuild_pending: vec![settings.photo_dir.clone()],
+                        ..Registry::default()
+                    },
+                    true,
+                )
             }
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => Registry::default(),
-            registry => registry?.unwrap_or_default(),
+            registry => (registry?.unwrap_or_default(), false),
         };
+        if (rebuild_pending(&mut registry) || damaged)
+            && let Err(e) = persist_registry(&root, &registry)
+            && !cfg!(test)
+        {
+            crate::diagnostic!("照片登记表恢复结果未保存：{e}");
+        }
         // A marker cut short by a power cut was being written while the
         // program ran: the session it belongs to did not end cleanly.
         let recovery_available = match read_json::<SessionMarker>(&root.join("session.json")) {
@@ -514,7 +526,11 @@ impl Store {
         };
         let today = Local::now().date_naive();
         let today_key = today.format("%Y-%m-%d").to_string();
+        let rebuilt = rebuild_pending(&mut registry);
         if registry.last_cleanup_day.as_deref() == Some(today_key.as_str()) {
+            if rebuilt {
+                self.publish_registry(registry, false)?;
+            }
             return Ok(());
         }
         let previous_day = registry.last_cleanup_day.clone();
@@ -579,6 +595,7 @@ impl Store {
             width: photo.width,
             height: photo.height,
             duration_ms: photo.duration_ms,
+            inferred: false,
         });
         if let Err(err) = self.publish_registry(registry, false) {
             let _ = fs::remove_file(path);
@@ -817,11 +834,14 @@ fn decode_image_as(path: &Path) -> io::Result<(DynamicImage, ImageFormat)> {
     Ok((image, format))
 }
 
-/// The photos the store wrote into `photo_root`, for a registry that was lost:
-/// pictures named `<day>/<id>.<extension>`, taken on that day.
-fn scan_photos(photo_root: &Path) -> Registry {
+/// 重建丢失的登记表时，找出符合日期和编号命名规则的候选文件。
+fn scan_photos(photo_root: &Path) -> io::Result<Vec<ManagedPhoto>> {
     let mut photos: Vec<ManagedPhoto> = vec![];
-    for day in fs::read_dir(photo_root).into_iter().flatten().flatten() {
+    for day in fs::read_dir(photo_root)? {
+        let day = day?;
+        if !is_plain_dir(&day)? {
+            continue;
+        }
         let day_name = day.file_name();
         let Some(date) = day_name
             .to_str()
@@ -829,7 +849,8 @@ fn scan_photos(photo_root: &Path) -> Registry {
         else {
             continue;
         };
-        for file in fs::read_dir(day.path()).into_iter().flatten().flatten() {
+        for file in fs::read_dir(day.path())? {
+            let file = file?;
             let path = file.path();
             let Some(id) = path
                 .file_stem()
@@ -845,7 +866,7 @@ fn scan_photos(photo_root: &Path) -> Registry {
                     .any(|x| e.eq_ignore_ascii_case(x))
             });
             let video = is_video_path(&path);
-            if !(ours || video) || !file.file_type().is_ok_and(|t| t.is_file()) {
+            if !(ours || video) || !file.file_type()?.is_file() {
                 continue;
             }
             let dimensions = if video {
@@ -876,9 +897,6 @@ fn scan_photos(photo_root: &Path) -> Registry {
             else {
                 continue;
             };
-            if photos.iter().any(|p| p.id == id) {
-                continue;
-            }
             photos.push(ManagedPhoto {
                 id,
                 photo_root: photo_root.to_owned(),
@@ -888,14 +906,53 @@ fn scan_photos(photo_root: &Path) -> Registry {
                 height,
                 // The duration of a video is not recorded in the directory scan.
                 duration_ms: None,
+                inferred: true,
             });
         }
     }
     photos.sort_by_key(|p| p.created);
-    Registry {
-        photos,
-        last_cleanup_day: None,
+    Ok(photos)
+}
+
+fn rebuild_pending(registry: &mut Registry) -> bool {
+    let mut rebuilt = false;
+    let mut ids: HashSet<_> = registry.photos.iter().map(|entry| entry.id).collect();
+    let mut paths: HashSet<_> = registry
+        .photos
+        .iter()
+        .map(|entry| (entry.photo_root.clone(), entry.relative_path.clone()))
+        .collect();
+    registry.rebuild_pending.retain(|root| {
+        let Ok(entries) = scan_photos(root) else {
+            return true;
+        };
+        for mut entry in entries {
+            if !paths.insert((entry.photo_root.clone(), entry.relative_path.clone())) {
+                continue;
+            }
+            while !ids.insert(entry.id) {
+                entry.id = unique_id();
+            }
+            registry.photos.push(entry);
+        }
+        rebuilt = true;
+        false
+    });
+    rebuilt
+}
+
+fn is_plain_dir(entry: &fs::DirEntry) -> io::Result<bool> {
+    if !entry.file_type()?.is_dir() {
+        return Ok(false);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        return Ok(entry.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0);
+    }
+    #[cfg(not(windows))]
+    Ok(true)
 }
 
 fn cleanup_expired(
@@ -915,7 +972,7 @@ fn cleanup_expired(
     let mut failures = 0;
     let mut first_error = None;
     registry.photos.retain(|entry| {
-        if entry.created.date_naive() >= cutoff {
+        if entry.inferred || entry.created.date_naive() >= cutoff {
             return true;
         }
         let removed = match validated_managed_path(&entry.photo_root, &entry.relative_path) {
@@ -1091,8 +1148,7 @@ fn read_state_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
 
 /// Rename a damaged state file to `<name>.damaged-<id>` next to it.
 fn set_aside(path: &Path, error: &io::Error) {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let aside = path.with_file_name(format!("{name}.damaged-{}", unique_id()));
+    let aside = damaged_path(path);
     let moved = fs::rename(path, &aside);
     if !cfg!(test) {
         crate::diagnostic!(
@@ -1104,6 +1160,11 @@ fn set_aside(path: &Path, error: &io::Error) {
             }
         );
     }
+}
+
+fn damaged_path(path: &Path) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!("{name}.damaged-{}", unique_id()))
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
@@ -1555,15 +1616,10 @@ mod tests {
             .unwrap();
         // A video is not decoded here: its copy is found by its name alone.
         fs::write(day.join("2.mp4"), b"managed video").unwrap();
-        let found = scan_photos(&photo_dir);
-        let ids: Vec<u64> = found.photos.iter().map(|p| p.id).collect();
+        let found = scan_photos(&photo_dir).unwrap();
+        let ids: Vec<u64> = found.iter().map(|p| p.id).collect();
         assert_eq!(ids, [1, 2], "{ids:?}");
-        assert!(
-            found.photos[1]
-                .relative_path
-                .to_string_lossy()
-                .ends_with("2.mp4")
-        );
+        assert!(found[1].relative_path.to_string_lossy().ends_with("2.mp4"));
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1585,6 +1641,7 @@ mod tests {
             width: 640,
             height: 480,
             duration_ms: Some(5_000),
+            inferred: false,
         });
         cleanup_expired(&mut registry, Some(180), Local::now().date_naive()).unwrap();
         assert!(!old_path.exists());
@@ -1615,6 +1672,7 @@ mod tests {
             width: 1,
             height: 1,
             duration_ms: None,
+            inferred: false,
         });
         cleanup_expired(&mut registry, Some(180), Local::now().date_naive()).unwrap();
         assert!(!old_path.exists());

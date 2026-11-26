@@ -548,6 +548,7 @@ fn a_junction_below_the_photo_folder_is_never_followed() {
         width: 1,
         height: 1,
         duration_ms: None,
+        inferred: false,
     };
     store.state.lock().unwrap().registry.photos.push(entry);
     let deleted = store.delete_photo(7);
@@ -629,6 +630,8 @@ fn a_damaged_photo_registry_is_rebuilt_from_the_photo_folder() {
     fs::write(config.join("managed-photos.json"), [0u8; 64]).unwrap();
     let rebuilt = Store::at(&config, settings.clone()).unwrap();
     let got = listed(&rebuilt);
+    rebuilt.finish_session().unwrap();
+    assert!(old.exists(), "仅通过编号推断归属的照片不能自动删除");
     drop(rebuilt);
     // And the rebuilt registry is the one kept from now on.
     let reopened = listed(&Store::at(&config, settings).unwrap());
@@ -655,13 +658,20 @@ fn a_damaged_photo_registry_is_rebuilt_once_the_photo_folder_is_back() {
     fs::write(config.join("managed-photos.json"), [0u8; 64]).unwrap();
     let unplugged = Store::at(&config, settings.clone()).unwrap();
     assert!(listed(&unplugged).is_empty());
+    unplugged.finish_session().unwrap();
+    let mut elsewhere = settings.clone();
+    elsewhere.photo_dir = root.join("new-photos");
+    unplugged.save_settings(elsewhere.clone()).unwrap();
+    let new = unplugged.save_photo(tiny_frame(2), 0, false).unwrap();
     drop(unplugged);
     fs::rename(&away, &settings.photo_dir).unwrap();
-    let back = Store::at(&config, settings.clone()).unwrap();
+    let back = Store::at(&config, elsewhere).unwrap();
     let got = listed(&back);
     drop(back);
     let _ = fs::remove_dir_all(root);
-    assert_eq!(got, want);
+    assert_eq!(got.len(), 2);
+    assert!(got.contains(&want[0]));
+    assert!(got.iter().any(|photo| photo.0 == new.id));
 }
 
 /// The photo folder on a removable drive that is not plugged in when the
