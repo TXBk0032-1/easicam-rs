@@ -1107,10 +1107,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         } else {
                             1.0 / 1.14
                         };
-                        if let Some(region) = ui.picture_at(at)
-                            && let Some(i) = ui.session.instance_mut(region.id)
+                        if let Some((id, _, rect)) = ui.picture_at(at)
+                            && let Some(i) = ui.session.instance_mut(id)
                         {
-                            crate::touch::zoom_about(&mut i.transform, region.rect, at, at, factor);
+                            crate::touch::zoom_about(&mut i.transform, rect, at, at, factor);
                         }
                         ui.dirty = true;
                     }
@@ -1419,27 +1419,15 @@ impl Ui {
             self.fresh.insert(id);
         }
     }
-    /// The play button sits in the middle of the picture wherever it was
-    /// moved, and keeps its size.
+    /// 播放按钮随画面中心移动，大小固定。
     fn place_play_button(&mut self) {
-        let Some((id, _)) = &self.player else {
+        if self.player.is_none() {
             return;
-        };
-        let (w, h) = self.dimensions(Source::Photo(*id));
+        }
         let r = self.model.video_rect();
         let t = self.session.current().transform;
-        let c = t.image_to_screen(
-            w,
-            h,
-            r.w,
-            r.h,
-            Point {
-                x: w / 2.0,
-                y: h / 2.0,
-            },
-        );
         if let Some(media) = &mut self.model.media {
-            media.center = Some((r.x + c.x, r.y + c.y));
+            media.center = Some((r.x + r.w * 0.5 + t.pan_x, r.y + r.h * 0.5 + t.pan_y));
         }
     }
     /// The player has a new picture, played to the end or failed.
@@ -2236,26 +2224,32 @@ impl Ui {
             vec![(self.session.current(), v)]
         }
     }
-    /// The picture under `p`.
-    fn picture_at(&self, p: Point) -> Option<Region> {
+    /// 指针下的画面，即使仍在加载也可以命中。
+    fn picture_at(&self, p: Point) -> Option<(u64, Source, Rect)> {
         let (i, rect) = self
             .regions()
             .into_iter()
             .find(|(_, r)| r.contains(p.x, p.y))?;
-        let (w, h) = self.dimensions(i.source);
-        Some(Region {
-            id: i.id,
-            rect,
-            image: (w, h),
-        })
+        Some((i.id, i.source, rect))
     }
-    fn dimensions(&self, source: Source) -> (f32, f32) {
-        let f = match source {
-            Source::Live => self.live_frame(),
-            Source::Photo(id) => self.images.get(&id),
+
+    fn dimensions(&self, source: Source) -> Option<(f32, f32)> {
+        let frame_size = |f: &Frame| (f.width, f.height);
+        let size = match source {
+            Source::Live => self.live_frame().map(frame_size),
+            Source::Photo(id) => self.images.get(&id).map(frame_size).or_else(|| {
+                self.photos.iter().find(|p| p.id == id).map(|p| {
+                    if p.is_video() {
+                        // 视频海报和播放帧采用固定画布，登记尺寸来自源视频。
+                        crate::video::PAGE
+                    } else {
+                        (p.width, p.height)
+                    }
+                })
+            }),
         };
-        f.map(|f| (f.width as f32, f.height as f32))
-            .unwrap_or((1920.0, 1080.0))
+        size.filter(|&(w, h)| w > 0 && h > 0)
+            .map(|(w, h)| (w as f32, h as f32))
     }
     fn touch_settings(&self) -> crate::touch::Settings {
         crate::touch::Settings {
@@ -2309,11 +2303,11 @@ impl Ui {
             self.invalidate(hwnd);
             return;
         }
-        let Some(region) = self.picture_at(p) else {
+        let Some((picture, source, rect)) = self.picture_at(p) else {
             return;
         };
         if self.session.comparison_active {
-            self.session.select_cell(region.id);
+            self.session.select_cell(picture);
         }
         // In the move mode a press on a video shows or hides its controls.
         if self.model.mode == Mode::Move
@@ -2322,6 +2316,16 @@ impl Ui {
         {
             media.toggle_visible();
         }
+        // 画面尺寸未知时，不能把窗口坐标换算为批注坐标。
+        let Some(image) = self.dimensions(source) else {
+            self.invalidate(hwnd);
+            return;
+        };
+        let region = Region {
+            id: picture,
+            rect,
+            image,
+        };
         let settings = self.touch_settings();
         self.touches
             .down(&mut self.session, &settings, region, id, device, s);
