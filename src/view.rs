@@ -2749,7 +2749,9 @@ fn dist(a: Point, b: Point) -> f32 {
 enum Renderer {
     /// Direct2D 的状态比 GDI 大得多，放在堆上。
     D2d(Box<D2d>),
-    Gdi { retry_at: Option<Instant> },
+    Gdi {
+        retry_at: Option<Instant>,
+    },
 }
 impl Renderer {
     fn retrying() -> Self {
@@ -2787,14 +2789,18 @@ impl Renderer {
         }
     }
 }
+// 位图可能是缩小过的预览，宽高仍是原图坐标。
+type AssetBitmap = (Option<ID2D1Bitmap1>, u32, u32);
+
 struct D2d {
     name: &'static str,
     ctx: ID2D1DeviceContext,
     swap: IDXGISwapChain1,
     target: Option<ID2D1Bitmap1>,
     bitmap: Option<(ID2D1Bitmap1, u32, u32)>,
-    photos: HashMap<u64, (ID2D1Bitmap1, u32, u32)>,
-    thumbnails: HashMap<u64, (ID2D1Bitmap1, u32, u32)>,
+    photos: HashMap<u64, AssetBitmap>,
+    thumbnails: HashMap<u64, AssetBitmap>,
+    max_bitmap_size: u32,
     write: IDWriteFactory,
     formats: HashMap<u32, IDWriteTextFormat>,
     /// Signalled when the swap chain can take a frame without queueing it behind
@@ -2921,6 +2927,7 @@ impl D2d {
             }
             let _ = dxgi_factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             let write = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)?;
+            let max_bitmap_size = ctx.GetMaximumBitmapSize();
             let mut r = Self {
                 name,
                 ctx,
@@ -2929,6 +2936,7 @@ impl D2d {
                 bitmap: None,
                 photos: HashMap::new(),
                 thumbnails: HashMap::new(),
+                max_bitmap_size,
                 write,
                 formats: HashMap::new(),
                 waitable,
@@ -3010,6 +3018,39 @@ impl D2d {
             Ok(b)
         }
     }
+
+    unsafe fn upload_asset(
+        &self,
+        id: u64,
+        frame: &Frame,
+        previous: Option<&ID2D1Bitmap1>,
+    ) -> Result<AssetBitmap> {
+        let preview = bitmap_preview(frame, self.max_bitmap_size);
+        let pixels = preview.as_ref().unwrap_or(frame);
+        let result = unsafe {
+            if let Some(bitmap) = previous {
+                bitmap
+                    .CopyFromMemory(None, pixels.data.as_ptr().cast(), pixels.width * 4)
+                    .map(|()| bitmap.clone())
+            } else {
+                Self::bitmap_for(&self.ctx, pixels)
+            }
+        };
+        let bitmap = match result {
+            Ok(bitmap) => Some(bitmap),
+            Err(e) => {
+                if e.code() == D2DERR_RECREATE_TARGET {
+                    return Err(e);
+                }
+                unsafe { self.device.GetDeviceRemovedReason() }?;
+                // 记住失败的单张素材，防止每次绘制反复上传。
+                crate::diagnostic!("image {id} bitmap unavailable: {e}");
+                None
+            }
+        };
+        Ok((bitmap, frame.width, frame.height))
+    }
+
     fn clear_live(&mut self) {
         self.bitmap = None;
         self.live = None;
@@ -3141,38 +3182,37 @@ impl D2d {
             }
             self.photos.retain(|id, _| images.contains_key(id));
             for (id, f) in images {
-                // A video's new picture goes into its bitmap when it fits.
-                if fresh.contains(id)
-                    && let Some((bmp, w, h)) = self.photos.get(id)
-                {
-                    if (*w, *h) == (f.width, f.height) {
-                        bmp.CopyFromMemory(None, f.data.as_ptr() as *const _, f.width * 4)?;
+                let mut previous = None;
+                if let Some((bitmap, w, h)) = self.photos.get(id) {
+                    if !fresh.contains(id) {
                         continue;
                     }
-                    self.photos.remove(id);
+                    if (*w, *h) == (f.width, f.height) {
+                        let Some(bitmap) = bitmap else {
+                            continue;
+                        };
+                        previous = Some(bitmap);
+                    }
                 }
-                if !self.photos.contains_key(id) {
-                    self.photos
-                        .insert(*id, (Self::bitmap_for(&self.ctx, f)?, f.width, f.height));
-                }
+                let bitmap = self.upload_asset(*id, f, previous)?;
+                self.photos.insert(*id, bitmap);
             }
             self.thumbnails.retain(|id, _| thumbnails.contains_key(id));
             for (id, f) in thumbnails {
                 if !self.thumbnails.contains_key(id) {
-                    self.thumbnails
-                        .insert(*id, (Self::bitmap_for(&self.ctx, f)?, f.width, f.height));
+                    let bitmap = self.upload_asset(*id, f, None)?;
+                    self.thumbnails.insert(*id, bitmap);
                 }
             }
             self.wait_ready();
             let vr = model.video_rect();
             let cells = regions(session, vr);
-            // Finished ink goes into its layers first, outside the frame.
-            let image = |source: Source| {
-                match source {
-                    Source::Live => self.bitmap.as_ref(),
-                    Source::Photo(id) => self.photos.get(&id),
-                }
-                .map(|(_, w, h)| (*w as f32, *h as f32))
+            let texture = |source| match source {
+                Source::Live => self.bitmap.as_ref().map(|(bmp, w, h)| (bmp, *w, *h)),
+                Source::Photo(id) => self
+                    .photos
+                    .get(&id)
+                    .and_then(|(bmp, w, h)| bmp.as_ref().map(|bmp| (bmp, *w, *h))),
             };
             let mut c = D2dCanvas {
                 ctx: &self.ctx,
@@ -3183,10 +3223,16 @@ impl D2d {
                 if inkless == Some(i.id) {
                     continue;
                 }
-                if let Some(size) = image(i.source) {
+                if let Some((_, w, h)) = texture(i.source) {
                     let moving = moving.contains(&i.id);
-                    self.ink
-                        .update(&mut c, self.target.as_ref(), i, *r, size, moving)?;
+                    self.ink.update(
+                        &mut c,
+                        self.target.as_ref(),
+                        i,
+                        *r,
+                        (w as f32, h as f32),
+                        moving,
+                    )?;
                 }
             }
             self.ink
@@ -3205,20 +3251,16 @@ impl D2d {
                     &crate::render_canvas::rect(r),
                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                 );
-                let texture = match i.source {
-                    Source::Live => self.bitmap.as_ref(),
-                    Source::Photo(id) => self.photos.get(&id),
-                };
-                if let Some((bmp, w, h)) = texture {
-                    let matrix = transform_matrix(i, r, *w as f32, *h as f32);
+                if let Some((bmp, w, h)) = texture(i.source) {
+                    let matrix = transform_matrix(i, r, w as f32, h as f32);
                     self.ctx.SetTransform(&matrix);
                     self.ctx.DrawBitmap(
                         bmp,
                         Some(&D2D_RECT_F {
                             left: 0.0,
                             top: 0.0,
-                            right: *w as f32,
-                            bottom: *h as f32,
+                            right: w as f32,
+                            bottom: h as f32,
                         }),
                         1.0,
                         D2D1_INTERPOLATION_MODE_LINEAR,
@@ -3233,7 +3275,7 @@ impl D2d {
                             write: &self.write,
                             formats: &mut self.formats,
                         };
-                        let v = InkView::new(i, r, *w as f32, *h as f32);
+                        let v = InkView::new(i, r, w as f32, h as f32);
                         for (pointer, s) in i.pending() {
                             v.stroke(&mut c, s, tip_of(tips, pointer));
                         }
@@ -3246,8 +3288,13 @@ impl D2d {
                     };
                     if i.source == Source::Live {
                         model.draw_live_placeholder(&mut c, r);
-                    } else {
-                        c.text("正在读取照片…", r, 20.0, Color(0xFFAAAAAA));
+                    } else if let Source::Photo(id) = i.source {
+                        let label = if self.photos.contains_key(&id) {
+                            "无法显示照片"
+                        } else {
+                            "正在读取照片…"
+                        };
+                        c.text(label, r, 20.0, Color(0xFFAAAAAA));
                     }
                 }
                 self.ctx.PopAxisAlignedClip();
@@ -3264,7 +3311,7 @@ impl D2d {
             draw_erasers(&mut canvas, erasers);
             model.draw_base(&mut canvas);
             for (id, r) in model.thumbnail_rects() {
-                if let Some((bmp, w, h)) = self.thumbnails.get(&id) {
+                if let Some((Some(bmp), w, h)) = self.thumbnails.get(&id) {
                     let dest = fit_rect(*w, *h, r);
                     self.ctx.DrawBitmap(
                         bmp,
@@ -3281,30 +3328,52 @@ impl D2d {
             draw_overlay(&mut canvas, model, session, drag, countdown);
             if let (Some((id, _, _)), Some(point)) = (drag, drag_point)
                 && let Some(cell) = session.cells().iter().find(|cell| cell.id() == id)
+                && let Some((bmp, w, h)) = texture(cell.instance.source)
             {
-                let texture = match cell.instance.source {
-                    Source::Live => self.bitmap.as_ref(),
-                    Source::Photo(id) => self.photos.get(&id),
-                };
-                if let Some((bmp, w, h)) = texture {
-                    let r = drag_thumbnail_rect(point);
-                    let dest = fit_rect(*w, *h, r);
-                    self.ctx.DrawBitmap(
-                        bmp,
-                        Some(&crate::render_canvas::rect(dest)),
-                        0.9,
-                        D2D1_INTERPOLATION_MODE_LINEAR,
-                        None,
-                        None,
-                    );
-                    canvas.stroke_round_rect(r, 3.0, Color(0xFFFFFFFF), 2.0);
-                }
+                let r = drag_thumbnail_rect(point);
+                let dest = fit_rect(w, h, r);
+                self.ctx.DrawBitmap(
+                    bmp,
+                    Some(&crate::render_canvas::rect(dest)),
+                    0.9,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+                canvas.stroke_round_rect(r, 3.0, Color(0xFFFFFFFF), 2.0);
             }
             self.ctx.EndDraw(None, None)?;
             self.ready = false;
             self.swap.Present(1, DXGI_PRESENT(0)).ok()
         }
     }
+}
+fn bitmap_preview(frame: &Frame, max_bitmap_size: u32) -> Option<Frame> {
+    let longest = frame.width.max(frame.height);
+    if longest <= max_bitmap_size {
+        return None;
+    }
+    // 超过纹理上限才缩放，预览最长边最多 4096 像素。
+    let limit = u64::from(max_bitmap_size.clamp(1, 4096));
+    let scaled = |edge| (u64::from(edge) * limit / u64::from(longest)).max(1) as u32;
+    let (width, height) = (scaled(frame.width), scaled(frame.height));
+    let mut data = Vec::with_capacity(width as usize * height as usize * 4);
+    // 按预览像素取样，工作量只随输出尺寸增加。
+    let sample = |pos: u32, from: u32, to: u32| {
+        ((2 * u64::from(pos) + 1) * u64::from(from) / (2 * u64::from(to))) as usize
+    };
+    for y in 0..height {
+        let row = sample(y, frame.height, height) * frame.width as usize * 4;
+        for x in 0..width {
+            let at = row + sample(x, frame.width, width) * 4;
+            data.extend_from_slice(&frame.data[at..at + 4]);
+        }
+    }
+    Some(Frame {
+        data,
+        width,
+        height,
+    })
 }
 fn identity() -> Matrix3x2 {
     Matrix3x2 {
@@ -4675,6 +4744,50 @@ mod d2d_tests {
         target: ID2D1Bitmap1,
         write: IDWriteFactory,
         formats: HashMap<u32, IDWriteTextFormat>,
+    }
+
+    #[test]
+    fn oversized_bitmap_preview_keeps_full_picture_extent() {
+        // 细长的原图超过宽度上限，绘制时仍映射到完整的原图区域。
+        let row: Vec<u8> = (0..8)
+            .flat_map(|x| {
+                if x < 4 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                }
+            })
+            .collect();
+        let frame = Frame {
+            data: row,
+            width: 8,
+            height: 1,
+        };
+        assert!(bitmap_preview(&frame, 8).is_none());
+        let preview = bitmap_preview(&frame, 4).unwrap();
+        assert_eq!((preview.width, preview.height), (4, 1));
+        unsafe {
+            let o = offscreen(D3D_DRIVER_TYPE_WARP, frame.width, frame.height);
+            let bitmap = D2d::bitmap_for(&o.ctx, &preview).unwrap();
+            o.ctx.BeginDraw();
+            o.ctx.DrawBitmap(
+                &bitmap,
+                Some(&D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: frame.width as f32,
+                    bottom: frame.height as f32,
+                }),
+                1.0,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+            o.ctx.EndDraw(None, None).unwrap();
+            let data = pixels(&o, frame.width, frame.height);
+            assert_eq!(&data[..3], &[255, 0, 0]);
+            assert_eq!(&data[28..31], &[0, 0, 255]);
+        }
     }
 
     unsafe fn offscreen(driver: D3D_DRIVER_TYPE, w: u32, h: u32) -> Offscreen {
