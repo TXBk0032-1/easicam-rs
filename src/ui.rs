@@ -1168,6 +1168,17 @@ impl Model {
                 if cmd != Command::Menu {
                     self.menu_open = false;
                 }
+                // 能打开弹层的按钮自行切换，其他工具栏命令先收起弹层。
+                if !matches!(
+                    cmd,
+                    Command::Menu
+                        | Command::Adjust
+                        | Command::Settings
+                        | Command::Mode(Mode::Pen | Mode::Eraser)
+                        | Command::OpenCountdown
+                ) {
+                    self.popup = None;
+                }
                 if cmd == Command::Settings {
                     self.settings_from_menu = false;
                 }
@@ -1221,7 +1232,8 @@ impl Model {
             Hit::Popup(Command::AddLive) if !self.add_enabled => None,
             Hit::Popup(cmd) => self.run(cmd),
             Hit::Camera(i) => {
-                // CameraManagerView.TrySwitchToCamera: GoToSlide(0), then switch.
+                // 切换摄像头时收起弹层。普通教学模式回到直播画面。
+                self.popup = None;
                 self.current_camera = Some(i);
                 if !self.compare {
                     self.selected_photo = None;
@@ -2628,6 +2640,54 @@ mod tests {
         let mut m = model();
         assert_eq!(click_item(&mut m, "minimize"), Some(Command::Minimize));
         assert_eq!(click_item(&mut m, "photo"), Some(Command::TakePhoto));
+    }
+
+    #[test]
+    fn toolbar_commands_dismiss_open_forms() {
+        let mut m = model();
+        m.camera_is_seewo = true;
+        for (item, command) in [
+            ("photo", Command::TakePhoto),
+            ("undo", Command::Undo),
+            ("light", Command::Light),
+            ("minimize", Command::Minimize),
+        ] {
+            for form in ["adjust", "settings"] {
+                click_item(&mut m, form);
+                assert!(m.layout().form.is_some(), "{form}");
+                assert_eq!(click_item(&mut m, item), Some(command));
+                assert_eq!(m.popup, None, "{item} left {form} open");
+            }
+        }
+    }
+
+    #[test]
+    fn move_dismisses_tool_popups() {
+        let mut m = model();
+        for (item, popup) in [("pen", Popup::Pen), ("eraser", Popup::Eraser)] {
+            click_item(&mut m, item);
+            click_item(&mut m, item);
+            assert_eq!(m.popup, Some(popup));
+            click_item(&mut m, "move");
+            assert_eq!((m.mode, m.popup), (Mode::Move, None));
+        }
+    }
+
+    #[test]
+    fn selecting_a_camera_dismisses_the_countdown_popup() {
+        let mut m = model();
+        m.cameras = vec!["SC06".into(), "USB Camera".into()];
+        click_item(&mut m, "panel");
+        let camera_tab = m.layout().side.unwrap().tabs[1].1;
+        click(&mut m, center(camera_tab));
+        click_item(&mut m, "countdown");
+        assert_eq!(m.popup, Some(Popup::Countdown));
+        let camera_row = m.layout().side.unwrap().rows[1];
+        assert_eq!(
+            click(&mut m, center(camera_row.1)),
+            Some(Command::SelectCamera(1))
+        );
+        assert_eq!(m.popup, None);
     }
 
     #[test]
