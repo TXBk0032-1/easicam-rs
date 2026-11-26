@@ -1,18 +1,12 @@
-//! SC06 HID session: physical keys, lamp state and the firmware heartbeat.
-//! Reports and debounce intervals follow reference-4419/business
-//! CommonHidComponent.DataProcess (1371, 1559–1641) and Regist (1656).
-//!
-//! While the session is open the worker keeps the device's view of the host
-//! alive the way 4419 does: it switches the touch indicator (the lamp's master
-//! switch) on and asks for the lamp state when it starts, answers every heartbeat,
-//! and switches the indicator off when the session is dropped.
+//! SC06 的实体键、灯光状态和固件心跳。报文、消抖和握手沿用 4419 的
+//! CommonHidComponent.DataProcess 与 Regist。
 
 use crate::device_control::{
     GET_LED_LIGHT, GET_MCU_VERSION, HEARTBEAT_RESPONSE, LightState, TOUCH_LED_OFF, TOUCH_LED_ON,
     output_report,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::HumanInterfaceDevice::{
     HIDP_CAPS, HidD_FreePreparsedData, HidD_GetPreparsedData, HidP_GetCaps, PHIDP_PREPARSED_DATA,
@@ -32,8 +26,9 @@ use windows_sys::Win32::System::Threading::CreateEventW;
 
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
-/// HidLibrary.WriteAsync timeout used by 4419.
+/// 4419 的 HidLibrary.WriteAsync 超时。
 const WRITE_TIMEOUT_MS: u32 = 500;
+const REOPEN_DELAY: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceKey {
@@ -44,20 +39,18 @@ pub enum DeviceKey {
     Capture,
 }
 
-/// Non-key reports the session reacts to.
+/// 会话处理的非按键报告。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notice {
-    /// 04/01: the firmware asks whether the host is still there.
+    /// 04/01 固件询问主机是否在线。
     Heartbeat,
-    /// 02 (answer to GetLEDLight) or 05 (state change, including the lamp key).
+    /// 02 回复灯光查询，05 通知状态变化，包括实体灯键。
     Light { on: bool, level: Option<u8> },
-    /// 06: MCU firmware version, four bytes as hex.
+    /// 06 MCU 固件版本，四字节十六进制。
     McuVersion(String),
 }
 
-/// Decode the Windows report including its first report-ID byte. HidLibrary
-/// strips that byte before DataProcess checks BB CC 01 key; the ID itself is
-/// deliberately unrestricted, matching the original input parser.
+/// Windows 报文保留首字节报告 ID。沿用 HidLibrary 的解析方式，从第二字节校验按键前缀。
 pub fn parse_report(report: &[u8]) -> Option<DeviceKey> {
     if report.len() < 5 || report[1..4] != [0xBB, 0xCC, 1] {
         return None;
@@ -72,9 +65,7 @@ pub fn parse_report(report: &[u8]) -> Option<DeviceKey> {
     }
 }
 
-/// Decode the reports DataProcess handles besides keys. Offsets are one higher
-/// than in 4419 because the report ID is kept: [3] command, [4] sub command,
-/// [7] first data byte.
+/// 保留报告 ID 后，第 3、4、7 个索引分别是命令、子命令和第一个数据字节。
 pub fn parse_notice(report: &[u8]) -> Option<Notice> {
     if report.len() < 5 || report[1..3] != [0xBB, 0xCC] {
         return None;
@@ -96,21 +87,38 @@ pub fn parse_notice(report: &[u8]) -> Option<Notice> {
     }
 }
 
-/// Poll on the UI thread. Dropping requests cancellation; it never waits for a
-/// driver on that thread. The worker cancels its one pending read within 100 ms,
-/// switches the touch indicator off, drains completion, and closes both handles.
-/// A disconnected device closes the channel; reopen when the selected camera is
-/// activated again.
+/// 按键接收器在设备重连期间保持有效。释放时通知工作线程取消读取并关闭句柄。
 pub struct KeyReceiver {
-    stop: Arc<AtomicBool>,
-    events: mpsc::Receiver<DeviceKey>,
+    state: Arc<Mutex<Selection>>,
+    worker: Thread,
+    events: mpsc::Receiver<(Arc<LightState>, DeviceKey)>,
 }
 
-struct Session {
-    input_len: usize,
-    /// Output report length, or `None` when the collection only opened for reading.
-    output_len: Option<usize>,
+#[derive(Clone)]
+struct Target {
+    link: String,
+    pid: u16,
     light: Arc<LightState>,
+}
+
+struct Selection {
+    stopped: bool,
+    target: Option<Target>,
+}
+
+impl Selection {
+    fn has_light(&self, light: &Arc<LightState>) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(|target| Arc::ptr_eq(&target.light, light))
+    }
+}
+
+struct Connection {
+    handle: HANDLE,
+    input_len: usize,
+    /// 以只读方式打开时没有可写报文。
+    output_len: Option<usize>,
 }
 
 impl KeyReceiver {
@@ -118,18 +126,76 @@ impl KeyReceiver {
         Self::open_with_notify(video_link, Arc::default(), || {})
     }
 
-    /// Notify after queueing a key, so a hidden/idle window can drain its mailbox
-    /// using a posted window message instead of a periodic poll. `light` receives
-    /// the lamp state the device reports.
+    /// 按键入队后通知窗口。设备发现、打开与重试均在工作线程执行。
     pub fn open_with_notify(
         video_link: &str,
         light: Arc<LightState>,
         notify: impl Fn() + Send + 'static,
     ) -> Result<Self> {
-        let (vid, pid) = crate::camera::usb_ids(video_link)
+        let (_, pid) = crate::camera::usb_ids(video_link)
             .filter(|_| crate::camera::presenter_model(video_link).is_some())
             .ok_or_else(|| failure("Unsupported physical-key camera"))?;
-        debug_assert_eq!(vid, crate::camera::SEEWO_VID);
+        let state = Arc::new(Mutex::new(Selection {
+            stopped: false,
+            target: Some(Target {
+                link: video_link.to_owned(),
+                pid,
+                light,
+            }),
+        }));
+        let worker_state = state.clone();
+        // 限制窗口滞留的按键数量。
+        let (tx, events) = mpsc::sync_channel(32);
+        let worker = thread::Builder::new()
+            .name("camera-keys".into())
+            .spawn(move || run_worker(&worker_state, tx, notify))
+            .map_err(|e| failure(&format!("Could not start camera key reader: {e}")))?;
+        Ok(Self {
+            state,
+            worker: worker.thread().clone(),
+            events,
+        })
+    }
+
+    pub fn try_recv(&self) -> std::result::Result<DeviceKey, mpsc::TryRecvError> {
+        self.try_recv_with_light().map(|(_, key)| key)
+    }
+
+    pub(crate) fn try_recv_with_light(
+        &self,
+    ) -> std::result::Result<(Arc<LightState>, DeviceKey), mpsc::TryRecvError> {
+        self.events.try_recv()
+    }
+
+    pub(crate) fn select(&self, camera: Option<(&str, Arc<LightState>)>) {
+        let mut state = self.state.lock().unwrap();
+        match camera {
+            Some((link, light)) if !state.has_light(&light) => {
+                let (_, pid) = crate::camera::usb_ids(link).expect("validated presenter path");
+                state.target = Some(Target {
+                    link: link.to_owned(),
+                    pid,
+                    light,
+                });
+            }
+            None if state.target.is_some() => state.target = None,
+            _ => return,
+        }
+        self.worker.unpark();
+    }
+}
+
+impl Drop for KeyReceiver {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap();
+        state.stopped = true;
+        state.target = None;
+        self.worker.unpark();
+    }
+}
+
+impl Connection {
+    fn open(video_link: &str, pid: u16) -> Result<Self> {
         let path = crate::device_control::matching_hid_path(video_link, pid)?;
         let wide = path.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
         unsafe {
@@ -164,36 +230,19 @@ impl KeyReceiver {
                     return Err(e);
                 }
             };
-            let session = Session {
+            Ok(Self {
+                handle,
                 input_len: caps.InputReportByteLength as usize,
                 output_len: (writable && caps.OutputReportByteLength > 0)
                     .then_some(caps.OutputReportByteLength as usize),
-                light,
-            };
-            let stop = Arc::new(AtomicBool::new(false));
-            let worker_stop = stop.clone();
-            // A bounded mailbox prevents an unattended UI from collecting keys.
-            let (tx, events) = mpsc::sync_channel(32);
-            let raw = handle as usize;
-            if let Err(e) = std::thread::Builder::new()
-                .name("camera-keys".into())
-                .spawn(move || run_session(raw as HANDLE, session, worker_stop, tx, notify))
-            {
-                CloseHandle(handle);
-                return Err(failure(&format!("Could not start camera key reader: {e}")));
-            }
-            Ok(Self { stop, events })
+            })
         }
-    }
-
-    pub fn try_recv(&self) -> std::result::Result<DeviceKey, mpsc::TryRecvError> {
-        self.events.try_recv()
     }
 }
 
-impl Drop for KeyReceiver {
+impl Drop for Connection {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        unsafe { CloseHandle(self.handle) };
     }
 }
 
@@ -213,8 +262,7 @@ unsafe fn report_caps(handle: HANDLE) -> Result<HIDP_CAPS> {
     }
 }
 
-/// Write one padded output report on the overlapped session handle. Only the
-/// session worker calls this, between reads, so no other I/O is in flight.
+/// 工作线程在两次读取之间写入补齐长度的报文。
 unsafe fn write_report(handle: HANDLE, event: HANDLE, len: usize, command: &[u8]) -> bool {
     unsafe {
         let Some(report) = output_report(command, len) else {
@@ -237,7 +285,7 @@ unsafe fn write_report(handle: HANDLE, event: HANDLE, len: usize, command: &[u8]
         if GetOverlappedResultEx(handle, &operation, &mut written, WRITE_TIMEOUT_MS, 0) == 0 {
             if GetLastError() == WAIT_TIMEOUT {
                 CancelIoEx(handle, &operation);
-                // OVERLAPPED and report must outlive the canceled operation.
+                // 等取消完成后再释放 OVERLAPPED 和报文缓冲。
                 GetOverlappedResult(handle, &operation, &mut written, 1);
             }
             return false;
@@ -246,44 +294,88 @@ unsafe fn write_report(handle: HANDLE, event: HANDLE, len: usize, command: &[u8]
     }
 }
 
-unsafe fn run_session(
-    handle: HANDLE,
-    session: Session,
-    stop: Arc<AtomicBool>,
-    tx: mpsc::SyncSender<DeviceKey>,
+fn run_worker(
+    selection: &Mutex<Selection>,
+    tx: mpsc::SyncSender<(Arc<LightState>, DeviceKey)>,
     notify: impl Fn(),
 ) {
+    loop {
+        let target = {
+            let state = selection.lock().unwrap();
+            if state.stopped {
+                return;
+            }
+            state.target.clone()
+        };
+        let Some(target) = target else {
+            thread::park();
+            continue;
+        };
+        let selected = || selection.lock().unwrap().has_light(&target.light);
+        if !selected() {
+            continue;
+        }
+        match Connection::open(&target.link, target.pid) {
+            Ok(connection) => {
+                if selected() {
+                    run_session(&connection, &target.light, &selected, &tx, &notify);
+                    target.light.reset();
+                }
+            }
+            Err(e) => {
+                crate::diagnostic!("camera physical keys: {e}; retrying HID open");
+            }
+        }
+        let retry_at = Instant::now() + REOPEN_DELAY;
+        while selected() {
+            let Some(wait) = retry_at.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            thread::park_timeout(wait);
+        }
+    }
+}
+
+fn run_session(
+    connection: &Connection,
+    light: &Arc<LightState>,
+    selected: &impl Fn() -> bool,
+    tx: &mpsc::SyncSender<(Arc<LightState>, DeviceKey)>,
+    notify: &impl Fn(),
+) {
     unsafe {
+        let handle = connection.handle;
         let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
         if event.is_null() {
-            CloseHandle(handle);
             return;
         }
         let send = |command: &[u8]| {
-            session
+            connection
                 .output_len
                 .is_some_and(|len| write_report(handle, event, len, command))
         };
-        session.light.reset();
-        if session.output_len.is_some() {
-            // 4419 Regist: TurnOnTouchLight, GetLEDLight, GetMCUVersion.
+        if connection.output_len.is_some() {
+            // 4419 注册时开启触摸指示灯并查询灯光状态和 MCU 版本。
             for command in [&TOUCH_LED_ON[..], &GET_LED_LIGHT, &GET_MCU_VERSION] {
+                if !selected() {
+                    break;
+                }
                 if !send(command) {
                     crate::diagnostic!("SC06 HID handshake write failed: {command:02X?}");
                 }
             }
         }
-        let mut buf = vec![0u8; session.input_len];
+        let mut buf = vec![0u8; connection.input_len];
         let mut last: Option<(DeviceKey, Instant)> = None;
         let mut heartbeat_failed = false;
-        'reports: while !stop.load(Ordering::Acquire) {
+        'reports: while selected() {
             let mut operation: OVERLAPPED = std::mem::zeroed();
             operation.hEvent = event;
             let mut count = 0;
             if ReadFile(
                 handle,
                 buf.as_mut_ptr(),
-                session.input_len as u32,
+                connection.input_len as u32,
                 &mut count,
                 &mut operation,
             ) == 0
@@ -292,9 +384,9 @@ unsafe fn run_session(
                     break;
                 }
                 loop {
-                    if stop.load(Ordering::Acquire) {
+                    if !selected() {
                         CancelIoEx(handle, &operation);
-                        // OVERLAPPED and buf must outlive the canceled operation.
+                        // 等取消完成后再释放 OVERLAPPED 和读取缓冲。
                         GetOverlappedResult(handle, &operation, &mut count, 1);
                         break 'reports;
                     }
@@ -319,7 +411,7 @@ unsafe fn run_session(
                 }) {
                     continue;
                 }
-                match tx.try_send(key) {
+                match tx.try_send((light.clone(), key)) {
                     Ok(()) => {
                         last = Some((key, now));
                         notify();
@@ -332,13 +424,13 @@ unsafe fn run_session(
             match parse_notice(report) {
                 Some(Notice::Heartbeat) => {
                     let ok = send(&HEARTBEAT_RESPONSE);
-                    if !ok && !heartbeat_failed && session.output_len.is_some() {
+                    if !ok && !heartbeat_failed && connection.output_len.is_some() {
                         crate::diagnostic!("SC06 heartbeat response write failed");
                     }
                     heartbeat_failed = !ok;
                 }
                 Some(Notice::Light { on, level }) => {
-                    session.light.update(on, level);
+                    light.update(on, level);
                     crate::diagnostic!("SC06 lamp reported {}", if on { "on" } else { "off" });
                 }
                 Some(Notice::McuVersion(version)) => {
@@ -347,13 +439,13 @@ unsafe fn run_session(
                 None => {}
             }
         }
-        if stop.load(Ordering::Acquire) {
-            // 4419 TurnOffLights. The firmware remembers the lamp state and restores
-            // it when the next session switches the indicator on again.
+        if !selected() {
+            // 关闭触摸指示灯。下次打开指示灯时固件会恢复照明灯状态。
             let _ = send(&TOUCH_LED_OFF);
+        } else {
+            crate::diagnostic!("SC06 HID session lost; reopening");
         }
         CloseHandle(event);
-        CloseHandle(handle);
     }
 }
 
@@ -364,6 +456,27 @@ fn failure(message: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_reopen_on_same_path_retires_previous_hid_target() {
+        let old = Arc::new(LightState::default());
+        let new = Arc::new(LightState::default());
+        let selection = Selection {
+            stopped: false,
+            target: Some(Target {
+                link: "same path".into(),
+                pid: 0x0F8D,
+                light: new.clone(),
+            }),
+        };
+        assert!(selection.has_light(&new));
+        assert!(!selection.has_light(&old));
+        new.update(true, Some(25));
+        old.reset();
+        assert!(new.is_on());
+        assert_eq!(new.level(), 25);
+    }
+
     #[test]
     fn decodes_original_key_mapping_and_ignores_other_reports() {
         for (code, key) in [
@@ -380,7 +493,7 @@ mod tests {
         assert_eq!(parse_report(&[0xAA, 0xBB]), None);
     }
 
-    /// A 64-byte report the way the SC07 firmware's KSProtocalPackage builds it.
+    /// 按 SC07 固件的 KSProtocalPackage 格式构造 64 字节报文。
     fn device_report(command: u8, sub: u8, data: &[u8]) -> Vec<u8> {
         let mut report = vec![0u8; 64];
         report[..6].copy_from_slice(&[0xAA, 0xBB, 0xCC, command, sub, data.len() as u8]);
@@ -404,7 +517,6 @@ mod tests {
                 level: None
             })
         );
-        // Lamp reports are not keys.
         assert_eq!(parse_report(&device_report(0x05, 0x00, &[1, 0])), None);
     }
 
@@ -414,7 +526,7 @@ mod tests {
             parse_notice(&device_report(0x04, 0x01, &[])),
             Some(Notice::Heartbeat)
         );
-        // Our own 04/00 response is not a heartbeat request.
+        // 04/00 是主机答复，04/01 才是心跳询问。
         assert_eq!(parse_notice(&device_report(0x04, 0x00, &[])), None);
         assert_eq!(
             parse_notice(&device_report(0x06, 0x00, &[0x01, 0x02, 0x0A, 0xFF])),

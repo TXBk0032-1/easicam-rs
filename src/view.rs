@@ -150,18 +150,23 @@ impl Drop for LiveFrame {
     }
 }
 
+/// 每次打开摄像头都新建灯光状态，用于识别该次打开收到的 HID 报告。
+#[derive(Clone)]
+pub struct OpenCamera {
+    pub path: String,
+    pub epoch: u32,
+    pub light: Arc<crate::device_control::LightState>,
+}
+
 #[derive(Default)]
 pub struct Shared {
     pub frame: Mutex<Option<LiveFrame>>,
     pub perf_logging: AtomicBool,
-    pub link: Mutex<Option<(String, u32)>>,
+    pub link: Mutex<Option<OpenCamera>>,
     pub controls: Mutex<Option<Sender<(usize, DeviceCommand)>>>,
     pub devices: Mutex<Vec<(String, String)>>,
     pub formats: Mutex<Vec<(u32, u32)>>,
     pub status: Mutex<String>,
-    /// Lamp state: written by the capture thread's lamp commands and by the HID
-    /// session from the device's reports.
-    pub light: Arc<crate::device_control::LightState>,
 }
 #[derive(Clone, Copy)]
 pub struct ViewHandle(isize);
@@ -583,7 +588,7 @@ struct Ui {
     loading: BTreeSet<u64>,
     loading_thumbnails: BTreeSet<u64>,
     failed_images: BTreeSet<u64>,
-    camera_keys: Option<(String, crate::device_keys::KeyReceiver)>,
+    camera_keys: Option<crate::device_keys::KeyReceiver>,
     generation: u64,
     initial_recovery: Option<Recovery<SavedSession>>,
     /// Contacts on the pictures: writing, erasing and gestures.
@@ -1188,8 +1193,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_POWERBROADCAST => {
                 if wp.0 as u32 == PBT_APMSUSPEND {
                     with_ui(|ui| {
-                        if let Some((_, epoch)) = ui.shared.link.lock().unwrap().clone() {
-                            ui.send(Event::DeviceLost(epoch));
+                        if let Some(camera) = ui.shared.link.lock().unwrap().as_ref() {
+                            ui.send(Event::DeviceLost(camera.epoch));
                         }
                     });
                 } else if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC {
@@ -1582,36 +1587,35 @@ impl Ui {
         } else if self.visible && self.no_camera_since.is_none() {
             self.no_camera_since = Some(Instant::now());
         }
-        let link = self.shared.link.lock().unwrap().clone();
-        match &link {
-            Some((path, _))
-                if self
-                    .camera_keys
-                    .as_ref()
-                    .is_none_or(|(old, _)| !camera::same_link(old, path)) =>
-            {
-                self.camera_keys = None;
+        let active = self.shared.link.lock().unwrap().clone();
+        let presenter = active
+            .as_ref()
+            .filter(|active| camera::presenter_model(&active.path).is_some());
+        match (&self.camera_keys, presenter) {
+            (Some(keys), active) => {
+                keys.select(active.map(|active| (active.path.as_str(), active.light.clone())));
+            }
+            (None, Some(active)) => {
                 let target = self.handle;
                 match crate::device_keys::KeyReceiver::open_with_notify(
-                    path,
-                    self.shared.light.clone(),
+                    &active.path,
+                    active.light.clone(),
                     move || target.post(WM_APP_KEYS),
                 ) {
-                    Ok(keys) => self.camera_keys = Some((path.clone(), keys)),
-                    Err(e) => crate::diagnostic!("camera physical keys: {e}"),
+                    Ok(keys) => self.camera_keys = Some(keys),
+                    Err(e) => crate::diagnostic!("could not start physical-key worker: {e}"),
                 }
             }
-            None => self.camera_keys = None,
-            _ => {}
+            (None, None) => {}
         }
-        self.model.camera_is_seewo = link
-            .as_ref()
-            .is_some_and(|(path, _)| camera::presenter_model(path).is_some());
-        self.model.current_camera = link
-            .as_ref()
-            .and_then(|(s, _)| devices.iter().position(|(_, l)| camera::same_link(l, s)));
+        self.model.camera_is_seewo = presenter.is_some();
+        self.model.current_camera = active.as_ref().and_then(|active| {
+            devices
+                .iter()
+                .position(|(_, l)| camera::same_link(l, &active.path))
+        });
         self.model.resolutions = self.shared.formats.lock().unwrap().clone();
-        if link.is_none() {
+        if active.is_none() {
             self.model.current_resolution = None;
             self.current = None;
             if let Renderer::D2d(r) = &mut self.renderer {
@@ -1622,8 +1626,15 @@ impl Ui {
     fn physical_keys(&mut self, hwnd: HWND) {
         use crate::device_keys::DeviceKey;
         let mut keys = Vec::new();
-        if let Some((_, receiver)) = &self.camera_keys {
-            while let Ok(key) = receiver.try_recv() {
+        if let Some(receiver) = &self.camera_keys {
+            let active = self.shared.link.lock().unwrap();
+            while let Ok((light, key)) = receiver.try_recv_with_light() {
+                if active
+                    .as_ref()
+                    .is_none_or(|active| !Arc::ptr_eq(&active.light, &light))
+                {
+                    continue;
+                }
                 keys.push(key);
             }
         }
@@ -1887,7 +1898,13 @@ impl Ui {
             self.animate(hwnd);
             self.invalidate(hwnd);
         }
-        let light_on = self.shared.light.is_on();
+        let light_on = self
+            .shared
+            .link
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|active| active.light.is_on());
         let hint = self
             .no_camera_since
             .is_some_and(|t| t.elapsed() >= Duration::from_secs(15));
@@ -2155,7 +2172,7 @@ impl Ui {
                     .map(|(_, l)| l.clone());
                 let open = self.shared.link.lock().unwrap().clone();
                 let same =
-                    matches!((&link, &open), (Some(l), Some((o, _))) if camera::same_link(l, o));
+                    matches!((&link, &open), (Some(l), Some(o)) if camera::same_link(l, &o.path));
                 // Choosing the open camera only returns to live; reopening it would
                 // blank the picture for seconds.
                 if let (Some(link), false) = (link, same) {
@@ -2737,12 +2754,12 @@ impl Ui {
     fn device_change(&mut self, event: u32, name: &str, class: GUID) {
         let open = self.shared.link.lock().unwrap().clone();
         match (event, open) {
-            (DBT_DEVICEREMOVECOMPLETE, Some((link, epoch)))
-                if layout::device_instance(name) == layout::device_instance(&link) =>
+            (DBT_DEVICEREMOVECOMPLETE, Some(active))
+                if layout::device_instance(name) == layout::device_instance(&active.path) =>
             {
                 self.current = None;
                 self.frozen = false;
-                self.send(Event::DeviceLost(epoch));
+                self.send(Event::DeviceLost(active.epoch));
             }
             // Any camera: a Seewo opens by itself, others join the camera list.
             (DBT_DEVICEARRIVAL, None) if class == KSCATEGORY_VIDEO_CAMERA => {

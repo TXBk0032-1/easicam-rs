@@ -14,7 +14,7 @@ use crate::mf::{self, Camera, MfThread, Read};
 use crate::pool::FramePool;
 use crate::resident::{Heartbeat, Msg, Platform};
 use crate::state::{Effect, Event};
-use crate::view::{LiveFrame, Shared, View, WM_APP_DEVICE, WM_APP_FRAME, WM_APP_HIDE};
+use crate::view::{LiveFrame, OpenCamera, Shared, View, WM_APP_DEVICE, WM_APP_FRAME, WM_APP_HIDE};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -364,13 +364,15 @@ impl Capture {
                     self.selection.end_session();
                     streaming = false;
                     awaiting_first = false;
-                    let non_presenter = self
-                        .shared
-                        .link
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .is_some_and(|(link, _)| crate::camera::presenter_model(link).is_none());
+                    let non_presenter =
+                        self.shared
+                            .link
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|active| {
+                                crate::camera::presenter_model(&active.path).is_none()
+                            });
                     if non_presenter {
                         self.close();
                         self.update_status("展台已断开".into());
@@ -481,6 +483,7 @@ impl Capture {
             });
             return false;
         };
+        let light = Arc::new(crate::device_control::LightState::default());
         let opened = if is_dynamic(self.picture_mode) {
             Camera::open_dynamic(&dev)
         } else {
@@ -489,7 +492,7 @@ impl Capture {
         let cam = match opened.and_then(|cam| {
             // 打开后保持常驻，收到 StartStream 再出流。
             cam.pause()?;
-            Ok(cam.with_light_state(self.shared.light.clone()))
+            Ok(cam.with_light_state(light.clone()))
         }) {
             Ok(cam) => cam,
             Err(e) => {
@@ -522,7 +525,11 @@ impl Capture {
             "已连接 {}（{} × {}）",
             dev.name, cam.width, cam.height
         ));
-        *self.shared.link.lock().unwrap() = Some((dev.link.clone(), epoch));
+        *self.shared.link.lock().unwrap() = Some(OpenCamera {
+            path: dev.link.clone(),
+            epoch,
+            light,
+        });
         self.epoch = epoch;
         self.cam = Some(cam);
         if let Some(mode) = self.picture_mode {
