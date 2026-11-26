@@ -1,24 +1,26 @@
-//! Media Foundation capture (design doc §4.4).
+//! Media Foundation 采集（设计文档 §4.4）。
 //!
-//! Synchronous `IMFSourceReader` on the calling thread. The device runs in its native
-//! format chosen by [`camera::choose_format`] (MJPEG first, then YUY2). MJPEG frames
-//! come out as the device sent them and WIC decodes them straight to top-down BGRA:
-//! Media Foundation's MJPEG decoder took 1.9 s per 3264×2448 frame on the classroom
-//! machine, where the device sends 20 fps. YUY2 comes out as is and checked Rust code
-//! converts it. Do not enable the source reader's legacy RGB processor: on the
-//! production Win10 machine its planar-420 conversion crashes inside ReadSample
-//! before buffer checks can run.
+//! 设备以原生格式出帧（优先 MJPEG，其次 YUY2）。采集线程用 WIC 把 MJPEG
+//! 解码为自顶向下的 BGRA，用 Rust 转换 YUY2。教室设备以 20 fps 输出
+//! 3264×2448 MJPEG，而 Media Foundation 解码一帧耗时 1.9 秒。
+//! 旧版 RGB 处理器在生产环境的 Win10 上转换 planar 4:2:0 时会崩溃，
+//! 无法在应用侧检查缓冲区前拦截。
 //!
-//! Every object here is used on the thread that created it.
+//! Source Reader 异步返回样本，解码及设备控制仍在采集线程进行。
 
 use crate::camera::{self, Format, Subtype};
 use crate::device_control::{self, LightState, PictureMode};
+use std::cell::Cell;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{ERROR_TIMEOUT, RPC_E_CHANGED_MODE};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
-    COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    APTTYPE, APTTYPE_MTA, APTTYPEQUALIFIER, COINIT_MULTITHREADED, CoGetApartmentType,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
-use windows::core::{GUID, Interface, PWSTR, Result};
+use windows::core::{GUID, HRESULT, Interface, PWSTR, Ref, Result, implement};
 
 /// COM + Media Foundation for the current thread; undone on drop.
 pub struct MfThread(());
@@ -112,23 +114,25 @@ unsafe fn string_attr(attrs: &IMFAttributes, key: &GUID) -> Result<String> {
     }
 }
 
-/// Result of one [`Camera::read`].
+/// 一次 [`Camera::read`] 的结果。
 #[derive(Debug, PartialEq, Eq)]
 pub enum Read {
-    /// A frame was written to the buffer.
+    /// 一帧已经写入缓冲区。
     Frame,
-    /// No sample this time (stream tick or gap); read again.
+    /// 暂时无画面，可继续读。
     Nothing,
-    /// The device is gone or failed; the camera must be reopened.
+    /// 设备失联或出错，需要重开。
     Lost,
 }
 
-/// An opened presenter streaming BGRA frames.
+/// 已打开、可采集 BGRA 画面的展台。
 pub struct Camera {
-    activate: IMFActivate,
-    source: IMFMediaSource,
+    events: ReaderEvents,
     reader: IMFSourceReader,
-    /// Native format the device runs in.
+    source: ActiveSource,
+    pending_read: Cell<bool>,
+    waiting_since: Cell<Option<Instant>>,
+    /// 设备正在使用的原生格式。
     pub native: Format,
     pub formats: Vec<Format>,
     pub width: u32,
@@ -136,11 +140,112 @@ pub struct Camera {
     output: Output,
     pid: u16,
     link: String,
-    /// Shared with the HID session, which applies the state the device reports.
+    /// 与处理设备上报的 HID 会话共享灯的状态。
     light: Arc<LightState>,
 }
 
 const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+const READ_POLL: Duration = Duration::from_millis(100);
+const FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+const FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
+
+struct ActiveSource {
+    media: IMFMediaSource,
+    activate: IMFActivate,
+}
+
+impl Drop for ActiveSource {
+    fn drop(&mut self) {
+        // Camera 按字段顺序先释放 reader，再关闭设备，供旧版接管（Q1）。
+        unsafe {
+            if let Err(error) = self.activate.ShutdownObject() {
+                crate::diagnostic!("camera shutdown failed: {error}");
+            }
+        }
+    }
+}
+
+struct CaptureSample(IMFSample);
+
+// SAFETY: MF 回调和调用 Camera 的采集线程处于同一进程的 MTA。
+// 样本由回调增加一次引用，移交给采集线程后才读取内容。
+unsafe impl Send for CaptureSample {}
+
+struct SampleReady {
+    status: HRESULT,
+    flags: i32,
+    sample: Option<CaptureSample>,
+}
+
+#[implement(IMFSourceReaderCallback)]
+struct ReaderCallback {
+    samples: SyncSender<SampleReady>,
+    flushed: SyncSender<()>,
+}
+
+impl IMFSourceReaderCallback_Impl for ReaderCallback_Impl {
+    fn OnReadSample(
+        &self,
+        status: HRESULT,
+        _stream: u32,
+        flags: u32,
+        _timestamp: i64,
+        sample: Ref<IMFSample>,
+    ) -> Result<()> {
+        let _ = self.samples.try_send(SampleReady {
+            status,
+            flags: flags as i32,
+            sample: sample.cloned().map(CaptureSample),
+        });
+        Ok(())
+    }
+
+    fn OnFlush(&self, _stream: u32) -> Result<()> {
+        let _ = self.flushed.try_send(());
+        Ok(())
+    }
+
+    fn OnEvent(&self, _stream: u32, _event: Ref<IMFMediaEvent>) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct ReaderEvents {
+    samples: Receiver<SampleReady>,
+    flushed: Receiver<()>,
+}
+
+impl ReaderEvents {
+    fn attributes() -> Result<(IMFAttributes, Self)> {
+        let (sample_tx, samples) = sync_channel(1);
+        let (flush_tx, flushed) = sync_channel(1);
+        let callback: IMFSourceReaderCallback = ReaderCallback {
+            samples: sample_tx,
+            flushed: flush_tx,
+        }
+        .into();
+        unsafe {
+            let mut attributes = None;
+            MFCreateAttributes(&mut attributes, 2)?;
+            let attributes = attributes.unwrap();
+            attributes.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &callback)?;
+            attributes.SetUINT32(&MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, 1)?;
+            Ok((attributes, Self { samples, flushed }))
+        }
+    }
+
+    fn wait_for_flush(&self) -> Result<()> {
+        // Flush 完成后再清除旧样本，恢复出流时才可重新请求。
+        self.flushed
+            .recv_timeout(FLUSH_TIMEOUT)
+            .map_err(|error| match error {
+                RecvTimeoutError::Timeout => HRESULT::from_win32(ERROR_TIMEOUT.0),
+                RecvTimeoutError::Disconnected => MF_E_SHUTDOWN,
+            })?;
+        while self.samples.try_recv().is_ok() {}
+        Ok(())
+    }
+}
 
 /// How the reader's samples become BGRA.
 enum Output {
@@ -162,34 +267,38 @@ enum Output {
 const DECODE_FAILURES: u32 = 30;
 
 impl Camera {
+    /// 打开设备。调用线程须通过 [`MfThread`] 初始化 Media Foundation。
     pub fn open(
         dev: &VideoDevice,
         resolution: Option<(u32, u32)>,
         prefer_high_frame_rate: bool,
     ) -> Result<Self> {
         unsafe {
-            let source: IMFMediaSource = dev.activate.ActivateObject()?;
-            match Self::with_source(source.clone(), dev, resolution, prefer_high_frame_rate) {
-                Ok(cam) => Ok(cam),
-                Err(e) => {
-                    drop(source);
-                    let _ = dev.activate.ShutdownObject();
-                    Err(e)
-                }
+            // CaptureSample 只允许在同一个 MTA 内传递。
+            let mut apartment = APTTYPE::default();
+            let mut qualifier = APTTYPEQUALIFIER::default();
+            CoGetApartmentType(&mut apartment, &mut qualifier)?;
+            if apartment != APTTYPE_MTA {
+                return Err(RPC_E_CHANGED_MODE.into());
             }
+            let source = ActiveSource {
+                media: dev.activate.ActivateObject()?,
+                activate: dev.activate.clone(),
+            };
+            Self::with_source(source, dev, resolution, prefer_high_frame_rate)
         }
     }
 
     unsafe fn with_source(
-        source: IMFMediaSource,
+        source: ActiveSource,
         dev: &VideoDevice,
         resolution: Option<(u32, u32)>,
         prefer_high_frame_rate: bool,
     ) -> Result<Self> {
         unsafe {
-            // Decoders remain enabled by default. Only the unsafe legacy colorspace
-            // processor is omitted; native format/resolution/fps selection is unchanged.
-            let reader = MFCreateSourceReaderFromMediaSource(&source, None)?;
+            // 解码器保持默认启用，旧版色彩空间处理器保持关闭。
+            let (attributes, events) = ReaderEvents::attributes()?;
+            let reader = MFCreateSourceReaderFromMediaSource(&source.media, &attributes)?;
 
             let natives = native_types(&reader)?;
             let formats: Vec<Format> = natives.iter().map(|(f, _)| *f).collect();
@@ -199,7 +308,7 @@ impl Camera {
             };
             let (native, native_type) = &natives[i];
             reader.SetCurrentMediaType(STREAM, None, native_type)?;
-            let refused = device_control::start_preview(&source);
+            let refused = device_control::start_preview(&source.media);
             if !refused.is_empty() {
                 crate::diagnostic!("camera refused at start: {}", refused.join(", "));
             }
@@ -232,9 +341,11 @@ impl Camera {
                 .map(|(_, pid)| pid)
                 .unwrap_or_default();
             Ok(Self {
-                activate: dev.activate.clone(),
-                source,
+                events,
                 reader,
+                source,
+                pending_read: Cell::new(false),
+                waiting_since: Cell::new(None),
                 native: *native,
                 formats,
                 width,
@@ -248,25 +359,25 @@ impl Camera {
     }
 
     pub fn set_brightness(&self, step: i32) -> Result<()> {
-        device_control::brightness(&self.source, step)
+        device_control::brightness(&self.source.media, step)
     }
 
     pub fn set_focus(&self, auto: bool) -> Result<()> {
-        device_control::focus(&self.source, auto)
+        device_control::focus(&self.source.media, auto)
     }
 
     pub fn set_auto_brightness(&self) -> Result<()> {
-        device_control::auto_brightness(&self.source)
+        device_control::auto_brightness(&self.source.media)
     }
 
-    /// Use the lamp state the HID session keeps in sync with the device.
+    /// 使用 HID 会话同步的展台灯状态。
     pub fn with_light_state(mut self, light: Arc<LightState>) -> Self {
         self.light = light;
         self
     }
 
     pub fn set_picture_mode(&self, mode: PictureMode) -> Result<()> {
-        device_control::picture_mode(&self.source, self.pid, mode)?;
+        device_control::picture_mode(&self.source.media, self.pid, mode)?;
         if matches!(mode, PictureMode::Dynamic) && !self.light.is_on() {
             self.set_light(true)?;
         }
@@ -284,25 +395,43 @@ impl Camera {
         Ok(())
     }
 
-    /// Bytes in one output frame (top-down BGRA, no padding).
+    /// 一帧输出的字节数（自顶向下 BGRA，无填充）。
     pub fn frame_len(&self) -> usize {
         self.width as usize * self.height as usize * 4
     }
 
-    /// Block for the next sample and copy it into `out` (length [`Self::frame_len`]).
-    pub fn read(&self, out: &mut [u8], convert_time: Option<&mut std::time::Duration>) -> Read {
+    /// 短时间等待下一帧，并写入长度为 [`Self::frame_len`] 的 `out`。
+    pub fn read(&self, out: &mut [u8], convert_time: Option<&mut Duration>) -> Read {
+        let since = self.waiting_since.get().unwrap_or_else(Instant::now);
+        self.waiting_since.set(Some(since));
+        let remaining = FRAME_TIMEOUT.saturating_sub(since.elapsed());
+        if remaining.is_zero() {
+            crate::diagnostic!("capture produced no frame for {FRAME_TIMEOUT:?}");
+            return Read::Lost;
+        }
         unsafe {
-            let mut flags = 0u32;
-            let mut sample = None;
-            if self
-                .reader
-                .ReadSample(STREAM, 0, None, Some(&mut flags), None, Some(&mut sample))
-                .map_err(|error| crate::diagnostic!("ReadSample failed: {error}"))
-                .is_err()
-            {
+            // 在收到结果或 Flush 完成之前，保留同一个读请求。
+            if !self.pending_read.get() {
+                if let Err(error) = self.reader.ReadSample(STREAM, 0, None, None, None, None) {
+                    crate::diagnostic!("ReadSample failed: {error}");
+                    return Read::Lost;
+                }
+                self.pending_read.set(true);
+            }
+            let SampleReady {
+                status,
+                flags,
+                sample,
+            } = match self.events.samples.recv_timeout(remaining.min(READ_POLL)) {
+                Ok(sample) => sample,
+                Err(RecvTimeoutError::Timeout) => return Read::Nothing,
+                Err(RecvTimeoutError::Disconnected) => return Read::Lost,
+            };
+            self.pending_read.set(false);
+            if let Err(error) = status.ok() {
+                crate::diagnostic!("OnReadSample failed: {error}");
                 return Read::Lost;
             }
-            let flags = flags as i32;
             if flags & (MF_SOURCE_READERF_ERROR.0 | MF_SOURCE_READERF_ENDOFSTREAM.0) != 0 {
                 return Read::Lost;
             }
@@ -322,10 +451,10 @@ impl Camera {
                     return Read::Lost;
                 }
             }
-            let Some(sample) = sample else {
+            let Some(CaptureSample(sample)) = sample else {
                 return Read::Nothing;
             };
-            let started = convert_time.is_some().then(std::time::Instant::now);
+            let started = convert_time.is_some().then(Instant::now);
             let copied = match &self.output {
                 Output::Mjpeg { wic, failed } => self.decode(&sample, wic, failed, out),
                 Output::Yuy2 { stride, color } => self.convert(&sample, *stride, *color, out),
@@ -333,11 +462,14 @@ impl Camera {
             if let (Some(convert_time), Some(started)) = (convert_time, started) {
                 *convert_time = started.elapsed();
             }
+            if copied == Read::Frame {
+                self.waiting_since.set(None);
+            }
             copied
         }
     }
 
-    /// Whether the reader's current type still gives the frames this camera expects.
+    /// 检查 reader 的当前格式是否仍符合此摄像头的输出要求。
     unsafe fn same_output(&self, t: &IMFMediaType) -> bool {
         unsafe {
             match &self.output {
@@ -388,8 +520,7 @@ impl Camera {
                 );
                 Read::Lost
             }
-            // A damaged frame now and then is skipped; a device that sends nothing
-            // decodable counts as lost.
+            // 偶发的损坏帧可跳过，持续解码失败则重新连接。
             Err(error) => {
                 let n = failed.get() + 1;
                 failed.set(n);
@@ -445,26 +576,22 @@ impl Camera {
         }
     }
 
-    /// Stop the device streaming but keep it open (resident state).
-    pub fn pause(&self) {
+    /// 停止出流，设备继续保持常驻。
+    pub fn pause(&self) -> Result<()> {
         unsafe {
-            let _ = self.reader.Flush(STREAM);
-            let _ = self.reader.SetStreamSelection(STREAM, false);
+            if self.pending_read.get() {
+                self.reader.Flush(STREAM)?;
+                self.events.wait_for_flush()?;
+                self.pending_read.set(false);
+            }
+            self.reader.SetStreamSelection(STREAM, false)
         }
     }
 
     pub fn resume(&self) -> Result<()> {
-        unsafe { self.reader.SetStreamSelection(STREAM, true) }
-    }
-}
-
-impl Drop for Camera {
-    fn drop(&mut self) {
-        // Release the device now, not when the last reference happens to go away, so
-        // the old app can open it right after `Release` (Q1).
-        unsafe {
-            let _ = self.activate.ShutdownObject();
-        }
+        unsafe { self.reader.SetStreamSelection(STREAM, true)? };
+        self.waiting_since.set(Some(Instant::now()));
+        Ok(())
     }
 }
 
@@ -890,7 +1017,7 @@ mod tests {
         }
     }
 
-    /// Run against a generated MJPEG AVI without requiring a camera:
+    /// 使用生成的 MJPEG AVI 测试异步回调和 YUY2 转换。
     /// EASICAM_MJPEG_FIXTURE=<path> cargo test --release mjpeg_reader -- --ignored --nocapture
     #[test]
     #[ignore = "requires EASICAM_MJPEG_FIXTURE pointing to an MJPEG AVI"]
@@ -899,8 +1026,10 @@ mod tests {
         let path = std::env::var("EASICAM_MJPEG_FIXTURE").expect("MJPEG fixture path");
         let path: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
         unsafe {
+            let (attributes, events) = ReaderEvents::attributes().unwrap();
             let reader =
-                MFCreateSourceReaderFromURL(windows::core::PCWSTR(path.as_ptr()), None).unwrap();
+                MFCreateSourceReaderFromURL(windows::core::PCWSTR(path.as_ptr()), &attributes)
+                    .unwrap();
             let native = reader.GetNativeMediaType(STREAM, 0).unwrap();
             assert_eq!(native.GetGUID(&MF_MT_SUBTYPE).unwrap(), MFVideoFormat_MJPG);
             let (width, height) = unpack(native.GetUINT64(&MF_MT_FRAME_SIZE).unwrap());
@@ -908,29 +1037,40 @@ mod tests {
             let current = select_yuy2_output(&reader, width, height).unwrap();
             let (width, height, stride) = yuy2_layout(&current).unwrap();
             let color = YuvColor::from_media_type(&current, width);
+            reader
+                .ReadSample(STREAM, 0, None, None, None, None)
+                .unwrap();
+            reader.Flush(STREAM).unwrap();
+            events.wait_for_flush().unwrap();
+            reader.SetStreamSelection(STREAM, false).unwrap();
+            reader.SetStreamSelection(STREAM, true).unwrap();
             let mut out = vec![0; width as usize * height as usize * 4];
             let mut frames = 0;
-            let mut conversion_time = std::time::Duration::ZERO;
-            let mut decode_time = std::time::Duration::ZERO;
+            let mut conversion_time = Duration::ZERO;
+            let mut decode_time = Duration::ZERO;
             for _ in 0..30 {
-                let mut flags = 0;
-                let mut sample = None;
-                let start = std::time::Instant::now();
+                let start = Instant::now();
                 reader
-                    .ReadSample(STREAM, 0, None, Some(&mut flags), None, Some(&mut sample))
+                    .ReadSample(STREAM, 0, None, None, None, None)
                     .unwrap();
+                let SampleReady {
+                    status,
+                    flags,
+                    sample,
+                } = events.samples.recv_timeout(FRAME_TIMEOUT).unwrap();
+                status.ok().unwrap();
                 decode_time += start.elapsed();
-                if flags as i32 & MF_SOURCE_READERF_ENDOFSTREAM.0 != 0 {
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 != 0 {
                     break;
                 }
-                let Some(sample) = sample else {
+                let Some(CaptureSample(sample)) = sample else {
                     continue;
                 };
                 let buffer = sample.ConvertToContiguousBuffer().unwrap();
                 let locked = LockedFrame::new(buffer, stride, height).unwrap();
                 assert!(!locked.start.is_null());
                 let src = std::slice::from_raw_parts(locked.start, locked.len);
-                let start = std::time::Instant::now();
+                let start = Instant::now();
                 assert!(convert_yuy2(
                     src,
                     locked.row0,

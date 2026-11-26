@@ -38,6 +38,8 @@ const UI_CHECK_WAIT: Duration = Duration::from_secs(1);
 /// How long a ping waits for the UI thread itself when the watcher has not seen
 /// it for [`UI_HANG`] (after sleep, say), within the launcher's 200 ms.
 const UI_CONFIRM_WAIT: Duration = Duration::from_millis(100);
+/// 给采集线程留出关闭设备的时间，驱动卡死时进程仍可退出。
+const CAPTURE_EXIT_WAIT: Duration = Duration::from_secs(3);
 
 enum Cmd {
     Activate(u32),
@@ -69,6 +71,7 @@ pub enum DeviceCommand {
 pub struct LivePlatform {
     capture: Sender<Cmd>,
     thread: Option<JoinHandle<()>>,
+    capture_done: Receiver<()>,
     control_forwarder: Option<JoinHandle<()>>,
     shared: Arc<Shared>,
     /// When the UI thread last took a message from the watcher.
@@ -76,7 +79,7 @@ pub struct LivePlatform {
     /// Hung up on drop to end the watcher.
     ui_watch_stop: Option<Sender<()>>,
     ui_watch: Option<JoinHandle<()>>,
-    // Dropped after the capture thread is joined, so no frame is posted to a dead window.
+    // 先通知采集线程退出，再关闭窗口。
     view: View,
 }
 
@@ -115,9 +118,11 @@ impl LivePlatform {
             })?;
         let handle = view.handle();
         let capture_shared = shared.clone();
+        let (done, capture_done) = channel();
         let thread = thread::Builder::new()
             .name("capture".into())
             .spawn(move || {
+                let _done = done;
                 Capture {
                     inbox,
                     shared: capture_shared,
@@ -139,6 +144,7 @@ impl LivePlatform {
         Ok(Self {
             capture,
             thread: Some(thread),
+            capture_done,
             control_forwarder: Some(control_forwarder),
             shared,
             ui_heartbeat,
@@ -195,7 +201,11 @@ impl Drop for LivePlatform {
         *self.shared.controls.lock().unwrap() = None;
         let _ = self.capture.send(Cmd::Quit);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            if self.capture_done.recv_timeout(CAPTURE_EXIT_WAIT) == Err(RecvTimeoutError::Timeout) {
+                crate::diagnostic!("capture thread did not shut down in {CAPTURE_EXIT_WAIT:?}");
+            } else {
+                let _ = t.join();
+            }
         }
         if let Some(t) = self.control_forwarder.take() {
             let _ = t.join();
@@ -271,9 +281,9 @@ impl Capture {
         };
         let mf_ok = _mf.is_some();
         let mut streaming = false;
-        let mut awaiting_first: Option<u32> = None;
+        let mut awaiting_first = false;
         loop {
-            // Block while idle; while streaming, poll between frames.
+            // 空闲时等待命令，出流时在读帧的间隙处理命令。
             let cmd = if streaming {
                 match cmds.try_recv() {
                     Ok(c) => Some(c),
@@ -318,36 +328,28 @@ impl Capture {
                         },
                         None => false,
                     };
-                    // Report the first frame of this start; give up after 300 empty reads.
-                    awaiting_first = streaming.then_some(0);
+                    awaiting_first = streaming;
                     self.perf.restart();
                 }
                 Some(Cmd::Stop) => {
                     streaming = false;
+                    awaiting_first = false;
                     self.clear_frames();
-                    if let Some(cam) = &self.cam {
-                        cam.pause();
+                    if let Some(cam) = &self.cam
+                        && let Err(error) = cam.pause()
+                    {
+                        crate::diagnostic!("pause failed: {error}");
+                        self.close();
+                        self.send(Event::DeviceLost(self.epoch));
                     }
                 }
                 None => match self.read_one() {
                     Read::Frame => {
-                        if awaiting_first.take().is_some() {
+                        if std::mem::take(&mut awaiting_first) {
                             self.send(Event::FirstFrame(self.epoch));
                         }
                     }
-                    Read::Nothing => {
-                        if let Some(n) = &mut awaiting_first {
-                            *n += 1;
-                            if *n >= 300 {
-                                // A camera that never delivers counts as failed.
-                                self.send(Event::DeviceLost(self.epoch));
-                                self.update_status("展台未输出画面，正在重连…".into());
-                                self.close();
-                                awaiting_first = None;
-                                streaming = false;
-                            }
-                        }
-                    }
+                    Read::Nothing => {}
                     Read::Lost => {
                         self.send(Event::DeviceLost(self.epoch));
                         self.update_status("展台已断开，正在重连…".into());
@@ -357,7 +359,7 @@ impl Capture {
                                 devices.into_iter().map(|d| (d.name, d.link)).collect();
                             self.view.post(WM_APP_DEVICE);
                         }
-                        awaiting_first = None;
+                        awaiting_first = false;
                         streaming = false;
                     }
                 },
@@ -403,16 +405,19 @@ impl Capture {
             });
             return false;
         };
-        let cam = match Camera::open(&dev, self.resolution, self.prefer_high_frame_rate) {
-            Ok(c) => c.with_light_state(self.shared.light.clone()),
-            Err(e) => {
-                crate::diagnostic!("open {} failed: {e}", dev.name);
-                self.update_status(format!("无法打开 {}，请检查设备是否被占用：{e}", dev.name));
-                return false;
-            }
-        };
-        // Opened streaming; stay paused until StartStream.
-        cam.pause();
+        let cam =
+            match Camera::open(&dev, self.resolution, self.prefer_high_frame_rate).and_then(|cam| {
+                // 打开后保持常驻，收到 StartStream 再出流。
+                cam.pause()?;
+                Ok(cam.with_light_state(self.shared.light.clone()))
+            }) {
+                Ok(cam) => cam,
+                Err(e) => {
+                    crate::diagnostic!("open {} failed: {e}", dev.name);
+                    self.update_status(format!("无法打开 {}，请检查设备是否被占用：{e}", dev.name));
+                    return false;
+                }
+            };
         crate::diagnostic!(
             "opened {} ({}): native {:?} {}x{} @ {}/{}, output {}x{}",
             dev.name,
@@ -507,12 +512,7 @@ impl Capture {
         self.view.post(WM_APP_DEVICE);
     }
 
-    fn control(
-        &mut self,
-        command: DeviceCommand,
-        streaming: &mut bool,
-        awaiting_first: &mut Option<u32>,
-    ) {
+    fn control(&mut self, command: DeviceCommand, streaming: &mut bool, awaiting_first: &mut bool) {
         match command {
             DeviceCommand::SelectCamera(link) => {
                 self.selected_link = Some(link);
@@ -546,14 +546,10 @@ impl Capture {
         }
     }
 
-    fn reopen_with_current_stream(
-        &mut self,
-        streaming: &mut bool,
-        awaiting_first: &mut Option<u32>,
-    ) {
+    fn reopen_with_current_stream(&mut self, streaming: &mut bool, awaiting_first: &mut bool) {
         let was_streaming = *streaming;
         *streaming = false;
-        *awaiting_first = None;
+        *awaiting_first = false;
         let epoch = self.epoch;
         self.close();
         if !self.open(epoch) {
@@ -564,7 +560,7 @@ impl Capture {
             match self.cam.as_ref().unwrap().resume() {
                 Ok(()) => {
                     *streaming = true;
-                    *awaiting_first = Some(0);
+                    *awaiting_first = true;
                 }
                 Err(e) => {
                     self.update_status(format!("无法恢复展台画面：{e}"));
