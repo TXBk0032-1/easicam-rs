@@ -286,6 +286,7 @@ enum Hit {
     Import,
     Popup(Command),
     Photo(u64),
+    SidebarList,
     /// A drop-down box of the settings form.
     Combo(ComboId),
     /// 色板 title row (drag to move) and its close button.
@@ -304,6 +305,7 @@ struct SidePanel {
     rect: Rect,
     tabs: [(Tab, Rect); 2],
     body: Rect,
+    list: Rect,
     /// Camera rows, or the import button for the photos tab.
     rows: Vec<(Hit, Rect)>,
 }
@@ -343,6 +345,13 @@ struct PanelTransition {
     from: f32,
     to: f32,
     tab: Tab,
+}
+
+struct SidebarTouch {
+    tab: Tab,
+    start_y: f32,
+    steps: isize,
+    scrolling: bool,
 }
 
 pub struct Model {
@@ -396,11 +405,11 @@ pub struct Model {
     /// A just-captured photo whose thumbnail flashes (SlideEnphasizeEffectStoryBoard).
     emphasis: Option<(u64, Instant)>,
     popup: Option<Popup>,
-    /// First visible photo, counted from the bottom of the stack.
+    /// 照片列表的起始偏移，从底部数起。
     pub scroll_offset: usize,
-    /// First visible camera row, counted from the bottom; kept apart from the
-    /// photo offset so photo scrolling never empties the camera page.
+    /// 展台与照片列表各自保留滚动位置。
     camera_scroll: usize,
+    sidebar_touch: Option<SidebarTouch>,
     pub resolutions: Vec<(u32, u32)>,
     pub prefer_high_frame_rate: bool,
     /// 多点墨迹开着：设置表单据此显示。
@@ -483,6 +492,7 @@ impl Model {
             popup: None,
             scroll_offset: 0,
             camera_scroll: 0,
+            sidebar_touch: None,
             resolutions: vec![(1920, 1080), (1280, 720), (640, 480)],
             prefer_high_frame_rate: false,
             multi_ink: true,
@@ -536,6 +546,7 @@ impl Model {
 
     pub fn resize(&mut self, w: f32, h: f32) {
         self.size = (w, h);
+        self.clamp_sidebar_scroll();
     }
 
     pub fn toolbar_top(&self) -> f32 {
@@ -752,14 +763,45 @@ impl Model {
         rows as f32 * 32.0 * self.sidebar_metrics().scale
     }
 
-    /// Thumbnails that fit in the photo list at once.
-    fn photo_capacity(&self) -> usize {
+    fn sidebar_body_height(&self, sm: &SidebarMetrics) -> f32 {
         let m = &self.metrics;
+        (self.size.1 - m.bottom_margin - m.item_h - sm.tab_h - 13.0 * sm.scale).max(0.0)
+    }
+
+    fn photo_list_height(&self, sm: &SidebarMetrics) -> f32 {
+        (self.sidebar_body_height(sm) - sm.import_h - sm.gap - self.photo_context_height()).max(0.0)
+    }
+
+    /// 照片列表能完整显示的行数。
+    fn photo_capacity(&self) -> usize {
         let sm = self.sidebar_metrics();
-        let tab_y = self.size.1 - m.bottom_margin - m.item_h - sm.tab_h;
-        let body_bottom = (tab_y - 13.0 * sm.scale).max(0.0);
-        let bottom = body_bottom - sm.import_h - sm.gap - self.photo_context_height();
-        (bottom / (sm.thumb_h + sm.gap)).floor().max(0.0) as usize
+        (self.photo_list_height(&sm) / (sm.thumb_h + sm.gap)) as usize
+    }
+
+    fn camera_capacity(&self) -> usize {
+        (self.sidebar_body_height(&self.sidebar_metrics()) / self.camera_row_h()) as usize
+    }
+
+    fn max_scroll_offset(&self, tab: Tab) -> usize {
+        match tab {
+            Tab::Photos => {
+                let count = if self.photo_rows.is_empty() {
+                    self.gallery.all().len()
+                } else {
+                    self.photo_rows.len()
+                };
+                count.saturating_sub(self.photo_capacity().max(1))
+            }
+            Tab::Cameras => self
+                .cameras
+                .len()
+                .saturating_sub(self.camera_capacity().max(1)),
+        }
+    }
+
+    pub fn clamp_sidebar_scroll(&mut self) {
+        self.scroll_offset = self.scroll_offset.min(self.max_scroll_offset(Tab::Photos));
+        self.camera_scroll = self.camera_scroll.min(self.max_scroll_offset(Tab::Cameras));
     }
 
     /// Show the photo page if the sidebar is hidden (4419 only selects the photo
@@ -776,9 +818,10 @@ impl Model {
         }
     }
 
-    /// Scroll the photo list so that `index` is a visible row.
+    /// 将指定照片滚动到可见范围内。
     fn scroll_into_view(&mut self, index: usize) {
         let capacity = self.photo_capacity().max(1);
+        self.scroll_offset = self.scroll_offset.min(self.max_scroll_offset(Tab::Photos));
         if index < self.scroll_offset {
             self.scroll_offset = index;
         } else if index >= self.scroll_offset + capacity {
@@ -813,10 +856,9 @@ impl Model {
         self.emphasis = Some((id, Instant::now()));
     }
 
-    /// Slides.CollectionChanged scrolls the list to its end.
+    /// 照片列表有新增时滚动到最新一页。
     pub fn scroll_to_end(&mut self) {
-        let count = self.rows().len();
-        self.scroll_offset = count.saturating_sub(self.photo_capacity().max(1));
+        self.scroll_offset = self.max_scroll_offset(Tab::Photos);
     }
 
     /// Whether a thumbnail is flashing; drops a finished flash.
@@ -937,20 +979,25 @@ impl Model {
         })
     }
 
-    /// Scroll the currently open list. Lists stack from the bottom up, so positive
-    /// values move toward the rows above (newer photos, later cameras).
-    pub fn scroll(&mut self, delta: i32) {
-        let step = delta.signum() as isize;
-        if self.panel == Some(Tab::Photos) {
-            let max = self.rows().len().saturating_sub(1);
-            self.scroll_offset = self.scroll_offset.saturating_add_signed(step).min(max);
-        } else {
-            let max = self.cameras.len().saturating_sub(1);
-            self.camera_scroll = self.camera_scroll.saturating_add_signed(step).min(max);
-        }
+    /// 侧栏从底部叠放，向上滚轮显示序号更大的行。
+    pub fn scroll(&mut self, delta: i32) -> bool {
+        self.panel
+            .is_some_and(|tab| self.scroll_sidebar_rows(tab, delta.signum() as isize))
     }
 
-    /// Rows that fit in the camera page; each row is twice a menu row.
+    fn scroll_sidebar_rows(&mut self, tab: Tab, step: isize) -> bool {
+        let max = self.max_scroll_offset(tab);
+        let offset = match tab {
+            Tab::Photos => &mut self.scroll_offset,
+            Tab::Cameras => &mut self.camera_scroll,
+        };
+        let next = (*offset).min(max).saturating_add_signed(step).min(max);
+        let changed = *offset != next;
+        *offset = next;
+        changed
+    }
+
+    /// 展台列表每行的高度为基础菜单行高的两倍。
     fn camera_row_h(&self) -> f32 {
         2.0 * self.metrics.popup_item_h
     }
@@ -1037,6 +1084,7 @@ impl Model {
         self.clear_drag_progress = 0.0;
         self.palette_pos = None;
         self.palette_drag = None;
+        self.sidebar_touch = None;
         self.toast = None;
         self.scan_dialog = false;
     }
@@ -1052,7 +1100,9 @@ impl Model {
             let threshold = self.layout().popup.map(|(r, _)| r.w * 0.8).unwrap_or(100.0);
             self.clear_drag_progress = ((x - start).abs() / threshold).clamp(0.0, 1.0);
         }
-        let hit = self.hit_test(x, y).filter(|h| *h != Hit::Absorb);
+        let hit = self
+            .hit_test(x, y)
+            .filter(|h| !matches!(h, Hit::Absorb | Hit::SidebarList));
         let changed = hit != self.hover;
         self.hover = hit;
         changed
@@ -1071,6 +1121,7 @@ impl Model {
         self.clear_drag_start = None;
         self.clear_drag_progress = 0.0;
         self.palette_drag = None;
+        self.sidebar_touch = None;
     }
 
     /// A press at (x, y) goes to the UI: it hits the toolbar or a menu, or
@@ -1082,12 +1133,31 @@ impl Model {
 
     /// Returns true if the UI took the press (the video area did not get it).
     pub fn pointer_down(&mut self, x: f32, y: f32) -> bool {
+        self.begin_press(x, y, false)
+    }
+
+    pub fn touch_down(&mut self, x: f32, y: f32) -> bool {
+        self.begin_press(x, y, true)
+    }
+
+    fn begin_press(&mut self, x: f32, y: f32, touch: bool) -> bool {
         let hit = self.hit_test(x, y);
+        self.sidebar_touch = match (touch, hit, self.panel) {
+            (true, Some(Hit::Photo(_) | Hit::Camera(_) | Hit::SidebarList), Some(tab)) => {
+                Some(SidebarTouch {
+                    tab,
+                    start_y: y,
+                    steps: 0,
+                    scrolling: false,
+                })
+            }
+            _ => None,
+        };
         self.clear_drag_start = (hit == Some(Hit::Popup(Command::Clear))).then_some(x);
         self.clear_drag_progress = 0.0;
         self.pressed = hit;
-        // Touch has no hover before the press; the press point is the hover.
-        self.hover = hit.filter(|h| *h != Hit::Absorb);
+        // 触摸按下前没有悬停，用按下的位置高亮对应项。
+        self.hover = hit.filter(|h| !matches!(h, Hit::Absorb | Hit::SidebarList));
         self.pressed_at = Some(Instant::now());
         self.long_pressed = false;
         if hit == Some(Hit::PaletteTitle)
@@ -1106,8 +1176,51 @@ impl Model {
         hit.is_some()
     }
 
+    /// 更新当前触点的拖动，返回列表的可见行是否发生变化。
+    pub fn move_captured_pointer(&mut self, x: f32, y: f32) -> bool {
+        let changed = self.move_sidebar_touch(y);
+        if !self
+            .sidebar_touch
+            .as_ref()
+            .is_some_and(|touch| touch.scrolling)
+        {
+            self.pointer_move(x, y);
+        }
+        changed
+    }
+
+    fn move_sidebar_touch(&mut self, y: f32) -> bool {
+        let sm = self.sidebar_metrics();
+        let camera_row_h = self.camera_row_h();
+        let Some(touch) = &mut self.sidebar_touch else {
+            return false;
+        };
+        let dy = y - touch.start_y;
+        if !touch.scrolling {
+            if dy.abs() < 8.0 * sm.scale {
+                return false;
+            }
+            // 列表开始拖动后，即使回到起点，抬手也不能触发原来的点击。
+            touch.scrolling = true;
+            self.pressed = None;
+            self.pressed_at = None;
+            self.hover = None;
+        }
+        let tab = touch.tab;
+        let row_h = match tab {
+            Tab::Photos => sm.thumb_h + sm.gap,
+            Tab::Cameras => camera_row_h,
+        };
+        let steps = (dy / row_h).round() as isize;
+        let step = steps.saturating_sub(touch.steps);
+        touch.steps = steps;
+        step != 0 && self.scroll_sidebar_rows(tab, step)
+    }
+
     /// Finish a click. Returns a command the window must carry out.
     pub fn pointer_up(&mut self, x: f32, y: f32) -> Option<Command> {
+        self.move_sidebar_touch(y);
+        self.sidebar_touch = None;
         let combo = matches!(self.pressed, Some(Hit::Combo(_)));
         let before = self.overlay_key();
         self.palette_drag = None;
@@ -1249,7 +1362,7 @@ impl Model {
                 Some(Command::StartScan(kind))
             }
             Hit::ScanButton(cmd) => Some(cmd),
-            Hit::Absorb => None,
+            Hit::Absorb | Hit::SidebarList => None,
         }
     }
 
@@ -1487,6 +1600,9 @@ impl Model {
             if let Some((h, _)) = side.rows.iter().find(|r| r.1.contains(x, y)) {
                 return Some(*h);
             }
+            if side.list.contains(x, y) {
+                return Some(Hit::SidebarList);
+            }
             if side.rect.contains(x, y) {
                 return Some(Hit::Absorb);
             }
@@ -1673,7 +1789,8 @@ impl Model {
                     Rect::new(rect.x + rect.w * 0.5, tab_y, rect.w * 0.5, sm.tab_h),
                 ),
             ];
-            let body = Rect::new(rect.x, 0.0, rect.w, (tab_y - 13.0 * sm.scale).max(0.0));
+            let body = Rect::new(rect.x, 0.0, rect.w, self.sidebar_body_height(sm));
+            let mut list = body;
             // The bottom row (收起/对比教学/保存) is the right toolbar group itself.
             let mut rows = Vec::new();
             match tab {
@@ -1685,11 +1802,11 @@ impl Model {
                         sm.import_h,
                     );
                     rows.push((Hit::Import, import));
-                    let mut content_bottom = import.y - sm.gap;
                     let commands = self.photo_context_commands();
                     let per_row = PHOTO_CONTEXT_PER_ROW;
                     let context_h = 32.0 * sm.scale;
-                    content_bottom -= self.photo_context_height();
+                    let content_bottom = import.y - sm.gap - self.photo_context_height();
+                    list.h = self.photo_list_height(sm);
                     for (n, command) in commands.iter().enumerate() {
                         let cols = (commands.len() - n / per_row * per_row).min(per_row);
                         let cw = rect.w / cols as f32;
@@ -1705,14 +1822,8 @@ impl Model {
                     }
                     let row_h = sm.thumb_h + sm.gap;
                     let visible = self.photo_capacity();
-                    debug_assert_eq!(visible, (content_bottom / row_h).floor().max(0.0) as usize);
-                    for (n, (id, _)) in self
-                        .rows()
-                        .iter()
-                        .skip(self.scroll_offset)
-                        .take(visible)
-                        .enumerate()
-                    {
+                    let offset = self.scroll_offset.min(self.max_scroll_offset(tab));
+                    for (n, (id, _)) in self.rows().iter().skip(offset).take(visible).enumerate() {
                         // Stacked from the bottom: the first photo sits lowest.
                         rows.push((
                             Hit::Photo(*id),
@@ -1726,14 +1837,15 @@ impl Model {
                     }
                 }
                 Tab::Cameras => {
-                    // Twice a menu row tall, stacked from the bottom of the page.
+                    // 展台行从列表底部向上叠放。
                     let row_h = self.camera_row_h();
+                    let offset = self.camera_scroll.min(self.max_scroll_offset(tab));
                     rows.extend(
                         (0..self.cameras.len())
-                            .skip(self.camera_scroll)
-                            .take((body.h / row_h).floor() as usize)
+                            .skip(offset)
+                            .take(self.camera_capacity())
                             .map(|i| {
-                                let n = (i - self.camera_scroll + 1) as f32;
+                                let n = (i - offset + 1) as f32;
                                 (
                                     Hit::Camera(i),
                                     Rect::new(body.x, body.bottom() - n * row_h, body.w, row_h),
@@ -1746,6 +1858,7 @@ impl Model {
                 rect,
                 tabs,
                 body,
+                list,
                 rows,
             });
         }
@@ -3661,6 +3774,72 @@ mod tests {
         let tab = m.layout().side.unwrap().tabs[0].1;
         click(&mut m, (tab.x + 5.0, tab.y + 5.0));
         assert!(photo_row(&m, 40).is_some());
+    }
+
+    #[test]
+    fn sidebar_scroll_limits_keep_the_last_page_full_after_delete_and_resize() {
+        let mut m = model();
+        many_photos(&mut m, 20);
+        click_item(&mut m, "panel");
+        let capacity = m.photo_capacity();
+        assert!(capacity > 1 && capacity < 20);
+        assert!(!m.scroll(120));
+        assert_eq!(m.thumbnail_rects().len(), capacity);
+        m.photo_rows.pop();
+        m.clamp_sidebar_scroll();
+        assert_eq!(m.thumbnail_rects().len(), capacity);
+        assert!(photo_row(&m, 19).is_some());
+
+        m.resize(1280.0, 1040.0);
+        assert!(m.photo_capacity() > capacity);
+        assert_eq!(m.thumbnail_rects().len(), m.photo_capacity());
+        assert!(photo_row(&m, 19).is_some());
+
+        m.cameras = vec!["SC06".into(), "USB Camera".into()];
+        let tab = m.layout().side.unwrap().tabs[1].1;
+        click(&mut m, (tab.x + 5.0, tab.y + 5.0));
+        assert!(!m.scroll(120));
+        let hits: Vec<_> = m.layout().side.unwrap().rows.iter().map(|r| r.0).collect();
+        assert_eq!(hits, [Hit::Camera(0), Hit::Camera(1)]);
+    }
+
+    #[test]
+    fn sidebar_touch_scrolls_without_selecting_and_tap_still_selects() {
+        let mut m = model();
+        many_photos(&mut m, 20);
+        click_item(&mut m, "panel");
+        let r = photo_row(&m, 20).unwrap();
+        let x = r.x + r.w / 2.0;
+        let y = r.y + r.h / 2.0;
+        let offset = m.scroll_offset;
+        assert!(m.touch_down(x, y));
+        assert!(m.move_captured_pointer(x, y - r.h));
+        assert_eq!(m.scroll_offset, offset - 1);
+        assert!(photo_row(&m, 20).is_none());
+        assert!(!m.move_captured_pointer(x, y - r.h));
+        assert!(m.move_captured_pointer(x, y));
+        assert_eq!(m.scroll_offset, offset);
+        assert_eq!(m.pointer_up(x, y), None);
+
+        assert!(m.touch_down(x, y));
+        m.move_captured_pointer(x, y + 2.0);
+        assert_eq!(m.pointer_up(x, y + 2.0), Some(Command::Photo(20)));
+    }
+
+    #[test]
+    fn sidebar_touch_scrolls_camera_rows() {
+        let mut m = model();
+        m.cameras = (0..16).map(|i| format!("展台 {i}")).collect();
+        click_item(&mut m, "panel");
+        let tab = m.layout().side.unwrap().tabs[1].1;
+        click(&mut m, (tab.x + 5.0, tab.y + 5.0));
+        let r = m.layout().side.unwrap().rows[0].1;
+        let x = r.x + r.w / 2.0;
+        let y = r.y + r.h / 2.0;
+        assert!(m.touch_down(x, y));
+        assert!(m.move_captured_pointer(x, y + r.h));
+        assert_eq!(m.layout().side.unwrap().rows[0].0, Hit::Camera(1));
+        assert_eq!(m.pointer_up(x, y + r.h), None);
     }
 
     #[test]

@@ -1136,7 +1136,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_TABLET_QUERYSYSTEMGESTURESTATUS => LRESULT(TABLET_GESTURES_OFF),
             WM_MOUSEWHEEL => {
-                // The wheel scrolls the sidebar under the pointer and zooms elsewhere.
+                // 滚轮在侧栏上滚动列表，在画面上进行缩放。
                 let mut at = POINT {
                     x: lp.0 as i16 as i32,
                     y: (lp.0 >> 16) as i16 as i32,
@@ -1144,8 +1144,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = ScreenToClient(hwnd, &mut at);
                 with_ui(|ui| {
                     if ui.model.over_sidebar(at.x as f32, at.y as f32) {
-                        ui.model.scroll((wp.0 >> 16) as i16 as i32);
-                        ui.ensure_images();
+                        if ui.model.scroll((wp.0 >> 16) as i16 as i32) {
+                            ui.ensure_images();
+                        }
                     } else {
                         // Zoom the picture under the pointer, about the pointer.
                         let at = Point {
@@ -1426,6 +1427,7 @@ impl Ui {
         self.model.prefer_high_frame_rate = settings.prefer_high_frame_rate;
         self.model.multi_ink = settings.multi_touch_ink;
         self.model.storage_path = settings.photo_dir.display().to_string();
+        self.model.clamp_sidebar_scroll();
         self.sync_media();
     }
     /// The video page shown, outside comparisons (whose cells show posters).
@@ -1579,6 +1581,7 @@ impl Ui {
         }
         let devices = self.shared.devices.lock().unwrap();
         self.model.cameras = devices.iter().map(|(n, _)| n.clone()).collect();
+        self.model.clamp_sidebar_scroll();
         if !self.model.cameras.is_empty() {
             self.no_camera_since = None;
         } else if self.visible && self.no_camera_since.is_none() {
@@ -2375,11 +2378,17 @@ impl Ui {
             return;
         }
         let p = s.point;
-        // The toolbar and menus take one press at a time; any press closes an
-        // open menu.
+        // 工具栏、菜单和侧栏一次只接收一个触点。
         if self.model.takes(p.x, p.y) {
-            if self.overlay.is_none() && self.model.pointer_down(p.x, p.y) {
-                self.overlay = Some(id);
+            if self.overlay.is_none() {
+                let taken = if device == Device::Touch {
+                    self.model.touch_down(p.x, p.y)
+                } else {
+                    self.model.pointer_down(p.x, p.y)
+                };
+                if taken {
+                    self.overlay = Some(id);
+                }
             }
             self.invalidate(hwnd);
             return;
@@ -2430,7 +2439,9 @@ impl Ui {
     fn pointer_move(&mut self, hwnd: HWND, id: u32, s: Sample) {
         let p = s.point;
         if self.overlay == Some(id) {
-            self.model.pointer_move(p.x, p.y);
+            if self.model.move_captured_pointer(p.x, p.y) {
+                self.ensure_images();
+            }
             self.invalidate(hwnd);
             return;
         }
