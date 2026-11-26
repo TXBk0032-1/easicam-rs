@@ -52,10 +52,17 @@ pub struct Stroke {
     pub pressure: Vec<f32>,
     pub color: u32,
     pub width: f32,
+    /// 被擦断的笔画从原落点起已经走过的距离，以图像坐标保存。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) start_distance: f32,
     /// Unique while the program runs, so a drawing of finished strokes can be
     /// reused for as long as the same strokes are on the board.
     #[serde(skip, default = "stroke_id")]
     pub id: u64,
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
 }
 
 /// How pressure (0..=1) scales a stroke's width: 0.25 to 1.75 times, 1 at half
@@ -322,6 +329,7 @@ impl Instance {
                 pressure: pressure.into_iter().collect(),
                 color,
                 width: width.max(0.1),
+                start_distance: 0.0,
                 id: stroke_id(),
             },
         ));
@@ -546,8 +554,7 @@ const SHORTEST_PIECE: f32 = 0.5;
 /// there, and rounding leaves no slivers.
 const GRAZE: f32 = 0.01;
 
-/// What is left of `stroke` once the eraser has covered `ground`: none when it
-/// does not touch the stroke's ink, else the pieces outside it, maybe none.
+/// 计算擦除后的笔画片段。未碰到墨迹时返回 `None`。
 fn cut(stroke: &Stroke, ground: &Swept) -> Option<Vec<Stroke>> {
     let points = &stroke.points;
     let pressure = |k: usize| stroke.pressure.get(k).or(stroke.pressure.last()).copied();
@@ -560,20 +567,26 @@ fn cut(stroke: &Stroke, ground: &Swept) -> Option<Vec<Stroke>> {
         }
         _ => {}
     }
-    let finish = |pieces: &mut Vec<Stroke>, piece: &mut Vec<(Point, Option<f32>)>| {
-        let piece = std::mem::take(piece);
-        let length: f32 = piece.windows(2).map(|w| distance(w[0].0, w[1].0)).sum();
-        if piece.len() >= 2 && length >= SHORTEST_PIECE {
-            pieces.push(Stroke {
-                points: piece.iter().map(|(p, _)| *p).collect(),
-                pressure: piece.iter().filter_map(|(_, p)| *p).collect(),
-                color: stroke.color,
-                width: stroke.width,
-                id: stroke_id(),
-            });
-        }
-    };
+    let finish =
+        |pieces: &mut Vec<Stroke>, piece: &mut Vec<(Point, Option<f32>)>, start_distance| {
+            let piece = std::mem::take(piece);
+            let length: f32 = piece.windows(2).map(|w| distance(w[0].0, w[1].0)).sum();
+            if piece.len() >= 2 && length >= SHORTEST_PIECE {
+                pieces.push(Stroke {
+                    points: piece.iter().map(|(p, _)| *p).collect(),
+                    pressure: piece.iter().filter_map(|(_, p)| *p).collect(),
+                    color: stroke.color,
+                    width: stroke.width,
+                    start_distance,
+                    id: stroke_id(),
+                });
+            }
+        };
     let (mut pieces, mut piece) = (Vec::new(), Vec::new());
+    let mut traveled = stroke.start_distance;
+    let mut piece_start = traveled;
+    // 损坏的恢复文件可能含有极端坐标，片段的起笔距离仍需可序列化。
+    let advance = |distance: f32, segment: f32| (distance + segment).min(f32::MAX);
     let mut touched = false;
     for k in 0..points.len() - 1 {
         let (a, b, pa, pb) = (points[k], points[k + 1], pressure(k), pressure(k + 1));
@@ -596,6 +609,7 @@ fn cut(stroke: &Stroke, ground: &Swept) -> Option<Vec<Stroke>> {
                 ((t1 - t0) * len >= GRAZE).then_some((t0, t1))
             });
         if piece.is_empty() && hit.is_none_or(|(t0, _)| t0 > 0.0) {
+            piece_start = traveled;
             piece.push((a, pa));
         }
         match hit {
@@ -605,18 +619,20 @@ fn cut(stroke: &Stroke, ground: &Swept) -> Option<Vec<Stroke>> {
                 if t0 > 0.0 {
                     piece.push(at(t0));
                 }
-                finish(&mut pieces, &mut piece);
+                finish(&mut pieces, &mut piece, piece_start);
                 if t1 < 1.0 {
+                    piece_start = advance(traveled, len * t1);
                     piece.push(at(t1));
                     piece.push((b, pb));
                 }
             }
         }
+        traveled = advance(traveled, len);
     }
     if !touched {
         return None;
     }
-    finish(&mut pieces, &mut piece);
+    finish(&mut pieces, &mut piece, piece_start);
     Some(pieces)
 }
 fn distance(a: Point, b: Point) -> f32 {
@@ -1037,11 +1053,14 @@ fn sound_layout(areas: &[Area]) -> bool {
 }
 
 impl Stroke {
-    /// Drop what a damaged file holds that ink cannot use.
+    /// 修复旧文件里的无效坐标、线宽和压感。
     fn repair(&mut self) {
         self.points.retain(|p| p.x.is_finite() && p.y.is_finite());
         if !(self.width.is_finite() && self.width > 0.0) {
             self.width = 2.0;
+        }
+        if !(self.start_distance.is_finite() && self.start_distance >= 0.0) {
+            self.start_distance = 0.0;
         }
         for p in &mut self.pressure {
             *p = if p.is_finite() {
@@ -1371,6 +1390,7 @@ mod tests {
         let (a, b) = (&i.strokes[0], &i.strokes[1]);
         assert_eq!(a.points.len(), 6);
         assert_eq!(b.points[1], at(60.0, 0.0));
+        assert_eq!((a.start_distance, b.start_distance), (0.0, 56.0));
         assert!(a.pressure.is_empty() && b.pressure.is_empty());
         assert!((a.color, a.width) == (whole.color, whole.width) && a.id != b.id);
         // Undo puts the very stroke back.

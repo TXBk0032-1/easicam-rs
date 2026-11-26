@@ -3710,7 +3710,7 @@ fn pump_input(hwnd: HWND) {
     }
 }
 
-/// Maps the ink of one picture, shown in `r`, from image to window pixels.
+/// 将画面中的墨迹坐标转换为窗口像素。
 struct InkView<'a> {
     t: &'a ViewTransform,
     r: Rect,
@@ -3732,45 +3732,80 @@ impl<'a> InkView<'a> {
             scale: (r.w / rw).min(r.h / rh) * t.zoom,
         }
     }
-    /// Draw `s` smoothed, as wide as its pressure where it has one. `tip`
-    /// extends it to where the pen is predicted to be (window coordinates);
-    /// it is never stored.
+    /// 绘制随压感变化的笔画，从尖起笔过渡到正常笔宽。
     fn stroke(&self, c: &mut dyn Canvas, s: &Stroke, tip: Option<Point>) {
         let (w, h, r) = (self.image.0, self.image.1, self.r);
-        let at = |p: &Point| {
-            let q = self.t.image_to_screen(w, h, r.w, r.h, *p);
-            (q.x + r.x, q.y + r.y)
-        };
         let width = s.width * self.scale;
-        if s.pressure.is_empty() {
-            let mut p: Vec<_> = s.points.iter().map(at).collect();
-            if let Some(t) = tip {
-                p.push((t.x, t.y));
-            }
-            c.stroke_path(
-                &crate::canvas::smooth(&p, INK_TOLERANCE),
-                Color(s.color),
-                width,
-            );
-            return;
-        }
-        let mut p: Vec<(f32, f32, f32)> = s
+        let points: Vec<_> = s
             .points
             .iter()
-            .zip(&s.pressure)
-            .map(|(q, &pressure)| {
-                let (x, y) = at(q);
-                (x, y, width * crate::session::pressure_scale(pressure) * 0.5)
+            .enumerate()
+            .map(|(i, &p)| {
+                let q = self.t.image_to_screen(w, h, r.w, r.h, p);
+                let pressure = s.pressure.get(i).or_else(|| s.pressure.last()).copied();
+                let radius = width * 0.5 * pressure.map_or(1.0, crate::session::pressure_scale);
+                (q.x + r.x, q.y + r.y, radius)
             })
             .collect();
-        if let (Some(t), Some(&(_, _, radius))) = (tip, p.last()) {
-            p.push((t.x, t.y, radius));
+        let mut ink = crate::canvas::smooth_with(&points, INK_TOLERANCE);
+        taper_ink_start(&mut ink, width, s.start_distance * self.scale);
+        // 预测点只延长当前轮廓，末端收细，真实采样的轮廓保持稳定。
+        if let (Some(t), Some(&(x, y, radius))) = (tip, ink.last())
+            && ink.len() > 1
+            && (t.x - x).hypot(t.y - y) > INK_TOLERANCE
+        {
+            ink.push((t.x, t.y, radius * 0.2));
         }
-        let smooth = crate::canvas::smooth_with(&p, INK_TOLERANCE);
         c.fill_union(
-            &crate::canvas::stroke_outline(&smooth, INK_TOLERANCE),
+            &crate::canvas::stroke_outline(&ink, INK_TOLERANCE),
             Color(s.color),
         );
+    }
+}
+
+fn taper_ink_start(ink: &mut Vec<(f32, f32, f32)>, width: f32, start_distance: f32) {
+    let taper = width.max(INK_TOLERANCE);
+    if start_distance >= taper {
+        return;
+    }
+    let Some(&first) = ink.first() else { return };
+    if !ink
+        .iter()
+        .skip(1)
+        .any(|&(x, y, _)| (x - first.0).hypot(y - first.1) > INK_TOLERANCE)
+    {
+        // 轻点保留完整的圆点。
+        return;
+    }
+
+    let mut previous = first;
+    let mut distance = start_distance;
+    let mut full_width = None;
+    for (index, point) in ink.iter_mut().enumerate() {
+        let original = *point;
+        let segment = (point.0 - previous.0).hypot(point.1 - previous.1);
+        let next = distance + segment;
+        if next >= taper {
+            // 快笔的首段可能跨过整个渐粗范围，在到达正常线宽处插入采样点。
+            if next > taper {
+                let t = (taper - distance) / segment;
+                full_width = Some((
+                    index,
+                    (
+                        previous.0 + (point.0 - previous.0) * t,
+                        previous.1 + (point.1 - previous.1) * t,
+                        previous.2 + (point.2 - previous.2) * t,
+                    ),
+                ));
+            }
+            break;
+        }
+        point.2 *= 0.15 + 0.85 * (next / taper);
+        distance = next;
+        previous = original;
+    }
+    if let Some((index, point)) = full_width {
+        ink.insert(index, point);
     }
 }
 
@@ -5100,6 +5135,22 @@ mod d2d_tests {
                 p[2] > 200 && p[1] < 80
             })
             .count()
+    }
+
+    #[test]
+    fn ink_start_tapers_even_between_sparse_samples_and_keeps_dots() {
+        let mut ink = vec![(80.0, 60.0, 5.0), (120.0, 60.0, 5.0)];
+        taper_ink_start(&mut ink, 10.0, 0.0);
+        assert_eq!(
+            ink,
+            [(80.0, 60.0, 0.75), (90.0, 60.0, 5.0), (120.0, 60.0, 5.0)]
+        );
+        let mut dot = vec![(80.0, 60.0, 5.0)];
+        taper_ink_start(&mut dot, 10.0, 0.0);
+        assert_eq!(dot, [(80.0, 60.0, 5.0)]);
+        let mut cut = vec![(100.0, 60.0, 5.0), (120.0, 60.0, 5.0)];
+        taper_ink_start(&mut cut, 10.0, 20.0);
+        assert_eq!(cut, [(100.0, 60.0, 5.0), (120.0, 60.0, 5.0)]);
     }
 
     /// A pen pressing harder draws wider, and its layer matches it drawn afresh.
