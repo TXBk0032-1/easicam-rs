@@ -1,23 +1,14 @@
-//! The live camera picture as a D3D11 dynamic texture that Direct2D draws from.
-//!
-//! `ID2D1Bitmap1::CopyFromMemory` took 19 ms per 3264×2448 frame on the classroom
-//! machine's Intel UHD, about half the window's time at 20 fps. A dynamic texture
-//! written with `Map(WRITE_DISCARD)` costs one copy into memory the GPU reads, and
-//! never waits for the GPU to finish drawing the previous frame: discarding gives
-//! fresh memory while the old contents are still in use. Which is faster depends
-//! on the GPU; [`benchmark`] (`easicam probe --upload`) times both.
+//! 用 Direct2D 绘制 D3D11 动态纹理。首次直播时在实际画面上比较
+//! `Map(WRITE_DISCARD)` 与 `CopyFromMemory`，选用上传更快的一种。
 
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, E_UNEXPECTED, HMODULE};
-use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT,
-};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, E_UNEXPECTED};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT};
 use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
+use windows::Win32::Graphics::Dxgi::IDXGISurface;
 use windows::core::{Interface, Result};
 
 const BGRA: D2D1_PIXEL_FORMAT = D2D1_PIXEL_FORMAT {
@@ -245,12 +236,17 @@ fn median(v: &mut [Duration]) -> Duration {
 }
 
 /// A D3D11 device with a Direct2D context on it.
-fn device(driver: D3D_DRIVER_TYPE) -> Result<(ID3D11Device, ID2D1DeviceContext)> {
+#[cfg(test)]
+fn device() -> Result<(ID3D11Device, ID2D1DeviceContext)> {
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+
     unsafe {
         let mut device = None;
         D3D11CreateDevice(
             None,
-            driver,
+            D3D_DRIVER_TYPE_WARP,
             HMODULE::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             None,
@@ -269,12 +265,15 @@ fn device(driver: D3D_DRIVER_TYPE) -> Result<(ID3D11Device, ID2D1DeviceContext)>
     }
 }
 
+#[cfg(test)]
 fn bitmap(
     ctx: &ID2D1DeviceContext,
     w: u32,
     h: u32,
     options: D2D1_BITMAP_OPTIONS,
 ) -> Result<ID2D1Bitmap1> {
+    use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
+
     unsafe {
         ctx.CreateBitmap(
             D2D_SIZE_U {
@@ -295,6 +294,7 @@ fn bitmap(
 }
 
 /// A frame whose every pixel tells where it is.
+#[cfg(test)]
 fn pattern(w: u32, h: u32, seed: u8) -> Vec<u8> {
     (0..w * h)
         .flat_map(|i| {
@@ -304,60 +304,9 @@ fn pattern(w: u32, h: u32, seed: u8) -> Vec<u8> {
         .collect()
 }
 
-/// Time both ways of getting `width`×`height` frames onto this machine's GPU, each
-/// also drawn scaled onto a 3840×2160 target as the window does: one line per way.
-pub fn benchmark(width: u32, height: u32, runs: u32) -> Result<Vec<String>> {
-    let (device, ctx) = device(D3D_DRIVER_TYPE_HARDWARE)?;
-    let frames = [pattern(width, height, 1), pattern(width, height, 2)];
-    let live = LiveTexture::new(&device, &ctx, width, height)?;
-    let copied = bitmap(&ctx, width, height, D2D1_BITMAP_OPTIONS_NONE)?;
-    let target = bitmap(&ctx, 3840, 2160, D2D1_BITMAP_OPTIONS_TARGET)?;
-    let mut lines = Vec::new();
-    for (name, texture) in [("CopyFromMemory", false), ("dynamic texture", true)] {
-        let started = Instant::now();
-        let mut upload = Duration::ZERO;
-        for i in 0..runs as usize {
-            let frame = &frames[i % 2];
-            let t = Instant::now();
-            unsafe {
-                if texture {
-                    live.upload(frame)?;
-                } else {
-                    copied.CopyFromMemory(None, frame.as_ptr() as *const _, width * 4)?;
-                }
-                upload += t.elapsed();
-                ctx.SetTarget(&target);
-                ctx.BeginDraw();
-                ctx.DrawBitmap(
-                    if texture { &live.bitmap } else { &copied },
-                    Some(&D2D_RECT_F {
-                        left: 0.0,
-                        top: 0.0,
-                        right: 3840.0,
-                        bottom: 2160.0,
-                    }),
-                    1.0,
-                    D2D1_INTERPOLATION_MODE_LINEAR,
-                    None,
-                    None,
-                );
-                ctx.EndDraw(None, None)?;
-            }
-        }
-        let ms = |d: Duration| d.as_secs_f64() * 1000.0 / runs as f64;
-        lines.push(format!(
-            "{name} {width}x{height}: upload {:.1} ms, upload and draw {:.1} ms per frame",
-            ms(upload),
-            ms(started.elapsed())
-        ));
-    }
-    Ok(lines)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
 
     #[test]
     fn cached_upload_requires_same_adapter_and_recent_measurement() {
@@ -471,7 +420,7 @@ mod tests {
 
     #[test]
     fn draws_each_uploaded_frame_top_down() {
-        let (device, ctx) = device(D3D_DRIVER_TYPE_WARP).unwrap();
+        let (device, ctx) = device().unwrap();
         // An odd width, so the texture's rows are likely padded.
         let (w, h) = (37, 21);
         let live = LiveTexture::new(&device, &ctx, w, h).unwrap();
@@ -481,14 +430,5 @@ mod tests {
             assert_eq!(drawn(&ctx, &live), frame, "seed {seed}");
         }
         assert!(live.upload(&pattern(w, h - 1, 0)).is_err());
-    }
-
-    /// cargo test --release --lib live_texture -- --ignored --nocapture
-    #[test]
-    #[ignore = "times the GPU of this machine"]
-    fn upload_speed() {
-        for line in benchmark(3264, 2448, 40).unwrap() {
-            println!("{line}");
-        }
     }
 }

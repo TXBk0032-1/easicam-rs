@@ -3,27 +3,21 @@
 Measure where the live picture loses frames on a real presenter (SC06).
 
 .DESCRIPTION
-For each size it runs `easicam probe <size> --native` (the device's own frame rate,
-undecoded) and `easicam probe <size>` (decoded and converted to BGRA, as the app
-does). With -Window it then starts the app, waits while you use it at the size you
-want to check, and collects the `perf` lines the app logs every 10 s: capture
+Starts the app, waits while you use it, and collects the
+`perf` lines the app logs every 10 s: capture
 (read/decode, convert, frames the window had not taken yet) and window (upload,
-draw, arrival to screen). The window times both ways of getting frames onto the
-GPU on its first frames and keeps the faster; -Upload copy or -Upload texture
-names one instead, to compare. Before the camera runs, `probe --upload` times this GPU on both ways
-without opening any camera.
+draw, arrival to screen). Choose the resolution in the app.
+Use -Upload copy or -Upload texture to compare the GPU upload methods.
 
 The presenter must be free: close the original EasiCamera first. The script stops
 EasiCam's resident process itself. No frames are saved.
 
 .EXAMPLE
-.\perf-test.ps1 -Exe .\easicam.exe -Sizes 3264x2448,1920x1080 -Window
+.\perf-test.ps1 -Exe .\easicam.exe
 #>
 [CmdletBinding()]
 param(
     [string]$Exe = (Join-Path $PSScriptRoot '..\target\release\easicam.exe'),
-    [string[]]$Sizes = @('3264x2448', '1920x1080'),
-    [switch]$Window,
     [int]$WindowSeconds = 45,
     [ValidateSet('auto', 'texture', 'copy')]
     [string]$Upload = 'auto',
@@ -32,8 +26,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $exePath = (Resolve-Path -LiteralPath $Exe).ProviderPath
-# `powershell -File` passes `-Sizes a,b` as one string.
-$Sizes = @($Sizes | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $log = Join-Path $env:APPDATA 'easicam\logs\current.log'
 
 function Write-Report([string]$text) {
@@ -67,35 +59,10 @@ Write-Report "quit: $($quit.Output -join ' ')"
 Start-Sleep -Seconds 2
 
 Write-Report ''
-Write-Report '== GPU upload, no camera =='
-foreach ($size in @($Sizes | Select-Object -First 1)) {
-    (Invoke-EasiCam @('probe', $size, '--upload')).Output | ForEach-Object { Write-Report $_ }
-}
-
-$listed = $false
-foreach ($size in $Sizes) {
-    Write-Report ''
-    Write-Report "== $size, undecoded =="
-    $native = Invoke-EasiCam @('probe', $size, '--native')
-    if (-not $listed) {
-        # The first run also lists the cameras and every format the presenter offers.
-        $native.Output | ForEach-Object { Write-Report $_ }
-        $listed = $true
-    } else {
-        $native.Output | Where-Object { $_ -match '^(opened|native|settings|no )' } |
-            ForEach-Object { Write-Report $_ }
-    }
-    Write-Report "== $size, decoded to BGRA =="
-    $decoded = Invoke-EasiCam @('probe', $size)
-    $decoded.Output | Where-Object { $_ -notmatch '^(camera |  )' -or $_ -match '^\s+\d' } |
-        ForEach-Object { Write-Report $_ }
-}
-
-if ($Window) {
-    Write-Report ''
-    Write-Report "== app window, $WindowSeconds s, upload $Upload =="
-    $since = Get-Date
-    # The resident process the launcher starts inherits this.
+Write-Report "== app window, $WindowSeconds s, upload $Upload =="
+$since = Get-Date
+$previousUpload = $env:EASICAM_UPLOAD
+try {
     if ($Upload -eq 'auto') {
         Remove-Item Env:EASICAM_UPLOAD -ErrorAction SilentlyContinue
     } else {
@@ -111,8 +78,8 @@ if ($Window) {
             $_ -match 'perf |opened |renderer:|capture output|live upload|live texture'
         } |
         ForEach-Object { Write-Report $_ }
-    # End the session normally: a killed one leaves a recovery prompt that holds the
-    # next start's window until someone answers it.
+} finally {
+    $env:EASICAM_UPLOAD = $previousUpload
     $quit = Invoke-EasiCam @('quit')
     Write-Report "quit: $($quit.Output -join ' ')"
 }

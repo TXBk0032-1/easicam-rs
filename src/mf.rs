@@ -138,7 +138,7 @@ pub struct Camera {
     link: String,
     /// Shared with the HID session, which applies the state the device reports.
     light: Arc<LightState>,
-    /// Time spent copying and converting samples since opening (for `probe`).
+    /// 摄像头解码及转换的累计耗时。
     pub convert_time: std::cell::Cell<std::time::Duration>,
 }
 
@@ -162,91 +162,6 @@ enum Output {
 
 /// MJPEG frames that may fail to decode in a row before the camera counts as lost.
 const DECODE_FAILURES: u32 = 30;
-
-/// What [`probe_native`] saw.
-pub struct NativeRun {
-    pub format: Format,
-    pub frames: u32,
-    pub bytes: u64,
-    /// From the first sample to the last.
-    pub span: std::time::Duration,
-    /// A few of the samples as sent, in memory only, to time decoders on.
-    pub kept: Vec<Vec<u8>>,
-}
-
-/// Diagnostics: stream the format [`Camera::open`] would choose for `run`, as the
-/// device sends it (compressed, never decoded), with the same start-of-preview
-/// controls, to tell the device's own frame rate from the decoder's.
-pub fn probe_native(
-    dev: &VideoDevice,
-    resolution: Option<(u32, u32)>,
-    prefer_high_frame_rate: bool,
-    run: std::time::Duration,
-) -> Result<NativeRun> {
-    unsafe {
-        let source: IMFMediaSource = dev.activate.ActivateObject()?;
-        let result = (|| {
-            let attrs = {
-                let mut a = None;
-                MFCreateAttributes(&mut a, 1)?;
-                a.unwrap()
-            };
-            // No decoder: samples stay as the device sent them.
-            attrs.SetUINT32(&MF_READWRITE_DISABLE_CONVERTERS, 1)?;
-            let reader = MFCreateSourceReaderFromMediaSource(&source, &attrs)?;
-            let natives = native_types(&reader)?;
-            let formats: Vec<Format> = natives.iter().map(|(f, _)| *f).collect();
-            let high = camera::high_frame_rate_for(&dev.link, prefer_high_frame_rate);
-            let Some(i) = camera::choose_format_with_settings(&formats, resolution, high) else {
-                return Err(MF_E_INVALIDMEDIATYPE.into());
-            };
-            let (format, native_type) = &natives[i];
-            reader.SetCurrentMediaType(STREAM, None, native_type)?;
-            device_control::start_preview(&source);
-            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-            reader.SetStreamSelection(STREAM, true)?;
-            let (mut frames, mut bytes) = (0u32, 0u64);
-            let mut kept = Vec::new();
-            let mut first = None;
-            let mut last = std::time::Instant::now();
-            let started = std::time::Instant::now();
-            while started.elapsed() < run {
-                let mut flags = 0u32;
-                let mut sample = None;
-                reader.ReadSample(STREAM, 0, None, Some(&mut flags), None, Some(&mut sample))?;
-                if flags as i32 & (MF_SOURCE_READERF_ERROR.0 | MF_SOURCE_READERF_ENDOFSTREAM.0) != 0
-                {
-                    break;
-                }
-                let Some(sample) = sample else {
-                    continue;
-                };
-                last = std::time::Instant::now();
-                first.get_or_insert(last);
-                frames += 1;
-                bytes += sample.GetTotalLength()? as u64;
-                if frames % 10 == 0 && kept.len() < 8 {
-                    let buffer = sample.ConvertToContiguousBuffer()?;
-                    let mut data = std::ptr::null_mut();
-                    let mut len = 0;
-                    buffer.Lock(&mut data, None, Some(&mut len))?;
-                    kept.push(std::slice::from_raw_parts(data, len as usize).to_vec());
-                    buffer.Unlock()?;
-                }
-            }
-            Ok(NativeRun {
-                format: *format,
-                frames,
-                bytes,
-                span: first.map_or_default(|f| last - f),
-                kept,
-            })
-        })();
-        drop(source);
-        let _ = dev.activate.ShutdownObject();
-        result
-    }
-}
 
 impl Camera {
     pub fn open(
@@ -379,24 +294,12 @@ impl Camera {
 
     /// Block for the next sample and copy it into `out` (length [`Self::frame_len`]).
     pub fn read(&self, out: &mut [u8]) -> Read {
-        self.read_stamped(out, &mut 0)
-    }
-
-    /// [`Self::read`], also giving the sample's timestamp (100 ns units).
-    pub fn read_stamped(&self, out: &mut [u8], stamp: &mut i64) -> Read {
         unsafe {
             let mut flags = 0u32;
             let mut sample = None;
             if self
                 .reader
-                .ReadSample(
-                    STREAM,
-                    0,
-                    None,
-                    Some(&mut flags),
-                    Some(stamp),
-                    Some(&mut sample),
-                )
+                .ReadSample(STREAM, 0, None, Some(&mut flags), None, Some(&mut sample))
                 .map_err(|error| crate::diagnostic!("ReadSample failed: {error}"))
                 .is_err()
             {
@@ -840,21 +743,6 @@ unsafe fn describe(t: &IMFMediaType) -> Option<Format> {
             fps_num,
             fps_den,
         })
-    }
-}
-
-/// Native formats of a device, for diagnostics.
-pub fn formats(dev: &VideoDevice) -> Result<Vec<Format>> {
-    unsafe {
-        let source: IMFMediaSource = dev.activate.ActivateObject()?;
-        let result = MFCreateSourceReaderFromMediaSource(&source, None)
-            .and_then(|r| native_types(&r))
-            .map(|v| v.into_iter().map(|(f, _)| f).collect());
-        // ShutdownObject, not source.Shutdown: the activate caches the source, and a
-        // later ActivateObject on it would return the shut-down one (MF_E_SHUTDOWN).
-        drop(source);
-        let _ = dev.activate.ShutdownObject();
-        result
     }
 }
 
