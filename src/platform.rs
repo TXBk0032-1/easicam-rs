@@ -14,7 +14,7 @@ use crate::mf::{self, Camera, MfThread, Read};
 use crate::pool::FramePool;
 use crate::resident::{Heartbeat, Msg, Platform};
 use crate::state::{Effect, Event};
-use crate::view::{LiveFrame, Shared, View, WM_APP_DEVICE, WM_APP_FRAME, WM_APP_HIDE, WM_APP_SHOW};
+use crate::view::{LiveFrame, Shared, View, WM_APP_DEVICE, WM_APP_FRAME, WM_APP_HIDE};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -42,6 +42,8 @@ const UI_CONFIRM_WAIT: Duration = Duration::from_millis(100);
 const CAPTURE_EXIT_WAIT: Duration = Duration::from_secs(3);
 
 enum Cmd {
+    BeginSession(usize),
+    EndSession,
     Activate(u32),
     Deactivate,
     Start,
@@ -49,7 +51,7 @@ enum Cmd {
     Quit,
     /// Answer Pong once everything queued before has been done.
     ReleaseBarrier(Sender<Command>),
-    Control(DeviceCommand),
+    Control(usize, DeviceCommand),
 }
 
 /// Per-session camera commands sent from the view to the capture owner thread.
@@ -70,6 +72,7 @@ pub enum DeviceCommand {
 
 pub struct LivePlatform {
     capture: Sender<Cmd>,
+    window_session: usize,
     thread: Option<JoinHandle<()>>,
     capture_done: Receiver<()>,
     control_forwarder: Option<JoinHandle<()>>,
@@ -110,8 +113,11 @@ impl LivePlatform {
         let control_forwarder = thread::Builder::new()
             .name("device-controls".into())
             .spawn(move || {
-                while let Ok(control) = control_rx.recv() {
-                    if control_capture.send(Cmd::Control(control)).is_err() {
+                while let Ok((session, control)) = control_rx.recv() {
+                    if control_capture
+                        .send(Cmd::Control(session, control))
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -131,11 +137,8 @@ impl LivePlatform {
                     epoch: 0,
                     pool: None,
                     perf: crate::perf::Meter::new("capture"),
-                    // Every start opens an SC presenter by default; a saved choice
-                    // is reused only if it is a presenter itself (§4.4).
-                    selected_link: settings
-                        .device_link
-                        .filter(|link| crate::camera::presenter_model(link).is_some()),
+                    window_session: None,
+                    selection: CameraSelection::new(settings.device_link),
                     resolution: settings.resolution,
                     prefer_high_frame_rate: settings.prefer_high_frame_rate,
                 }
@@ -143,6 +146,7 @@ impl LivePlatform {
             })?;
         Ok(Self {
             capture,
+            window_session: 0,
             thread: Some(thread),
             capture_done,
             control_forwarder: Some(control_forwarder),
@@ -180,8 +184,15 @@ impl Platform for LivePlatform {
     }
     fn perform(&mut self, effect: Effect) {
         let cmd = match effect {
-            Effect::ShowWindow => return self.view.handle().post(WM_APP_SHOW),
-            Effect::HideWindow => return self.view.handle().post(WM_APP_HIDE),
+            Effect::ShowWindow => {
+                self.window_session = self.window_session.wrapping_add(1);
+                let _ = self.capture.send(Cmd::BeginSession(self.window_session));
+                return self.view.handle().post_show(self.window_session);
+            }
+            Effect::HideWindow => {
+                let _ = self.capture.send(Cmd::EndSession);
+                return self.view.handle().post(WM_APP_HIDE);
+            }
             Effect::ActivateDevice(e) => Cmd::Activate(e),
             Effect::DeactivateDevice => Cmd::Deactivate,
             Effect::StartStream => Cmd::Start,
@@ -251,6 +262,49 @@ fn watch_window(
     }
 }
 
+struct CameraSelection {
+    presenter: Option<String>,
+    manual: Option<String>,
+}
+
+impl CameraSelection {
+    fn new(saved: Option<String>) -> Self {
+        Self {
+            presenter: saved.filter(|link| crate::camera::presenter_model(link).is_some()),
+            manual: None,
+        }
+    }
+
+    fn select(&mut self, link: String) {
+        if crate::camera::presenter_model(&link).is_some() {
+            self.presenter = Some(link);
+            self.manual = None;
+        } else {
+            self.manual = Some(link);
+        }
+    }
+
+    fn end_session(&mut self) {
+        self.manual = None;
+    }
+
+    fn index<'a>(
+        &self,
+        mut devices: impl Iterator<Item = (&'a str, bool)> + Clone,
+    ) -> Option<usize> {
+        let find = |wanted: &String| {
+            devices
+                .clone()
+                .position(|(link, _)| crate::camera::same_link(wanted, link))
+        };
+        self.manual
+            .as_ref()
+            .and_then(find)
+            .or_else(|| self.presenter.as_ref().and_then(find))
+            .or_else(|| devices.position(|(_, presenter)| presenter))
+    }
+}
+
 struct Capture {
     inbox: Sender<Msg>,
     shared: Arc<Shared>,
@@ -261,7 +315,8 @@ struct Capture {
     pool: Option<FramePool>,
     /// How long reading (waiting, decoding) and converting each frame takes.
     perf: crate::perf::Meter,
-    selected_link: Option<String>,
+    window_session: Option<usize>,
+    selection: CameraSelection,
     resolution: Option<(u32, u32)>,
     prefer_high_frame_rate: bool,
 }
@@ -301,12 +356,33 @@ impl Capture {
                 Some(Cmd::ReleaseBarrier(reply)) => {
                     let _ = reply.send(Command::Pong);
                 }
-                Some(Cmd::Control(command)) => {
-                    self.control(command, &mut streaming, &mut awaiting_first);
+                Some(Cmd::BeginSession(session)) => self.window_session = Some(session),
+                Some(Cmd::EndSession) => {
+                    self.window_session = None;
+                    self.selection.end_session();
+                    streaming = false;
+                    awaiting_first = false;
+                    let non_presenter = self
+                        .shared
+                        .link
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|(link, _)| crate::camera::presenter_model(link).is_none());
+                    if non_presenter {
+                        self.close();
+                        self.update_status("展台已断开".into());
+                    }
+                }
+                Some(Cmd::Control(session, command)) => {
+                    if self.window_session == Some(session) {
+                        self.control(command, &mut streaming, &mut awaiting_first);
+                    }
                 }
                 Some(Cmd::Activate(e)) => {
                     streaming = false;
                     self.close();
+                    self.epoch = e;
                     if !mf_ok || !self.open(e) {
                         self.send(Event::DeviceFailed(e));
                     }
@@ -317,6 +393,11 @@ impl Capture {
                     self.update_status("展台已断开".into());
                 }
                 Some(Cmd::Start) => {
+                    // 非展台摄像头随窗口关闭而释放，重新显示时只自动打开支持的展台。
+                    if self.cam.is_none() && (!mf_ok || !self.open(self.epoch)) {
+                        self.send(Event::DeviceFailed(self.epoch));
+                        continue;
+                    }
                     streaming = match &self.cam {
                         Some(cam) => match cam.resume() {
                             Ok(()) => true,
@@ -384,17 +465,10 @@ impl Capture {
             .collect::<Vec<_>>();
         *self.shared.devices.lock().unwrap() = ui_devices;
         self.view.post(WM_APP_DEVICE);
-        // The camera the teacher picked, else a Seewo presenter. Never another
-        // camera on our own: the board camera faces the students (§4.4).
+        // 本次会话可手动使用其他摄像头，自动选择只考虑展台。
         let index = self
-            .selected_link
-            .as_ref()
-            .and_then(|link| {
-                devices
-                    .iter()
-                    .position(|d| crate::camera::same_link(link, &d.link))
-            })
-            .or_else(|| devices.iter().position(|d| d.model.is_some()));
+            .selection
+            .index(devices.iter().map(|d| (d.link.as_str(), d.model.is_some())));
         let any_camera = !devices.is_empty();
         let Some(dev) = index.and_then(|i| devices.into_iter().nth(i)) else {
             *self.shared.formats.lock().unwrap() = Vec::new();
@@ -438,7 +512,6 @@ impl Capture {
         sizes.sort_unstable_by_key(|&(w, h)| std::cmp::Reverse((w as u64) * (h as u64)));
         sizes.dedup();
         *self.shared.formats.lock().unwrap() = sizes;
-        self.selected_link = Some(dev.link.clone());
         self.update_status(format!(
             "已连接 {}（{} × {}）",
             dev.name, cam.width, cam.height
@@ -466,7 +539,7 @@ impl Capture {
 
     /// Read one sample into a pool buffer and hand it to the window.
     fn read_one(&mut self) -> Read {
-        let Some(cam) = &self.cam else {
+        let (Some(cam), Some(session)) = (&self.cam, self.window_session) else {
             return Read::Lost;
         };
         self.perf
@@ -486,7 +559,7 @@ impl Capture {
         let Some(buf) = buffer else {
             return Read::Nothing;
         };
-        let mut frame = LiveFrame::new(buf, cam.width, cam.height, pool.recycler());
+        let mut frame = LiveFrame::new(buf, cam.width, cam.height, pool.recycler(), session);
         let started = self.perf.start_timing();
         let mut convert = Duration::ZERO;
         let r = cam.read(&mut frame.frame.data, started.map(|_| &mut convert));
@@ -515,7 +588,7 @@ impl Capture {
     fn control(&mut self, command: DeviceCommand, streaming: &mut bool, awaiting_first: &mut bool) {
         match command {
             DeviceCommand::SelectCamera(link) => {
-                self.selected_link = Some(link);
+                self.selection.select(link);
                 self.reopen_with_current_stream(streaming, awaiting_first);
             }
             DeviceCommand::Resolution(w, h) => {
@@ -602,6 +675,31 @@ mod tests {
         PeekMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
     };
     use windows::core::w;
+
+    #[test]
+    fn ordinary_camera_selection_expires_with_the_window_session() {
+        let ordinary = r"\\?\usb#vid_1ff7&pid_0520#board";
+        let first_presenter = r"\\?\usb#vid_1ff7&pid_0f51#sc06";
+        let preferred_presenter = r"\\?\usb#vid_1ff7&pid_0f8d#sc06";
+        let all = [
+            (ordinary, false),
+            (first_presenter, true),
+            (preferred_presenter, true),
+        ];
+
+        let mut selection = CameraSelection::new(Some(ordinary.into()));
+        assert_eq!(selection.index(all.into_iter()), Some(1));
+        assert_eq!(selection.index(all[..1].iter().copied()), None);
+        selection.select(preferred_presenter.into());
+        selection.select(ordinary.into());
+        assert_eq!(selection.index(all.into_iter()), Some(0));
+        assert_eq!(selection.index(all[1..].iter().copied()), Some(1));
+        assert_eq!(selection.index(all.into_iter()), Some(0));
+
+        selection.end_session();
+        assert_eq!(selection.index(all.into_iter()), Some(2));
+        assert_eq!(selection.index(all[..1].iter().copied()), None);
+    }
 
     /// A thread with a message-only window that handles its messages, except
     /// for as long as each duration sent to it.

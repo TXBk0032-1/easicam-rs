@@ -113,10 +113,17 @@ pub struct Frame {
 pub struct LiveFrame {
     pub(crate) frame: Frame,
     recycler: Sender<Vec<u8>>,
+    session: usize,
 }
 
 impl LiveFrame {
-    pub(crate) fn new(data: Vec<u8>, width: u32, height: u32, recycler: Sender<Vec<u8>>) -> Self {
+    pub(crate) fn new(
+        data: Vec<u8>,
+        width: u32,
+        height: u32,
+        recycler: Sender<Vec<u8>>,
+        session: usize,
+    ) -> Self {
         Self {
             frame: Frame {
                 data,
@@ -124,6 +131,7 @@ impl LiveFrame {
                 height,
             },
             recycler,
+            session,
         }
     }
 }
@@ -147,7 +155,7 @@ pub struct Shared {
     pub frame: Mutex<Option<LiveFrame>>,
     pub perf_logging: AtomicBool,
     pub link: Mutex<Option<(String, u32)>>,
-    pub controls: Mutex<Option<Sender<DeviceCommand>>>,
+    pub controls: Mutex<Option<Sender<(usize, DeviceCommand)>>>,
     pub devices: Mutex<Vec<(String, String)>>,
     pub formats: Mutex<Vec<(u32, u32)>>,
     pub status: Mutex<String>,
@@ -158,6 +166,16 @@ pub struct Shared {
 #[derive(Clone, Copy)]
 pub struct ViewHandle(isize);
 impl ViewHandle {
+    pub(crate) fn post_show(&self, session: usize) {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(self.0 as *mut _)),
+                WM_APP_SHOW,
+                WPARAM(session),
+                LPARAM(0),
+            );
+        }
+    }
     pub fn post(&self, msg: u32) {
         unsafe {
             let _ = PostMessageW(Some(HWND(self.0 as *mut _)), msg, WPARAM(0), LPARAM(0));
@@ -525,6 +543,7 @@ struct Ui {
     renderer: Renderer,
     current: Option<LiveFrame>,
     visible: bool,
+    camera_session: usize,
     model: Model,
     session: Session,
     store: Store,
@@ -680,6 +699,7 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
             loading_thumbnails: BTreeSet::new(),
             failed_images: BTreeSet::new(),
             camera_keys: None,
+            camera_session: 0,
             generation: 1,
             initial_recovery: recovery,
             touches: Touches::default(),
@@ -912,7 +932,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 cover_monitor(hwnd);
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
-                with_ui(|ui| ui.show(hwnd));
+                with_ui(|ui| ui.show(hwnd, wp.0));
                 LRESULT(0)
             }
             WM_APP_HIDE => {
@@ -1206,8 +1226,10 @@ impl Ui {
         self.invalidate(hwnd);
     }
     fn control(&self, c: DeviceCommand) {
-        if let Some(tx) = self.shared.controls.lock().unwrap().as_ref() {
-            let _ = tx.send(c);
+        if self.visible
+            && let Some(tx) = self.shared.controls.lock().unwrap().as_ref()
+        {
+            let _ = tx.send((self.camera_session, c));
         }
     }
     /// What the 画面调节 popup shows after the camera reopens: opening applies
@@ -1217,10 +1239,11 @@ impl Ui {
         self.picture = crate::ui::PictureKind::Image;
         self.focus_auto = true;
     }
-    fn show(&mut self, hwnd: HWND) {
+    fn show(&mut self, hwnd: HWND, camera_session: usize) {
         if self.visible {
             return;
         }
+        self.camera_session = camera_session;
         self.visible = true;
         self.renderer = Renderer::create(hwnd, &self.store);
         crate::diagnostic!("renderer: {}", self.renderer.name());
@@ -1610,7 +1633,10 @@ impl Ui {
         let Some(frame) = frame else {
             return;
         };
-        if !self.visible || (self.frozen && self.current.is_some()) {
+        if !self.visible
+            || frame.session != self.camera_session
+            || (self.frozen && self.current.is_some())
+        {
             return;
         }
         self.current = Some(frame);
@@ -2074,11 +2100,13 @@ impl Ui {
                 if let (Some(link), false) = (link, same) {
                     // CameraApi_CameraSwitched: a camera switch leaves the scan.
                     self.exit_scan(hwnd);
-                    // Only presenters are remembered across starts (see platform).
-                    let mut s = self.store.settings();
-                    s.device_link = Some(link.clone());
-                    if let Err(e) = self.store.save_settings(s) {
-                        self.toast(hwnd, format!("设置保存失败：{e}"));
+                    // 只记住展台，其他摄像头的选择随会话结束。
+                    if camera::presenter_model(&link).is_some() {
+                        let mut s = self.store.settings();
+                        s.device_link = Some(link.clone());
+                        if let Err(e) = self.store.save_settings(s) {
+                            self.toast(hwnd, format!("设置保存失败：{e}"));
+                        }
                     }
                     self.frozen = false;
                     self.picture_reset();
