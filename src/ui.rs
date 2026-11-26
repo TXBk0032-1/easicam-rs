@@ -30,6 +30,9 @@ use palette::Palette;
 #[path = "ui_media.rs"]
 mod media;
 pub use media::{MediaAction, MediaBar, PlayState, refresh_interval};
+#[path = "ui_info.rs"]
+mod info;
+pub(crate) use info::InfoDialog;
 #[path = "ui_scan.rs"]
 mod scan;
 pub use scan::{AREA_EDGE, AREA_FILL, ScanState};
@@ -295,6 +298,8 @@ enum Hit {
     /// 自动扫描's mode dialog: a mode, and its close button.
     ScanMode(crate::doc_scan::Kind),
     ScanClose,
+    InfoClose,
+    InfoDismiss,
     /// 退出扫描 or 重新扫描.
     ScanButton(Command),
     /// Inside a panel or popup but on nothing clickable.
@@ -438,8 +443,9 @@ pub struct Model {
     clear_drag_progress: f32,
     /// A running scan (自动扫描), as the window reports it.
     pub scan: Option<ScanState>,
-    /// 自动扫描's mode dialog is open.
+    /// 自动扫描模式选择框是否打开。
     scan_dialog: bool,
+    info_dialog: Option<InfoDialog>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -516,6 +522,7 @@ impl Model {
             clear_drag_progress: 0.0,
             scan: None,
             scan_dialog: false,
+            info_dialog: None,
         };
         for item in default_items() {
             m.add_item(item);
@@ -1071,7 +1078,7 @@ impl Model {
         self.toast.take().is_some()
     }
 
-    /// Window hidden: close transient UI. Mode and panel stay as the teacher left them.
+    /// 清除临时界面状态，保留工具模式和侧栏。
     pub fn reset_transient(&mut self) {
         self.menu_open = false;
         self.popup = None;
@@ -1087,6 +1094,7 @@ impl Model {
         self.sidebar_touch = None;
         self.toast = None;
         self.scan_dialog = false;
+        self.info_dialog = None;
     }
 
     /// Returns true if the hover highlight changed.
@@ -1362,6 +1370,10 @@ impl Model {
                 Some(Command::StartScan(kind))
             }
             Hit::ScanButton(cmd) => Some(cmd),
+            Hit::InfoClose | Hit::InfoDismiss => {
+                self.close_info_dialog();
+                None
+            }
             Hit::Absorb | Hit::SidebarList => None,
         }
     }
@@ -1550,6 +1562,9 @@ impl Model {
     }
 
     fn hit_test(&self, x: f32, y: f32) -> Option<Hit> {
+        if let Some(hit) = self.info_dialog_hit(x, y) {
+            return Some(hit);
+        }
         if self.scan_dialog {
             return self.scan_dialog_hit(x, y);
         }
@@ -1958,6 +1973,7 @@ impl Model {
     pub fn draw(&self, c: &mut dyn Canvas) {
         self.draw_base(c);
         self.draw_top(c);
+        self.draw_info_dialog(c);
     }
 
     /// Toolbar and sidebar. The view paints the sidebar thumbnails over this, then

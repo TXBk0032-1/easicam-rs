@@ -25,7 +25,7 @@ use crate::session::{Area, Instance, Point, Session, Source, Stroke, ViewTransfo
 use crate::state::Event;
 use crate::storage::{Pixels, Recovery, SavedPhoto, Store};
 use crate::touch::{Device, Region, Sample, Tool, Touches};
-use crate::ui::{Command, Mode, Model};
+use crate::ui::{Command, InfoDialog, Mode, Model};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -52,6 +52,7 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GMMP_USE_DISPLAY_POINTS, GetMouseMovePointsEx, MOUSEMOVEPOINT, ReleaseCapture, SetCapture,
+    VK_ESCAPE,
 };
 use windows::Win32::UI::Input::Pointer::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -1140,6 +1141,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_TABLET_QUERYSYSTEMGESTURESTATUS => LRESULT(TABLET_GESTURES_OFF),
+            WM_KEYDOWN if wp.0 == usize::from(VK_ESCAPE.0) => {
+                let mut closed = false;
+                with_ui(|ui| {
+                    closed = ui.model.close_info_dialog();
+                    if closed {
+                        ui.overlay = None;
+                        ui.invalidate(hwnd);
+                    }
+                });
+                if closed {
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                }
+            }
             WM_MOUSEWHEEL => {
                 // 滚轮在侧栏上滚动列表，在画面上进行缩放。
                 let mut at = POINT {
@@ -1148,12 +1164,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 };
                 let _ = ScreenToClient(hwnd, &mut at);
                 with_ui(|ui| {
+                    if ui.model.info_dialog_open() {
+                        return;
+                    }
                     if ui.model.over_sidebar(at.x as f32, at.y as f32) {
                         if ui.model.scroll((wp.0 >> 16) as i16 as i32) {
                             ui.ensure_images();
                         }
                     } else {
-                        // Zoom the picture under the pointer, about the pointer.
+                        // 以指针所在位置为中心缩放画面。
                         let at = Point {
                             x: at.x as f32,
                             y: at.y as f32,
@@ -1654,7 +1673,7 @@ impl Ui {
                         );
                     }
                 }
-            } else if self.visible {
+            } else if self.visible && !self.model.info_dialog_open() {
                 let cmd = match key {
                     DeviceKey::ZoomIn => Command::ZoomIn,
                     DeviceKey::ZoomOut => Command::ZoomOut,
@@ -2302,18 +2321,22 @@ impl Ui {
                 }
             }
             Light => self.control(DeviceCommand::Light),
-            Help => unsafe {
-                message(
-                    hwnd,
-                    "选择：拖动画面，双指或滚轮缩放。\n批注：点击笔可选颜色和粗细。橡皮中滑动可清屏。\n照片面板可导入、对比和发送到希沃白板。\n对比中在选择模式长按格子，可拖动贴靠；中心临时全屏。\n关闭窗口结束本次会话，已拍照片保留。",
-                );
-            },
-            About => unsafe {
-                message(
-                    hwnd,
-                    "视频展台 · EasiCam Rust\n原生 Windows 视频展台\n操作基线：EasiCamera 2.1.0.4419",
-                );
-            },
+            Help | About => {
+                self.touches.cancel(&mut self.session);
+                self.drag = None;
+                self.dragging = None;
+                if self.media_pointer.take().is_some() {
+                    let actions = self.model.media_cancel();
+                    self.media_actions(actions);
+                }
+                self.model.show_info_dialog(if cmd == Help {
+                    InfoDialog::Help
+                } else {
+                    InfoDialog::About
+                });
+                self.invalidate(hwnd);
+                return;
+            }
             StartScan(kind) => self.start_scan(hwnd, kind),
             ExitScan => self.exit_scan(hwnd),
             Rescan => self.rescan(hwnd),
@@ -2767,6 +2790,7 @@ impl Ui {
             }
             _ => {}
         }
+        self.model.draw_info_dialog(&mut c);
     }
 }
 fn dist(a: Point, b: Point) -> f32 {
@@ -3368,6 +3392,7 @@ impl D2d {
                 );
                 canvas.stroke_round_rect(r, 3.0, Color(0xFFFFFFFF), 2.0);
             }
+            model.draw_info_dialog(&mut canvas);
             self.ctx.EndDraw(None, None)?;
             self.ready = false;
             self.swap.Present(1, DXGI_PRESENT(0)).ok()
