@@ -37,8 +37,6 @@ pub struct Settings {
     pub resolution: Option<(u32, u32)>,
     pub prefer_high_frame_rate: bool,
     pub device_link: Option<String>,
-    /// 多点墨迹：笔模式下分开落下的几根手指各写各的；关掉则同时只有一根手指写。
-    pub multi_touch_ink: bool,
     pub appearance: crate::theme::Appearance,
 }
 
@@ -50,7 +48,6 @@ impl Default for Settings {
             resolution: None,
             prefer_high_frame_rate: true,
             device_link: None,
-            multi_touch_ink: true,
             appearance: crate::theme::Appearance::default(),
         }
     }
@@ -1554,12 +1551,9 @@ mod tests {
         let mut settings = store.settings();
         // 目录所在路径现在是文件，无法创建照片目录。
         fs::write(&settings.photo_dir, b"blocked").unwrap();
-        settings.multi_touch_ink = false;
         settings.appearance = crate::theme::Appearance::Dark;
         store.save_settings(settings).unwrap();
-        assert!(!store.settings().multi_touch_ink);
         let saved = startup_settings(&root.join("config")).unwrap();
-        assert!(!saved.multi_touch_ink);
         assert_eq!(saved.appearance, crate::theme::Appearance::Dark);
         let _ = fs::remove_dir_all(root);
     }

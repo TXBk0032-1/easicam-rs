@@ -99,8 +99,6 @@ pub enum Command {
     SetHighFrameRate(bool),
     SetFreeze(bool),
     SetMirror(bool),
-    /// 设置里的「多点墨迹」：启用或不启用。
-    SetMultiInk(bool),
     SetAppearance(Appearance),
     FocusAuto,
     FocusLock,
@@ -419,8 +417,6 @@ pub struct Model {
     sidebar_touch: Option<SidebarTouch>,
     pub resolutions: Vec<(u32, u32)>,
     pub prefer_high_frame_rate: bool,
-    /// 多点墨迹开着：设置表单据此显示。
-    pub multi_ink: bool,
     pub retention_enabled: bool,
     pub retention_days: u16,
     pub storage_path: String,
@@ -504,7 +500,6 @@ impl Model {
             sidebar_touch: None,
             resolutions: vec![(1920, 1080), (1280, 720), (640, 480)],
             prefer_high_frame_rate: false,
-            multi_ink: true,
             retention_enabled: true,
             retention_days: 180,
             storage_path: String::new(),
@@ -1489,10 +1484,6 @@ impl Model {
             }
             Command::SetMirror(on) => {
                 self.mirrored = on;
-                return Some(cmd);
-            }
-            Command::SetMultiInk(on) => {
-                self.multi_ink = on;
                 return Some(cmd);
             }
             Command::FocusAuto | Command::FocusLock => {
@@ -2906,16 +2897,7 @@ mod tests {
             .iter()
             .map(|l| l.1)
             .collect();
-        assert_eq!(
-            labels,
-            ["数据目录", "主题", "多点墨迹", "照片位置", "自动清理"]
-        );
-        let off = form_control(&m, Hit::Popup(Command::SetMultiInk(false)));
-        assert_eq!(
-            click(&mut m, centre(off)),
-            Some(Command::SetMultiInk(false))
-        );
-        assert!(!m.multi_ink);
+        assert_eq!(labels, ["数据目录", "主题", "照片位置", "自动清理"]);
         let dark = form_control(&m, Hit::Popup(Command::SetAppearance(Appearance::Dark)));
         assert_eq!(
             click(&mut m, centre(dark)),

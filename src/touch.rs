@@ -12,15 +12,8 @@
 //! An eraser is an upright box, and it takes away the ink it covers as it
 //! moves, cutting strokes rather than taking them whole.
 //!
-//! Fingers that land apart in the pen mode each write a stroke of their own,
-//! so several people can write at once. Two hands seldom come down at once:
-//! when a gesture starts, fingers that landed shortly before and have not
-//! written yet join it, however many there are. A pen's eraser end erases, and while
-//! a pen writes, touches on its picture are the hand resting on the board,
-//! as are those that came down just before it, even palm-sized ones.
-//!
-//! 设置里的「多点墨迹」关掉后，同时只有一根手指写。其他触点仍可组成手势，
-//! 或在刚落下时识别为手掌。
+//! 在笔模式下，分开落下的手指各写一笔。手势启动时，近期落下且还没写出
+//! 明显笔画的手指可以加入。同一画面上电磁笔在写字时，手指视为搁在屏上。
 //!
 //! 写着字换了工具（比如另一根手指去点橡皮），按旧工具在写、在擦的手指马上
 //! 停下：写的那笔就此收笔留下，新工具立刻能擦掉它；手指改为搁着，抬起前不再
@@ -102,8 +95,6 @@ pub struct Settings {
     /// The smallest touch, as (shorter side, longer side), taken for a palm;
     /// none turns palms off.
     pub palm: Option<(f32, f32)>,
-    /// 多点墨迹：分开落下的手指各写一笔；关掉则一根手指写着时别的手指不写。
-    pub multi_ink: bool,
 }
 
 /// What a contact does.
@@ -115,9 +106,7 @@ pub enum Role {
     Erase((f32, f32)),
     /// Moves its picture together with the other gesture contacts on it.
     Gesture,
-    /// 单指书写限制使触点待定，仍可识别手势和手掌。
-    InkSuppressed,
-    /// Rests on the board and does nothing.
+    /// 触点搁在屏上，抬起前不做任何操作。
     Resting,
 }
 
@@ -248,7 +237,6 @@ impl Touches {
                 }
                 // 手掌的橡皮比工具的大，笔的橡皮头按下时就标明了。
                 Role::Erase(size) => size == settings.eraser && !c.down.eraser,
-                Role::InkSuppressed => true,
                 Role::Gesture | Role::Resting => false,
             };
             if by_tool {
@@ -291,29 +279,20 @@ impl Touches {
                 let unwritten = |c: &Contact, within: f64| {
                     c.region.id == picture
                         && c.device == Device::Touch
-                        && matches!(c.role, Role::Ink | Role::InkSuppressed)
+                        && c.role == Role::Ink
                         && (s.time - c.down.time).abs() <= within
                         && c.travel < WRITTEN_DIP * settings.dip
                 };
                 if self.contacts.values().any(|c| unwritten(c, TOGETHER_MS)) {
                     for (k, c) in &mut self.contacts {
                         if unwritten(c, HANDS_MS) {
-                            if c.role == Role::Ink
-                                && let Some(i) = session.instance_mut(picture)
-                            {
+                            if let Some(i) = session.instance_mut(picture) {
                                 i.cancel_stroke(*k);
                             }
                             c.role = Role::Gesture;
                         }
                     }
                     Role::Gesture
-                } else if !settings.multi_ink
-                    && self
-                        .contacts
-                        .values()
-                        .any(|c| c.device == Device::Touch && c.role == Role::Ink)
-                {
-                    Role::InkSuppressed
                 } else {
                     Role::Ink
                 }
@@ -386,7 +365,7 @@ impl Touches {
         let picture = c.region.id;
         // 触点刚落下就铺开，说明是手掌。
         if c.device == Device::Touch
-            && matches!(c.role, Role::Ink | Role::InkSuppressed | Role::Gesture)
+            && matches!(c.role, Role::Ink | Role::Gesture)
             && s.time - c.down.time <= PALM_MS
             && let Some(r) = palm(settings, s.contact)
         {
@@ -440,7 +419,7 @@ impl Touches {
                 c.erased |= n > 0;
             }
             Role::Gesture => self.apply(session, picture),
-            Role::InkSuppressed | Role::Resting => {}
+            Role::Resting => {}
         }
     }
 
@@ -567,7 +546,6 @@ mod tests {
         palm_boost: 1.0,
         dip: 1.0,
         palm: Some((50.0, 70.0)),
-        multi_ink: true,
     };
 
     /// A 1000x500 picture filling a 1000x500 window: window and image pixels
@@ -665,70 +643,19 @@ mod tests {
         assert_eq!(strokes[1].points.len(), 11);
     }
 
-    /// 关掉多点墨迹：一根手指写着时，分开落下的手指不写，抬起后才轮到别的
-    /// 手指写；双指同时落下照旧缩放，手掌照旧擦。
     #[test]
-    fn with_multi_ink_off_one_finger_writes_at_a_time() {
+    fn a_late_palm_cancels_only_its_own_stroke() {
         let (mut s, r) = board();
         let mut t = Touches::default();
-        let one = Settings {
-            multi_ink: false,
-            ..PEN
-        };
-        t.down(&mut s, &one, r, 1, Device::Touch, at(100.0, 100.0, 0.0));
-        for k in 1..10 {
-            let x = 100.0 + 10.0 * k as f32;
-            t.moved(&mut s, &one, 1, at(x, 100.0, k as f64));
-        }
-        t.down(&mut s, &one, r, 2, Device::Touch, at(700.0, 300.0, 900.0));
-        assert_eq!(t.role(2), Some(Role::InkSuppressed));
-        t.moved(&mut s, &one, 2, at(750.0, 300.0, 910.0));
-        assert_eq!(s.current().pending().count(), 1);
-        let mut palm = at(500.0, 400.0, 920.0);
-        palm.contact = Some((80.0, 100.0));
-        t.down(&mut s, &one, r, 3, Device::Touch, palm);
-        assert!(matches!(t.role(3), Some(Role::Erase(_))));
-        t.up(&mut s, 3, false);
-        t.up(&mut s, 1, false);
-        t.down(&mut s, &one, r, 4, Device::Touch, at(300.0, 300.0, 1000.0));
-        assert_eq!(t.role(4), Some(Role::Ink));
-        t.up(&mut s, 4, false);
-        t.up(&mut s, 2, false);
-        assert_eq!(s.current().strokes.len(), 2);
-        // 同时落下的两根手指照旧缩放。
-        t.down(&mut s, &one, r, 5, Device::Touch, at(400.0, 250.0, 2000.0));
-        t.down(&mut s, &one, r, 6, Device::Touch, at(600.0, 250.0, 2060.0));
-        assert_eq!(
-            (t.role(5), t.role(6)),
-            (Some(Role::Gesture), Some(Role::Gesture))
-        );
-    }
+        t.down(&mut s, &PEN, r, 1, Device::Touch, at(100.0, 100.0, 0.0));
+        t.moved(&mut s, &PEN, 1, at(150.0, 100.0, 20.0));
+        t.down(&mut s, &PEN, r, 2, Device::Touch, at(700.0, 300.0, 900.0));
+        assert_eq!(s.current().pending().count(), 2);
 
-    #[test]
-    fn a_single_ink_policy_still_allows_late_palm_detection_and_gestures() {
-        let (mut s, r) = board();
-        let mut t = Touches::default();
-        let one = Settings {
-            multi_ink: false,
-            ..PEN
-        };
-        t.down(&mut s, &one, r, 1, Device::Touch, at(100.0, 100.0, 0.0));
-        t.moved(&mut s, &one, 1, at(150.0, 100.0, 20.0));
-        t.down(&mut s, &one, r, 2, Device::Touch, at(700.0, 300.0, 900.0));
-        assert_eq!(t.role(2), Some(Role::InkSuppressed));
         let mut palm = at(700.0, 300.0, 950.0);
         palm.contact = Some((80.0, 100.0));
-        t.moved(&mut s, &one, 2, palm);
+        t.moved(&mut s, &PEN, 2, palm);
         assert!(matches!(t.role(2), Some(Role::Erase(_))));
-        t.up(&mut s, 2, false);
-
-        t.down(&mut s, &one, r, 3, Device::Touch, at(400.0, 250.0, 1000.0));
-        assert_eq!(t.role(3), Some(Role::InkSuppressed));
-        t.down(&mut s, &one, r, 4, Device::Touch, at(600.0, 250.0, 1060.0));
-        assert_eq!(t.role(3), Some(Role::Gesture));
-        assert_eq!(t.role(4), Some(Role::Gesture));
-        t.moved(&mut s, &one, 4, at(700.0, 250.0, 1100.0));
-        assert!(s.current().transform.zoom > 1.0);
         assert_eq!(t.role(1), Some(Role::Ink));
         assert_eq!(s.current().pending().count(), 1);
     }

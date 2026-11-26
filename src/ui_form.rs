@@ -309,14 +309,6 @@ impl Model {
                 ),
             },
             Row {
-                label: "多点墨迹",
-                enabled: true,
-                controls: pair(
-                    ("启用", C::SetMultiInk(true), self.multi_ink),
-                    ("不启用", C::SetMultiInk(false), !self.multi_ink),
-                ),
-            },
-            Row {
                 label: "照片位置",
                 enabled: true,
                 controls: vec![
