@@ -4,11 +4,10 @@ use std::fmt::Display;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::{Mutex, Once};
+use std::sync::Once;
 
 const FILE_LIMIT: u64 = 5 * 1024 * 1024;
 const MESSAGE_LIMIT: usize = 64 * 1024;
-static LOG_LOCK: Mutex<()> = Mutex::new(());
 static PANIC_HOOK: Once = Once::new();
 
 /// Appends one timestamped event. Logging failures never interrupt the caller.
@@ -30,10 +29,6 @@ pub fn record(message: impl Display) {
         std::process::id(),
         message
     );
-    let _guard = match LOG_LOCK.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
     let _ = append(line.as_bytes());
 }
 
@@ -78,6 +73,14 @@ fn append(line: &[u8]) -> io::Result<()> {
         return Ok(());
     };
     fs::create_dir_all(&directory)?;
+    // 常驻进程和各命令进程共用此锁。轮转时锁文件保持原位，关闭句柄即解锁。
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(directory.join("rotation.lock"))?;
+    lock.lock()?;
     let current = directory.join("current.log");
     let previous = directory.join("previous.log");
     let length = match fs::metadata(&current) {
@@ -86,11 +89,6 @@ fn append(line: &[u8]) -> io::Result<()> {
         Err(error) => return Err(error),
     };
     if length.saturating_add(line.len() as u64) > FILE_LIMIT {
-        match fs::remove_file(&previous) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
         fs::rename(&current, &previous)?;
     }
     let mut output = OpenOptions::new().create(true).append(true).open(current)?;
