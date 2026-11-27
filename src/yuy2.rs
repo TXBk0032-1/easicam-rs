@@ -86,11 +86,16 @@ pub fn row(path: Path, src: &[u8], dst: &mut [u8], k: Coeffs) {
     let (src, dst) = (&src[..pixels * 2], &mut dst[..pixels * 4]);
     let done = match path {
         Path::Scalar => 0,
-        // SAFETY: SSE2 is part of the x86-64 baseline; AVX2 was detected.
+        // SAFETY: x86-64 的基础指令集包含 SSE2。
         #[cfg(target_arch = "x86_64")]
         Path::Sse2 => unsafe { x86::sse2(src, dst, k) },
+        // SAFETY: Path 可由调用者直接构造，在调用前检测 AVX2。
         #[cfg(target_arch = "x86_64")]
-        Path::Avx2 => unsafe { x86::avx2(src, dst, k) },
+        Path::Avx2 if std::arch::is_x86_feature_detected!("avx2") => unsafe {
+            x86::avx2(src, dst, k)
+        },
+        #[cfg(target_arch = "x86_64")]
+        Path::Avx2 => unsafe { x86::sse2(src, dst, k) },
     };
     scalar(&src[done * 2..], &mut dst[done * 4..], k);
 }
