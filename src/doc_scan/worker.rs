@@ -85,28 +85,21 @@ impl Drop for Worker {
 mod tests {
     use super::super::synth::{self, Sheet};
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     #[test]
     fn it_looks_and_cleans_up_off_the_calling_thread() {
-        let notified = Arc::new(AtomicUsize::new(0));
-        let n = notified.clone();
+        let (notify, notified) = channel();
         let worker = Worker::spawn(move || {
-            n.fetch_add(1, Ordering::SeqCst);
+            notify.send(()).unwrap();
         });
         let s = Sheet::upright(60.0, 50.0, 260.0, 180.0);
         assert!(worker.submit(7, Job::Detect(synth::picture(400, 300, &s, 1))));
         let wait = || {
-            let started = std::time::Instant::now();
-            loop {
-                if let Some(answer) = worker.try_recv() {
-                    return answer;
-                }
-                assert!(started.elapsed() < Duration::from_secs(30), "no answer");
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            notified
+                .recv_timeout(Duration::from_secs(30))
+                .expect("no notification");
+            worker.try_recv().expect("notification preceded the answer")
         };
         let (ticket, done) = wait();
         assert_eq!(ticket, 7);
@@ -121,7 +114,6 @@ mod tests {
             panic!("no result");
         };
         assert_eq!((flat.width, flat.height), (260, 180));
-        assert_eq!(notified.load(Ordering::SeqCst), 2);
     }
 
     #[test]

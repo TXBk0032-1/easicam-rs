@@ -26,6 +26,18 @@ pub use detect::detect;
 pub use enhance::enhance;
 pub use warp::{output_size, rectify};
 
+/// 扫描工作区和输出都限制为 6400 万像素。
+const MAX_PIXELS: u64 = 64_000_000;
+
+fn packed_bgra(picture: &Pixels) -> Option<&[u8]> {
+    let count = u64::from(picture.width) * u64::from(picture.height);
+    if count == 0 || count > MAX_PIXELS {
+        return None;
+    }
+    let bytes = usize::try_from(count * 4).ok()?;
+    picture.data.get(..bytes)
+}
+
 /// The scan modes of 4419's EnhanceModesDialog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -122,6 +134,20 @@ pub fn scan(picture: &Pixels, kind: Kind) -> Option<(Quad, Pixels)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_packed_sizes_do_not_reach_the_image_algorithms() {
+        for (width, height) in [(u32::MAX, u32::MAX), (800, 600)] {
+            let pixels = Pixels {
+                width,
+                height,
+                data: vec![0; 4],
+            };
+            assert!(detect(&pixels).is_none());
+            assert!(rectify(&pixels, &Quad::inset(100.0, 100.0)).is_none());
+            assert_eq!(enhance(&pixels, Kind::Text), pixels);
+        }
+    }
 
     #[test]
     fn the_anchor_is_the_middle_of_the_left_side() {

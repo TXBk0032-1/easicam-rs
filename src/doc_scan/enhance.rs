@@ -4,7 +4,7 @@
 //! 文本模式 then makes the paper white and the writing black, in grey; 彩色模式
 //! keeps the colours, a little stronger.
 
-use super::{Kind, Pixels};
+use super::{Kind, Pixels, packed_bgra};
 
 /// The sheet is measured in blocks of about this share of its long side.
 const BLOCKS: usize = 40;
@@ -13,16 +13,16 @@ const PAPER_SHARE: f32 = 0.9;
 /// A block says nothing about the paper unless this share of its pixels is
 /// taken.
 const MIN_TAKEN: f32 = 0.1;
+/// 彩色照片延伸到边缘时，灰阶色块的跳变通常比纸面阴影更陡。
+const EDGE_LUMA_JUMP: f32 = 24.0;
 
 /// `flat` cleaned up as `kind` asks.
 pub fn enhance(flat: &Pixels, kind: Kind) -> Pixels {
-    let (w, h) = (flat.width as usize, flat.height as usize);
-    let n = w * h;
-    if n == 0 || flat.data.len() < n * 4 {
+    let Some(src) = packed_bgra(flat) else {
         return flat.clone();
-    }
-    let mut data = vec![255u8; n * 4];
-    let src = &flat.data[..n * 4];
+    };
+    let (w, h) = (flat.width as usize, flat.height as usize);
+    let mut data = vec![255u8; src.len()];
     match kind {
         Kind::Text => {
             // Every pixel counts: in grey, a tinted patch may go white too.
@@ -39,8 +39,7 @@ pub fn enhance(flat: &Pixels, kind: Kind) -> Pixels {
             }
         }
         Kind::Color => {
-            // Only greyish pixels are paper, so a coloured picture keeps its
-            // colours however big it is.
+            // 从边缘估计纸面，让大片中性灰的图像内容保留明暗。
             let paper = Backdrop::of(src, w, h, true);
             let curve = Curve::new(0.06, 0.94, 1.1);
             for y in 0..h {
@@ -79,15 +78,17 @@ struct Backdrop {
 }
 
 impl Backdrop {
-    /// The paper of the packed BGRA `src`, `w` by `h`; with `neutral`, only
-    /// greyish pixels are taken for paper.
-    fn of(src: &[u8], w: usize, h: usize, neutral: bool) -> Self {
+    /// 彩色模式只从边缘的中性像素估计纸面。
+    fn of(src: &[u8], w: usize, h: usize, color: bool) -> Self {
         let block = (w.max(h) / BLOCKS).max(8);
         let (gw, gh) = (w.div_ceil(block), h.div_ceil(block));
         let mut cells: Vec<Option<[f32; 3]>> = vec![None; gw * gh];
         let mut hist = [0u32; 256];
         for by in 0..gh {
             for bx in 0..gw {
+                if color && bx > 0 && bx + 1 < gw && by > 0 && by + 1 < gh {
+                    continue;
+                }
                 let (x0, y0) = (bx * block, by * block);
                 let (x1, y1) = ((x0 + block).min(w), (y0 + block).min(h));
                 let pixels = || {
@@ -98,7 +99,7 @@ impl Backdrop {
                             .iter()
                             .filter(move |p| {
                                 let (hi, lo) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
-                                !neutral || (hi - lo) as f32 <= 0.2 * hi as f32 + 8.0
+                                !color || (hi - lo) as f32 <= 0.2 * hi as f32 + 8.0
                             })
                     })
                 };
@@ -139,6 +140,23 @@ impl Backdrop {
                 (x.saturating_sub(1)..(x + 2).min(gw)).map(move |nx| ny * gw + nx)
             })
         };
+        if color
+            && cells.iter().enumerate().any(|(i, cell)| {
+                cell.is_some_and(|c| {
+                    around(i % gw, i / gw)
+                        .filter_map(|j| cells[j])
+                        .any(|d| (luma(c) - luma(d)).abs() > EDGE_LUMA_JUMP)
+                })
+            })
+        {
+            // 色块铺到纸边时，整张图沿用同一白平衡。
+            let white = cells
+                .iter()
+                .copied()
+                .flatten()
+                .max_by(|a, b| luma(*a).total_cmp(&luma(*b)));
+            cells.fill(white);
+        }
         // Blocks with no paper take their neighbours', spreading inwards.
         if cells.iter().all(Option::is_none) {
             cells.fill(Some([255.0; 3]));
@@ -288,6 +306,39 @@ mod tests {
         // And the shaded quarter is as bright as it would be in full light.
         let sum = |c: [u8; 3]| c.iter().map(|&v| v as i32).sum::<i32>();
         assert!(sum(px(&out, 100, 200)) * 10 >= sum(px(&flat, 100, 200)) * 13);
+    }
+
+    #[test]
+    fn colour_mode_keeps_large_grey_steps_with_or_without_a_margin() {
+        let (width, height) = (320, 240);
+        for margin in [0, 16] {
+            let mut p = Pixels {
+                data: Vec::new(),
+                width,
+                height,
+            };
+            for y in 0..height {
+                for x in 0..width {
+                    let level = if x < margin
+                        || x >= width - margin
+                        || y < margin
+                        || y >= height - margin
+                    {
+                        235
+                    } else {
+                        [48, 96, 144, 192][(x / (width / 4)) as usize]
+                    };
+                    p.data.extend_from_slice(&[level, level, level, 255]);
+                }
+            }
+            let out = enhance(&p, Kind::Color);
+            let grey = [40, 120, 200, 280].map(|x| px(&out, x, 120)[0]);
+            assert!(
+                grey.windows(2)
+                    .all(|pair| pair[1].saturating_sub(pair[0]) >= 30),
+                "{grey:?}"
+            );
+        }
     }
 
     #[test]

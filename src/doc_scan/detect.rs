@@ -9,7 +9,7 @@
 //! picture: each side is fitted again to the strongest brightness step across
 //! it, and the sides crossed.
 
-use super::{Pixels, Quad};
+use super::{Pixels, Quad, packed_bgra};
 use std::f32::consts::PI;
 
 /// Long side of the picture the edges are found in.
@@ -39,10 +39,10 @@ const MIN_MEAN_SUPPORT: f32 = 0.6;
 /// picture pixels; none when no sheet is in sight as a whole.
 pub fn detect(picture: &Pixels) -> Option<Quad> {
     let (w, h) = (picture.width as usize, picture.height as usize);
-    if w < 16 || h < 16 || picture.data.len() < w * h * 4 {
+    if w < 16 || h < 16 {
         return None;
     }
-    let full = luma(picture);
+    let full = luma(packed_bgra(picture)?);
     let small = blur(&shrink(&full, w, h));
     let edges = Edges::find(&small);
     let lines = hough(&edges);
@@ -53,13 +53,10 @@ pub fn detect(picture: &Pixels) -> Option<Quad> {
 }
 
 /// Brightness, one byte a pixel.
-fn luma(p: &Pixels) -> Vec<u8> {
-    let n = p.width as usize * p.height as usize;
-    p.data
-        .as_chunks::<4>()
+fn luma(bgra: &[u8]) -> Vec<u8> {
+    bgra.as_chunks::<4>()
         .0
         .iter()
-        .take(n)
         .map(|px| ((29 * px[0] as u32 + 150 * px[1] as u32 + 77 * px[2] as u32 + 128) >> 8) as u8)
         .collect()
 }
@@ -77,11 +74,12 @@ fn shrink(full: &[u8], w: usize, h: usize) -> Plane {
     let s = (WORK_SIDE / w.max(h) as f32).min(1.0);
     let tw = ((w as f32 * s).round() as usize).clamp(8, w);
     let th = ((h as f32 * s).round() as usize).clamp(8, h);
-    let cols: Vec<usize> = (0..w).map(|x| x * tw / w).collect();
+    let bin = |i: usize, to: usize, from: usize| (i as u64 * to as u64 / from as u64) as usize;
+    let cols: Vec<usize> = (0..w).map(|x| bin(x, tw, w)).collect();
     let mut sum = vec![0u32; tw * th];
     let mut count = vec![0u32; tw * th];
     for (y, row) in full.chunks_exact(w).enumerate() {
-        let base = y * th / h * tw;
+        let base = bin(y, th, h) * tw;
         for (&v, &c) in row.iter().zip(&cols) {
             sum[base + c] += v as u32;
             count[base + c] += 1;

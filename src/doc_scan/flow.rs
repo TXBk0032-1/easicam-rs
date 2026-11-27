@@ -160,14 +160,21 @@ impl Flow {
         .min()
     }
 
-    /// Move the clocks on to `now`; what to do, if anything.
-    pub fn poll(&mut self, now: Instant) -> Option<Step> {
-        if let Some(deadline) = self.round.as_ref().and_then(|r| r.deadline)
-            && now >= deadline
+    fn expire(&mut self, now: Instant) {
+        if self
+            .round
+            .as_ref()
+            .and_then(|r| r.deadline)
+            .is_some_and(|t| now >= t)
         {
             self.report(Status::SecondError, now);
             self.round = None;
         }
+    }
+
+    /// 即使摄像头没送来新帧，超时和倒数也要继续计时。
+    pub fn advance(&mut self, now: Instant) {
+        self.expire(now);
         if self.finished.is_some_and(|t| now >= t + FINISH_HOLD) {
             self.finished = None;
             self.rescan = Some(now);
@@ -177,6 +184,11 @@ impl Flow {
         if self.rescan.is_some_and(|t| now >= t + RESCAN_COUNTDOWN) {
             self.start(now);
         }
+    }
+
+    /// Move the clocks on to `now`; what to do, if anything.
+    pub fn poll(&mut self, now: Instant) -> Option<Step> {
+        self.advance(now);
         let round = self.round.as_mut()?;
         if round.busy || now < round.next {
             return None;
@@ -187,6 +199,7 @@ impl Flow {
 
     /// The look [`Step::Detect`] asked for found `found`.
     pub fn detected(&mut self, found: Option<Quad>, now: Instant) -> Option<Step> {
+        self.expire(now);
         let round = self.round.as_mut().filter(|r| r.busy)?;
         match found {
             Some(quad) => {
@@ -225,6 +238,7 @@ impl Flow {
 
     /// 接收图像增强结果，返回是否应当保存。图像写入相册后才完成本轮。
     pub fn enhanced(&mut self, ok: bool, now: Instant) -> bool {
+        self.expire(now);
         let Some(round) = self.round.as_mut().filter(|r| r.busy) else {
             return false;
         };
@@ -441,15 +455,20 @@ mod tests {
     }
 
     #[test]
-    fn a_result_after_giving_up_is_not_taken() {
+    fn results_at_the_deadline_expire_even_before_the_timer_polls() {
         let t0 = Instant::now();
+        let mut detection = Flow::new(Kind::Text, SIZE, t0);
+        detection.poll(ms(t0, 200));
+        detection.detected(Some(sheet(0.0)), ms(t0, 200));
+        detection.poll(ms(t0, 400));
+        assert_eq!(detection.detected(Some(sheet(0.0)), ms(t0, 10_200)), None);
+        assert_eq!(detection.status(), Status::SecondError);
+
         let mut f = Flow::new(Kind::Text, SIZE, t0);
         f.poll(ms(t0, 200));
         f.detected(Some(sheet(0.0)), ms(t0, 200));
         f.poll(ms(t0, 400));
         f.detected(Some(sheet(0.0)), ms(t0, 400));
-        f.poll(ms(t0, 10_200));
-        assert_eq!(f.status(), Status::SecondError);
         assert!(!f.enhanced(true, ms(t0, 10_300)));
         assert_eq!(f.status(), Status::SecondError);
     }

@@ -2,10 +2,7 @@
 //! the sheet's corners, sampled bilinearly (what 4419's Hexin enhancement
 //! does before cleaning the sheet up).
 
-use super::{Pixels, Quad};
-
-/// The largest straightened picture made, in pixels.
-const MAX_PIXELS: u64 = 64_000_000;
+use super::{MAX_PIXELS, Pixels, Quad, packed_bgra};
 
 /// A plane projective map, row-major with the last entry 1.
 #[derive(Clone, Copy, Debug)]
@@ -74,10 +71,7 @@ pub fn output_size(quad: &Quad) -> (u32, u32) {
 /// The sheet `quad` of `picture` as an upright rectangle of [`output_size`];
 /// none when the corners do not make a sheet or the picture is too small.
 pub fn rectify(picture: &Pixels, quad: &Quad) -> Option<Pixels> {
-    let (sw, sh) = (picture.width as usize, picture.height as usize);
-    if sw == 0 || sh == 0 || picture.data.len() < sw * sh * 4 {
-        return None;
-    }
+    packed_bgra(picture)?;
     let (w, h) = output_size(quad);
     if !quad.is_convex() || w < 2 || h < 2 || w as u64 * h as u64 > MAX_PIXELS {
         return None;
