@@ -19,23 +19,41 @@
 use crate::storage::Pixels;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+#[cfg(not(target_vendor = "win7"))]
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_vendor = "win7"))]
+use std::time::Instant;
 use windows::Win32::Foundation::RECT;
+#[cfg(not(target_vendor = "win7"))]
+use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, REGDB_E_CLASSNOTREG};
+#[cfg(not(target_vendor = "win7"))]
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+#[cfg(not(target_vendor = "win7"))]
 use windows::Win32::Graphics::Imaging::*;
+#[cfg(not(target_vendor = "win7"))]
 use windows::Win32::Media::MediaFoundation::*;
+#[cfg(not(target_vendor = "win7"))]
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+#[cfg(not(target_vendor = "win7"))]
 use windows::core::{BSTR, HRESULT, Interface, implement};
 
-pub use crate::storage::{VIDEO_EXTENSIONS as EXTENSIONS, is_video_path as is_video};
+#[cfg(any(target_vendor = "win7", test))]
+mod win7;
+#[cfg(any(target_vendor = "win7", test))]
+mod win7_audio;
+#[cfg(any(target_vendor = "win7", test))]
+mod win7_frames;
+
+pub use crate::storage::{
+    VIDEO_EXTENSIONS as EXTENSIONS, VIDEO_PAGE as PAGE, is_video_path as is_video,
+};
 
 /// 4419's `AudioFilter`: listed under 全部 but never imported.
 pub const AUDIO_EXTENSIONS: [&str; 5] = ["mp3", "wav", "wma", "ogg", "aac"];
-/// The `Video` element: every video page has this size.
-pub const PAGE: (u32, u32) = (1280, 720);
 /// How long a file may take to open or to seek before it counts as broken.
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -67,10 +85,12 @@ pub struct Info {
 /// The engine's state changes, from its callback thread, for the thread
 /// that owns the engine to read.
 #[implement(IMFMediaEngineNotify)]
+#[cfg(not(target_vendor = "win7"))]
 struct Notify {
     events: Mutex<Sender<u32>>,
 }
 
+#[cfg(not(target_vendor = "win7"))]
 impl IMFMediaEngineNotify_Impl for Notify_Impl {
     fn EventNotify(&self, event: u32, _param1: usize, _param2: u32) -> windows::core::Result<()> {
         if let Ok(events) = self.events.lock() {
@@ -81,6 +101,7 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
 }
 
 /// One opened video, in frame-server mode.
+#[cfg(not(target_vendor = "win7"))]
 struct Engine {
     engine: IMFMediaEngine,
     events: Receiver<u32>,
@@ -94,6 +115,17 @@ fn failed(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e.to_string())
 }
 
+#[cfg(not(target_vendor = "win7"))]
+fn media_duration(engine: &IMFMediaEngine) -> f64 {
+    let seconds = unsafe { engine.GetDuration() };
+    if Duration::try_from_secs_f64(seconds).is_ok() {
+        seconds
+    } else {
+        0.0
+    }
+}
+
+#[cfg(not(target_vendor = "win7"))]
 impl Engine {
     /// Open `path` and wait for its size and length. The caller's thread has
     /// COM and Media Foundation started.
@@ -106,7 +138,13 @@ impl Engine {
         let engine = unsafe {
             let factory: IMFMediaEngineClassFactory =
                 CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)
-                    .map_err(failed)?;
+                    .map_err(|e| {
+                        if matches!(e.code(), REGDB_E_CLASSNOTREG | CLASS_E_CLASSNOTAVAILABLE) {
+                            io::Error::new(io::ErrorKind::Unsupported, "系统没有可用的视频播放组件")
+                        } else {
+                            failed(e)
+                        }
+                    })?;
             let mut attributes = None;
             MFCreateAttributes(&mut attributes, 2).map_err(failed)?;
             let attributes = attributes.ok_or_else(|| failed("no attributes"))?;
@@ -154,12 +192,7 @@ impl Engine {
         if size.is_err() || w == 0 || h == 0 {
             return Err(shut(failed("没有视频画面")));
         }
-        let duration = unsafe { engine.GetDuration() };
-        let duration = if duration.is_finite() && duration > 0.0 {
-            duration
-        } else {
-            0.0
-        };
+        let duration = media_duration(&engine);
         let target = unsafe {
             let wic: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
@@ -255,11 +288,13 @@ impl Engine {
         }
     }
 
-    /// Seek to `seconds` and wait for the picture there.
-    fn frame_at(&self, seconds: f64) -> io::Result<Pixels> {
-        unsafe { self.engine.SetCurrentTime(seconds).map_err(failed)? };
+    /// 定位后等待画面。未知时长时直接等待首个解码帧。
+    fn frame_at(&self, seconds: Option<f64>) -> io::Result<Pixels> {
+        if let Some(seconds) = seconds {
+            unsafe { self.engine.SetCurrentTime(seconds).map_err(failed)? };
+        }
         let deadline = Instant::now() + WAIT;
-        let mut seeked = false;
+        let mut seeked = seconds.is_none();
         while Instant::now() < deadline {
             while let Ok(e) = self.events.try_recv() {
                 if e == MF_MEDIA_ENGINE_EVENT_SEEKED.0 as u32 {
@@ -280,6 +315,7 @@ impl Engine {
     }
 }
 
+#[cfg(not(target_vendor = "win7"))]
 impl Drop for Engine {
     fn drop(&mut self) {
         // Breaks the engine's hold on its callback.
@@ -289,6 +325,7 @@ impl Drop for Engine {
     }
 }
 
+#[cfg(not(target_vendor = "win7"))]
 fn error_text(engine: &IMFMediaEngine) -> String {
     let code = unsafe { engine.GetError() }.ok().map(|e| unsafe {
         (
@@ -323,15 +360,27 @@ fn fit(w: u32, h: u32, pw: u32, ph: u32) -> RECT {
 /// Open `path`, read its size and length and its poster frame. Fails for a
 /// file Windows cannot play. The calling thread has COM and Media
 /// Foundation started (`mf::MfThread`).
+#[cfg(not(target_vendor = "win7"))]
 pub fn probe(path: &Path) -> io::Result<(Info, Pixels)> {
     let engine = Engine::open(path)?;
-    let poster = engine.frame_at(poster_time(engine.duration))?;
+    let seconds = (engine.duration > 0.0).then(|| {
+        // 片尾的时间戳可能落在最后一个可解码画面之后。
+        let before_end = engine.duration - (engine.duration * 0.10).min(0.05);
+        poster_time(engine.duration).min(before_end)
+    });
+    let poster = engine.frame_at(seconds)?;
     Ok((engine.info(), poster))
+}
+
+#[cfg(target_vendor = "win7")]
+pub fn probe(path: &Path) -> io::Result<(Info, Pixels)> {
+    win7::probe(path)
 }
 
 /// What a player has reached, for the window to show.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Status {
+    pub ready: bool,
     /// Seconds.
     pub position: f64,
     pub duration: f64,
@@ -381,9 +430,9 @@ impl Player {
                 Ok(mf) => mf,
                 Err(e) => return report(failed(e)),
             };
-            match Engine::open(&path) {
-                Ok(engine) => play(engine, volume, &rx, &shared, &wake),
-                Err(e) => report(e),
+            let result = play_file(&path, volume, &rx, &shared, &wake);
+            if let Err(e) = result {
+                report(e);
             }
         });
         Self {
@@ -432,37 +481,43 @@ impl Drop for Player {
     }
 }
 
-/// Where a seek to `seconds` goes: kept within the length when the engine
-/// knows it, and only kept from before the start when it does not (a
-/// stream of unknown length must still seek where it is asked).
-fn seek_target(seconds: f64, duration: f64) -> f64 {
-    if duration > 0.0 {
-        seconds.clamp(0.0, duration)
-    } else {
-        seconds.max(0.0)
-    }
+/// 只有时长已知时才允许定位。
+fn seek_target(seconds: f64, duration: f64) -> Option<f64> {
+    (duration.is_finite() && duration > 0.0 && seconds.is_finite())
+        .then(|| seconds.clamp(0.0, duration))
 }
 
 /// The player thread: carry out orders, hand on each new picture, and go
 /// back to the start, paused, at the end.
-fn play(
-    engine: Engine,
+#[cfg(target_vendor = "win7")]
+use win7::play as play_file;
+
+#[cfg(not(target_vendor = "win7"))]
+fn play_file(
+    path: &Path,
     volume: f64,
     rx: &Receiver<Control>,
     slots: &Slots,
     wake: &(impl Fn() + ?Sized),
-) {
+) -> io::Result<()> {
+    let engine = Engine::open(path)?;
     let e = &engine.engine;
     unsafe {
         let _ = e.SetVolume(volume.clamp(0.0, 1.0));
     }
-    slots.status.lock().unwrap().duration = engine.duration;
+    {
+        let mut status = slots.status.lock().unwrap();
+        status.duration = engine.duration;
+        status.ready = true;
+    }
+    wake();
+    let mut duration = engine.duration;
     let mut last = None;
     loop {
         let mut order = match rx.recv_timeout(POLL) {
             Ok(c) => Some(c),
             Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
         // Seeks pile up while the progress is dragged: only the newest counts.
         let mut seek = None;
@@ -471,14 +526,15 @@ fn play(
                 match c {
                     Control::Play => {
                         if let Some(s) = seek.take() {
-                            let _ = e.SetCurrentTime(s);
+                            e.SetCurrentTime(s).map_err(failed)?;
+                            last = None;
                         }
-                        let _ = e.Play();
+                        e.Play().map_err(failed)?;
                     }
                     Control::Pause => {
-                        let _ = e.Pause();
+                        e.Pause().map_err(failed)?;
                     }
-                    Control::Seek(s) => seek = Some(seek_target(s, engine.duration)),
+                    Control::Seek(s) => seek = seek_target(s, duration),
                     Control::Volume(v) => {
                         let _ = e.SetVolume(v.clamp(0.0, 1.0));
                     }
@@ -488,8 +544,9 @@ fn play(
         }
         if let Some(s) = seek {
             unsafe {
-                let _ = e.SetCurrentTime(s);
+                e.SetCurrentTime(s).map_err(failed)?;
             }
+            last = None;
         }
         let mut changed = false;
         while let Ok(event) = engine.events.try_recv() {
@@ -498,14 +555,16 @@ fn play(
                     let _ = e.Pause();
                     let _ = e.SetCurrentTime(0.0);
                 }
-                slots.status.lock().unwrap().ends += 1;
+                let mut status = slots.status.lock().unwrap();
+                status.ends += 1;
+                status.position = 0.0;
                 changed = true;
             } else if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32 {
-                slots.status.lock().unwrap().failed = Some(error_text(e));
-                wake();
-                // Nothing more will come; wait to be dropped.
-                while rx.recv().is_ok() {}
-                return;
+                return Err(failed(error_text(e)));
+            } else if event == MF_MEDIA_ENGINE_EVENT_DURATIONCHANGE.0 as u32 {
+                duration = media_duration(e);
+                slots.status.lock().unwrap().duration = duration;
+                changed = true;
             }
         }
         if let Some(pts) = engine.tick()
@@ -670,12 +729,11 @@ mod tests {
 
     #[test]
     fn a_seek_goes_where_asked_within_a_known_length() {
-        assert_eq!(seek_target(2.0, 3.0), 2.0);
-        assert_eq!(seek_target(5.0, 3.0), 3.0);
-        assert_eq!(seek_target(-1.0, 3.0), 0.0);
-        // A length the engine does not know: only the start limits a seek.
-        assert_eq!(seek_target(5.0, 0.0), 5.0);
-        assert_eq!(seek_target(-1.0, 0.0), 0.0);
+        assert_eq!(seek_target(2.0, 3.0), Some(2.0));
+        assert_eq!(seek_target(5.0, 3.0), Some(3.0));
+        assert_eq!(seek_target(-1.0, 3.0), Some(0.0));
+        assert_eq!(seek_target(5.0, 0.0), None);
+        assert_eq!(seek_target(f64::NAN, 3.0), None);
     }
 
     #[test]

@@ -66,3 +66,5 @@ pub mod video;
 pub mod view;
 #[cfg(windows)]
 pub mod watchdog;
+#[cfg(windows)]
+mod win_compat;

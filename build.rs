@@ -11,6 +11,9 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
         let manifest = root.join("assets/easicam.manifest");
+        if std::env::var("CARGO_CFG_TARGET_VENDOR").as_deref() == Ok("win7") {
+            println!("cargo:rustc-link-arg-bin=easicam=/SUBSYSTEM:WINDOWS,6.01");
+        }
         println!("cargo:rustc-link-arg-bin=easicam=/MANIFEST:EMBED");
         println!(
             "cargo:rustc-link-arg-bin=easicam=/MANIFESTINPUT:{}",

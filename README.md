@@ -26,9 +26,11 @@
 
 ## 安装
 
-从发布页下载 `EasiCam-Setup-<版本>.exe` 运行即可。默认为所有用户安装到 `Program Files\EasiCam`，需要管理员权限；不能取得管理员权限时，可在命令行加 `/CURRENTUSER`，只为当前用户安装。安装时可选择创建桌面快捷方式和登录时在后台启动。
+正式安装包面向可运行 x64 应用的 Windows 10 和 Windows 11。从发布页下载 `EasiCam-Setup-<版本>.exe` 运行即可。默认为所有用户安装到 `Program Files\EasiCam`，需要管理员权限；也可在命令行加 `/CURRENTUSER`，只为当前用户安装。安装时可选择创建桌面快捷方式和登录时在后台启动。
 
-升级时直接运行新版安装包，它会先让正在运行的常驻进程正常退出。卸载不会删除设置、日志和照片（位置见 [照片、设置与恢复](#照片设置与恢复)）。安装包暂未签名，Windows 可能提示“未知发布者”。
+发布版把 C/C++ 运行库链接到程序中。摄像头和视频播放使用 Windows 自带的 Media Foundation。Windows N 版如果缺少相关组件，请在“设置”的“可选功能”中安装 Media Feature Pack，重启后重新运行安装程序。
+
+升级时沿用原有安装范围，直接运行新版安装包。安装程序会请求常驻进程退出，并按此次选择更新桌面快捷方式和自启项。卸载会保留设置、日志和照片（位置见 [照片、设置与恢复](#照片设置与恢复)）。有管理员权限时，卸载程序可在重启后删除仍被进程占用的 EXE。安装包暂未签名，Windows 可能提示“未知发布者”。
 
 ## 构建与启动
 
@@ -103,11 +105,22 @@ cargo fmt --check
 
 ### 发版
 
-安装包只在发版时构建，用的是 [Inno Setup 6](https://jrsoftware.org/isinfo.php)（`winget install JRSoftware.InnoSetup`），脚本在 `packaging/easicam.iss`。
+安装包只在发版时构建，用的是 [Inno Setup 6.3 或更新版本](https://jrsoftware.org/isinfo.php)（`winget install JRSoftware.InnoSetup`），脚本在 `packaging/easicam.iss`。
 
-1. 在 `Cargo.toml` 中更新版本号，并提交。
-2. 本地出包：运行 `.\scripts\release.ps1`。它依次检查工作区是否干净、格式、clippy 和测试，然后编译 release 版，生成 `dist\EasiCam-Setup-<版本>.exe`，并打印 SHA-256。
+1. 在 `Cargo.toml` 中更新版本号，运行 `cargo check` 同步 `Cargo.lock`，一并提交。发布构建使用 `--locked`。
+2. 本地出包：运行 `.\scripts\release.ps1`。它依次检查工作区是否干净、格式、clippy 和测试，编译静态链接 CRT 的 x64 发布版。脚本读取 Cargo 报告的 EXE 路径，支持自定义 `CARGO_TARGET_DIR`，生成 `dist\EasiCam-Setup-<版本>.exe` 并打印 SHA-256。
 3. 推送标签 `v<版本>` 后，`.github/workflows/release.yml` 会在 CI 上做同样的事，并把安装包发布为 GitHub Release（预发布）。
+
+#### Windows 7 兼容构建
+
+Windows 7 SP1 x64 可单独交叉构建兼容版，目标系统需要提供 Media Foundation。兼容版使用 GDI 渲染，触控和笔按鼠标输入处理，视频导入与播放不可用。目前已通过交叉链接和 EXE 导入表检查，实机运行待验证。
+
+```powershell
+rustup toolchain install nightly --profile minimal --component rust-src
+cargo +nightly build --locked --release --bin easicam --target x86_64-win7-windows-msvc --target-dir target/win7-compat -Z build-std -j 1
+```
+
+可执行文件在 `target\win7-compat\x86_64-win7-windows-msvc\release\easicam.exe`。
 
 ## 验收状态
 
