@@ -35,12 +35,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use synthetic::{Device, app_at, in_contact, info};
-use windows::Win32::Foundation::{HMODULE, POINT};
+use windows::Win32::Foundation::{E_INVALIDARG, HMODULE, POINT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_FLAG, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_ROTATE90,
+    DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_UNSPECIFIED,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1,
@@ -57,7 +61,7 @@ use windows::Win32::UI::Input::Pointer::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, PEN_MASK_PRESSURE, PT_PEN, SM_CXSCREEN, SM_CYSCREEN,
 };
-use windows::core::Interface;
+use windows::core::{Error, Interface};
 
 /// Time between samples: a 125 Hz digitizer.
 const FRAME_MS: f64 = 8.0;
@@ -103,6 +107,39 @@ impl Case {
 struct Strip {
     left: i32,
     top: i32,
+}
+
+fn texture_box(
+    strip: Strip,
+    origin: POINT,
+    (width, height): (u32, u32),
+    rotation: DXGI_MODE_ROTATION,
+) -> Option<D3D11_BOX> {
+    let left = u32::try_from(strip.left.checked_sub(origin.x)?).ok()?;
+    let top = u32::try_from(strip.top.checked_sub(origin.y)?).ok()?;
+    let right = left.checked_add(STRIP.0)?;
+    let bottom = top.checked_add(STRIP.1)?;
+    // DXGI 返回未旋转的纹理。把桌面上的半开矩形逆旋转到纹理中。
+    let (left, top, right, bottom) = match rotation {
+        DXGI_MODE_ROTATION_ROTATE90 => (top, height.checked_sub(right)?, bottom, height - left),
+        DXGI_MODE_ROTATION_ROTATE180 => (
+            width.checked_sub(right)?,
+            height.checked_sub(bottom)?,
+            width - left,
+            height - top,
+        ),
+        DXGI_MODE_ROTATION_ROTATE270 => (width.checked_sub(bottom)?, left, width - top, right),
+        DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED => (left, top, right, bottom),
+        _ => return None,
+    };
+    (right <= width && bottom <= height).then_some(D3D11_BOX {
+        left,
+        top,
+        front: 0,
+        right,
+        bottom,
+        back: 1,
+    })
 }
 
 /// What the capture thread and the pen share.
@@ -182,36 +219,31 @@ fn capture(shared: &Shared, at: POINT) -> windows::core::Result<()> {
         )?;
         let (device, ctx) = (device.unwrap(), ctx.unwrap());
         let duplication = output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device)?;
+        let rotation = duplication.GetDesc().Rotation;
+        let readable_size = match rotation {
+            DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270 => (STRIP.1, STRIP.0),
+            _ => STRIP,
+        };
         // The screen kept on the GPU between pictures, and the strip readable.
         let mut screen: Option<ID3D11Texture2D> = None;
+        let mut screen_size = (0, 0);
         let mut readable: Option<ID3D11Texture2D> = None;
         let mut watched: Option<(Strip, Vec<u8>)> = None;
-        let read = |screen: &ID3D11Texture2D, readable: &ID3D11Texture2D, s: Strip| {
-            let (left, top) = ((s.left - origin.x) as u32, (s.top - origin.y) as u32);
-            ctx.CopySubresourceRegion(
-                readable,
-                0,
-                0,
-                0,
-                0,
-                screen,
-                0,
-                Some(&D3D11_BOX {
-                    left,
-                    top,
-                    front: 0,
-                    right: left + STRIP.0,
-                    bottom: top + STRIP.1,
-                    back: 1,
-                }),
-            );
+        let read = |screen: &ID3D11Texture2D, readable: &ID3D11Texture2D, size, s: Strip| {
+            let region = texture_box(s, origin, size, rotation).ok_or_else(|| {
+                Error::new(
+                    E_INVALIDARG,
+                    "the watched strip is outside the captured screen",
+                )
+            })?;
+            ctx.CopySubresourceRegion(readable, 0, 0, 0, 0, screen, 0, Some(&region));
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(readable, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
             let mut px = Vec::with_capacity((STRIP.0 * STRIP.1 * 4) as usize);
-            for row in 0..STRIP.1 as usize {
+            for row in 0..readable_size.1 as usize {
                 px.extend_from_slice(std::slice::from_raw_parts(
                     (map.pData as *const u8).add(row * map.RowPitch as usize),
-                    STRIP.0 as usize * 4,
+                    readable_size.0 as usize * 4,
                 ));
             }
             ctx.Unmap(readable, 0);
@@ -228,6 +260,7 @@ fn capture(shared: &Shared, at: POINT) -> windows::core::Result<()> {
                         if screen.is_none() {
                             let mut desc = D3D11_TEXTURE2D_DESC::default();
                             desktop.GetDesc(&mut desc);
+                            screen_size = (desc.Width, desc.Height);
                             let mut keep = D3D11_TEXTURE2D_DESC {
                                 Usage: D3D11_USAGE_DEFAULT,
                                 BindFlags: 0,
@@ -238,7 +271,7 @@ fn capture(shared: &Shared, at: POINT) -> windows::core::Result<()> {
                             let mut t = None;
                             device.CreateTexture2D(&keep, None, Some(&mut t))?;
                             screen = t;
-                            (keep.Width, keep.Height) = STRIP;
+                            (keep.Width, keep.Height) = readable_size;
                             keep.Usage = D3D11_USAGE_STAGING;
                             keep.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
                             let mut t = None;
@@ -261,13 +294,13 @@ fn capture(shared: &Shared, at: POINT) -> windows::core::Result<()> {
                 (None, _) => watched = None,
                 (Some(s), Some((w, _))) if *w == s => {}
                 (Some(s), _) => {
-                    watched = Some((s, read(screen, readable, s)?));
+                    watched = Some((s, read(screen, readable, screen_size, s)?));
                     shared.ready.store(true, Ordering::Release);
                     continue;
                 }
             }
             if let (true, Some((s, before))) = (presented != 0, &watched) {
-                let now = read(screen, readable, *s)?;
+                let now = read(screen, readable, screen_size, *s)?;
                 let inked = now
                     .as_chunks::<4>()
                     .0
@@ -424,8 +457,14 @@ fn run(
         .into_iter()
         .filter(|(t, _)| *t >= start)
         .collect();
+    summarize(&seen, marked, freq)
+}
+
+fn summarize(seen: &[(i64, usize)], marked: i64, freq: f64) -> Result<Seen, String> {
+    let Some(&(_, last)) = seen.last().filter(|(presented, _)| *presented >= marked) else {
+        return Err("no new desktop frame after the turn".into());
+    };
     let ms = |ticks: i64| ticks as f64 / freq * 1000.0;
-    let last = seen.last().map_or(0, |(_, n)| *n);
     let most = seen
         .iter()
         .map(|(_, n)| n.saturating_sub(last))
@@ -546,5 +585,43 @@ fn main() {
     }
     if failed {
         std::process::exit(3);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_a_strip_on_displays_with_negative_origins() {
+        let origin = POINT { x: -100, y: -200 };
+        let strip = Strip {
+            left: -93,
+            top: -189,
+        };
+        for (rotation, expected) in [
+            (DXGI_MODE_ROTATION_IDENTITY, (7, 11, 47, 24)),
+            (DXGI_MODE_ROTATION_ROTATE90, (11, 33, 24, 73)),
+            (DXGI_MODE_ROTATION_ROTATE180, (73, 56, 113, 69)),
+            (DXGI_MODE_ROTATION_ROTATE270, (96, 7, 109, 47)),
+        ] {
+            let region = texture_box(strip, origin, (120, 80), rotation).unwrap();
+            assert_eq!(
+                (region.left, region.top, region.right, region.bottom),
+                expected
+            );
+        }
+        assert!(texture_box(strip, origin, (120, 40), DXGI_MODE_ROTATION_ROTATE90).is_none());
+    }
+
+    #[test]
+    fn requires_a_frame_after_the_turn_to_report_no_extra_ink() {
+        assert!(summarize(&[], 10, 1000.0).is_err());
+        assert!(summarize(&[(9, 0)], 10, 1000.0).is_err());
+        assert!(summarize(&[(11, 0)], 10, 1000.0).unwrap().cleared.is_none());
+        assert_eq!(
+            summarize(&[(9, 8), (11, 1)], 10, 1000.0).unwrap().cleared,
+            Some(1.0)
+        );
     }
 }
