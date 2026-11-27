@@ -42,6 +42,14 @@
 - `Business.NormalPictureOperateController`：可放大条件小于 16 倍，可缩小条件大于 0.1 倍；按钮采用 `ReservedValues.ZoomStep`。
 - `API.ReservedValues`：`ZoomStep = 1.14`，默认笔宽 3，默认笔色 RGB(255,16,0)。
 
+### 触控手势与软笔（2026-11-26）
+
+核对本机安装的 EasiCamera 2.1.0.4419，涉及 `Cvte.Paint.Shell.dll` 和 `Cvte.Paint.Framework.dll`。
+
+- 普通教学的 `NormalModeSwitcher` 在移动模式允许单指操作，在默认笔模式关闭单指画面操作。双指操控由 WPF 发出 `ManipulationStarted`，`ManipulationGestureFilter` 在输入开始后的 100 ms 内允许它接管。此值是手势激活期限，不能直接当作两次触点落下的时间差。橡皮模式关闭画面操控。
+- `PenMode` 按输入 ID 保存各自的动态笔迹。默认软笔的短笔画仍会立即显示，抬手后延迟转成正式笔迹，等到该笔开始后至少 300 ms。若这期间切走笔模式，尚未达到期限的临时笔迹会被撤掉。
+- `SoftPenDynamicInk` 使用斜椭圆笔尖。`SoftPenStrokeBuilder` 把最新采样的压力压到原值的十分之一，并随新采样到来逐步补粗前八个点。重写版按行进距离实现尖起笔，另对预测延伸段做收尖，以降低采样频率差异对外观的影响。
+
 ## 3. 拍照与图库
 
 - `UI.CountDownSelectDialog`：5 秒和 10 秒选项；切换摄像头时关闭弹框。
