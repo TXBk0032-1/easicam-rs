@@ -33,7 +33,7 @@ pub enum Command {
     /// Liveness probe; the resident process answers with [`Command::Pong`].
     Ping,
     Pong,
-    /// 窗口尚未初始化，服务端可以接收并排队命令。
+    /// 窗口尚未初始化。
     Starting,
     /// 常驻进程正在释放摄像头并收尾会话。
     Stopping,

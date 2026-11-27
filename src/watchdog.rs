@@ -1,26 +1,37 @@
 //! 启动器看门狗（设计文档 §5「崩溃即恢复」）。
 //!
-//! 启动时将唤起命令排队，退出时等待进程结束，重复确认无响应后才重启。
+//! 等待常驻进程就绪后再唤起，退出和无响应时都以进程句柄确认恢复目标。
 
 use crate::ipc::{self, Command};
-use crate::pipe::{current_user_sid, pipe_name, process_user_sid, wide};
-use std::fs::File;
+use crate::pipe::{
+    current_session, current_user_sid, instance_reserved, pipe_name, process_user_sid, wide,
+};
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 use std::thread;
 use std::time::{Duration, Instant};
+use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE,
-    GetLastError, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NO_DATA,
+    ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE,
+    HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
+    OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
-use windows_sys::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
+use windows_sys::Win32::System::Pipes::{
+    GetNamedPipeServerProcessId, GetNamedPipeServerSessionId, PeekNamedPipe, WaitNamedPipeW,
+};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    TerminateProcess, WaitForSingleObject,
+    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 
 /// Default ping timeout from the design doc (200 ms).
@@ -39,8 +50,8 @@ pub enum Probe {
     NoServer,
     /// The resident process answered the ping. The connection is kept for the next command.
     Alive(File),
-    /// 管道可接收命令，常驻进程将在初始化后处理。
-    Starting(File),
+    /// 已核验的常驻进程正在初始化。
+    Starting(ServerProcess),
     /// 常驻进程已进入退出流程。
     Stopping(ServerProcess),
     /// 已核验服务端的身份，但它未能及时响应。
@@ -57,20 +68,68 @@ pub struct ServerProcess {
 }
 
 impl ServerProcess {
-    fn from_pipe(file: &File) -> io::Result<Self> {
+    fn from_pipe(file: &File) -> io::Result<Option<Self>> {
         let mut id = 0;
-        // SAFETY: file 持有有效的管道句柄，id 是有效的输出参数。
-        if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut id) } == 0 {
-            return Err(io::Error::last_os_error());
+        let mut session = 0;
+        // SAFETY: 管道句柄和两个输出指针在调用期间有效。
+        unsafe {
+            if GetNamedPipeServerProcessId(file.as_raw_handle(), &mut id) == 0
+                || GetNamedPipeServerSessionId(file.as_raw_handle(), &mut session) == 0
+            {
+                let error = io::Error::last_os_error();
+                return if pipe_closed(&error) {
+                    Ok(None)
+                } else {
+                    Err(error)
+                };
+            }
         }
-        let handle = open_process(id, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE)?;
-        if process_user_sid(handle.as_raw_handle())? != current_user_sid()? {
+        let handle = match open_process(id, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE)
+        {
+            Ok(handle) => handle,
+            Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let process = Self { id, handle };
+        let peer = process.handle.as_raw_handle();
+        let verified = (|| -> io::Result<bool> {
+            Ok(session == current_session()?
+                && process_user_sid(peer)? == current_user_sid()?
+                && file_identity(&process_image(peer)?)?
+                    == file_identity(&std::env::current_exe()?)?)
+        })();
+        if process.wait(Duration::ZERO)? {
+            return Ok(None);
+        }
+        // 已关闭的连接可能仍有旧 PID，先确认对端仍握有这个管道。
+        // SAFETY: 管道句柄有效，只检查连接是否可读，无需输出缓冲区。
+        if unsafe {
+            PeekNamedPipe(
+                file.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            let error = io::Error::last_os_error();
+            return if pipe_closed(&error) {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        if !verified? {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "resident pipe server belongs to another user",
+                "unexpected resident pipe server",
             ));
         }
-        Ok(Self { id, handle })
+        Ok(Some(process))
     }
 
     pub fn id(&self) -> u32 {
@@ -82,6 +141,12 @@ impl ServerProcess {
     }
 
     fn terminate(&self) -> io::Result<()> {
+        if self.id == std::process::id() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "resident pipe belongs to the launcher",
+            ));
+        }
         let handle = open_process(self.id, PROCESS_TERMINATE);
         // 只有原进程仍在运行时才使用新句柄，防止 PID 重用时终止另一个进程。
         if self.wait(Duration::ZERO)? {
@@ -103,6 +168,42 @@ impl ServerProcess {
         }
         Ok(())
     }
+}
+
+/// 用映像文件的卷号和文件索引验证身份，兼容大小写、长短路径和硬链接。
+fn file_identity(path: &Path) -> io::Result<(u32, u32, u32)> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .open(path)?;
+    // SAFETY: 结构体全零有效，句柄和输出缓冲区在调用期间有效。
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+fn process_image(process: HANDLE) -> io::Result<PathBuf> {
+    let mut name = vec![0u16; 32_768];
+    let mut len = name.len() as u32;
+    // SAFETY: 进程句柄和 UTF-16 输出缓冲区在调用期间有效。
+    if unsafe { QueryFullProcessImageNameW(process, 0, name.as_mut_ptr(), &mut len) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(OsString::from_wide(&name[..len as usize]).into())
+}
+
+fn pipe_closed(error: &io::Error) -> bool {
+    error.raw_os_error().is_some_and(|code| {
+        matches!(
+            code as u32,
+            ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED
+        )
+    })
 }
 
 fn open_process(id: u32, access: u32) -> io::Result<OwnedHandle> {
@@ -150,33 +251,45 @@ fn connect(name: &str, timeout: Duration) -> io::Result<Connection> {
         if h != INVALID_HANDLE_VALUE {
             break h;
         }
-        // SAFETY: GetLastError has no preconditions.
-        match unsafe { GetLastError() } {
-            ERROR_FILE_NOT_FOUND => return Ok(Connection::NoServer),
-            ERROR_ACCESS_DENIED => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "access denied to the resident control pipe",
-                ));
-            }
-            ERROR_PIPE_BUSY => {
+        let error = io::Error::last_os_error();
+        match error.raw_os_error().map(|code| code as u32) {
+            Some(ERROR_FILE_NOT_FOUND) => return disconnected(name),
+            Some(ERROR_PIPE_BUSY) => {
                 let left = connect_deadline.saturating_duration_since(Instant::now());
-                // 0 would mean "the server's default timeout", so wait at least 1 ms.
-                let left_ms = (left.as_millis() as u32).max(1);
-                // SAFETY: `wname` is NUL-terminated.
-                let waited = unsafe { WaitNamedPipeW(wname.as_ptr(), left_ms) };
-                if waited == 0 || Instant::now() >= connect_deadline {
+                if left.is_zero() {
                     return Ok(Connection::Busy);
                 }
+                // 零表示使用管道默认值，显式等待至少一毫秒。
+                let left_ms = left.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+                // SAFETY: `wname` is NUL-terminated.
+                let waited = unsafe { WaitNamedPipeW(wname.as_ptr(), left_ms) };
+                if waited == 0 {
+                    let error = io::Error::last_os_error();
+                    return match error.raw_os_error().map(|code| code as u32) {
+                        Some(ERROR_FILE_NOT_FOUND) => disconnected(name),
+                        Some(ERROR_SEM_TIMEOUT) => Ok(Connection::Busy),
+                        _ => Err(error),
+                    };
+                }
             }
-            _ => return Err(io::Error::last_os_error()),
+            _ if pipe_closed(&error) => return disconnected(name),
+            _ => return Err(error),
         }
     };
 
     // SAFETY: `handle` was just created by CreateFileW and nothing else owns it.
     let file = unsafe { File::from_raw_handle(handle as _) };
-    let process = ServerProcess::from_pipe(&file)?;
+    let Some(process) = ServerProcess::from_pipe(&file)? else {
+        return disconnected(name);
+    };
     Ok(Connection::Connected(file, process))
+}
+
+fn disconnected(name: &str) -> io::Result<Connection> {
+    if instance_reserved(name)? {
+        return Ok(Connection::Busy);
+    }
+    Ok(Connection::NoServer)
 }
 
 /// 连接已核验的服务端并探测状态。连接与 Ping 各有独立的超时预算。
@@ -198,8 +311,12 @@ pub fn probe_on(name: &str, timeout: Duration) -> io::Result<Probe> {
 
     match rx.recv_timeout(timeout) {
         Ok(Ok(Some(Ok(Command::Pong)))) => Ok(Probe::Alive(file)),
-        Ok(Ok(Some(Ok(Command::Starting)))) => Ok(Probe::Starting(file)),
+        Ok(Ok(Some(Ok(Command::Starting)))) => Ok(Probe::Starting(process)),
         Ok(Ok(Some(Ok(Command::Stopping)))) => Ok(Probe::Stopping(process)),
+        _ if process.wait(Duration::ZERO)? => match disconnected(name)? {
+            Connection::Busy => Ok(Probe::Busy),
+            _ => Ok(Probe::NoServer),
+        },
         _ => Ok(Probe::Unresponsive(process)),
     }
 }
@@ -256,6 +373,23 @@ pub enum Outcome {
     Restarted,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    Starting,
+    Unresponsive,
+}
+
+fn send_show(file: &mut File, show: Command) -> io::Result<()> {
+    let mut id = 0;
+    // SAFETY: 管道已完成身份核验，id 是有效的输出参数。
+    unsafe {
+        if GetNamedPipeServerProcessId(file.as_raw_handle(), &mut id) != 0 {
+            let _ = AllowSetForegroundWindow(id);
+        }
+    }
+    ipc::write_command(file, show)
+}
+
 /// Ensure a healthy resident process exists and ask it to show the window.
 ///
 /// `spawn` starts a new resident process. `timeout` is the ping timeout.
@@ -279,65 +413,73 @@ pub fn launch_on(
     } else {
         Command::Show
     };
-    let first = probe_on(name, timeout)?;
-    let mut original_process = None;
-    let probe = if let Probe::Unresponsive(process) = first {
-        thread::sleep(RECHECK_UNRESPONSIVE);
-        original_process = Some(process);
-        probe_on(name, timeout)?
-    } else {
-        first
-    };
-    match probe {
-        Probe::Alive(mut file) | Probe::Starting(mut file) => {
-            ipc::write_command(&mut file, show)?;
-            Ok(Outcome::Shown)
-        }
-        Probe::NoServer => {
-            spawn()?;
-            show_when_ready(name, timeout, show)?;
-            Ok(Outcome::Started)
-        }
-        Probe::Busy => {
-            // The running process is fine; wait for an instance and show it there.
-            show_when_ready(name, timeout, show)?;
-            Ok(Outcome::Shown)
-        }
-        Probe::Unresponsive(process) => {
-            if let Some(original) = original_process
-                && original.id() == process.id()
-                && !original.wait(Duration::ZERO)?
-            {
-                process.terminate()?;
-                spawn()?;
-                show_when_ready(name, timeout, show)?;
-                return Ok(Outcome::Restarted);
-            }
-            show_when_ready(name, timeout, show)?;
-            Ok(Outcome::Shown)
-        }
-        Probe::Stopping(process) => {
-            if !process.wait(QUIT_TIMEOUT)? {
-                return Err(quit_timeout());
-            }
-            spawn()?;
-            show_when_ready(name, timeout, show)?;
-            Ok(Outcome::Started)
-        }
-    }
-}
-
-/// 等待管道可以接收命令，再发送本次的唤起命令。
-fn show_when_ready(name: &str, timeout: Duration, show: Command) -> io::Result<()> {
-    let deadline = Instant::now() + START_TIMEOUT;
+    let mut outcome = Outcome::Shown;
+    let mut deadline = Instant::now() + START_TIMEOUT;
+    let mut suspect: Option<(ServerProcess, Failure, Instant)> = None;
     loop {
-        if let Probe::Alive(mut file) | Probe::Starting(mut file) = probe_on(name, timeout)? {
-            return ipc::write_command(&mut file, show);
+        let fault = match probe_on(name, timeout)? {
+            Probe::Alive(mut file) => {
+                match send_show(&mut file, show) {
+                    Ok(()) => return Ok(outcome),
+                    Err(error) if pipe_closed(&error) => {}
+                    Err(error) => return Err(error),
+                }
+                None
+            }
+            Probe::NoServer if outcome == Outcome::Shown => {
+                spawn()?;
+                outcome = Outcome::Started;
+                deadline = Instant::now() + START_TIMEOUT;
+                suspect = None;
+                None
+            }
+            Probe::NoServer | Probe::Busy => None,
+            Probe::Stopping(process) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if process.wait(left.min(QUIT_TIMEOUT))? {
+                    // 另一个同时唤起的启动器可能已经创建新实例，先重新探测。
+                    suspect = None;
+                } else {
+                    if outcome == Outcome::Restarted {
+                        return Err(quit_timeout());
+                    }
+                    process.terminate()?;
+                    spawn()?;
+                    outcome = Outcome::Restarted;
+                    deadline = Instant::now() + START_TIMEOUT;
+                    suspect = None;
+                }
+                None
+            }
+            Probe::Unresponsive(process) => Some((process, Failure::Unresponsive)),
+            Probe::Starting(process) => Some((process, Failure::Starting)),
+        };
+        if let Some((process, failure)) = fault {
+            let now = Instant::now();
+            if let Some((previous, earlier_failure, since)) = &suspect
+                && previous.id == process.id
+                && *earlier_failure == failure
+                && !previous.wait(Duration::ZERO)?
+            {
+                let should_restart = match failure {
+                    Failure::Starting => now >= deadline,
+                    Failure::Unresponsive => now.duration_since(*since) >= RECHECK_UNRESPONSIVE,
+                };
+                if should_restart && outcome != Outcome::Restarted {
+                    process.terminate()?;
+                    spawn()?;
+                    outcome = Outcome::Restarted;
+                    deadline = Instant::now() + START_TIMEOUT;
+                    suspect = None;
+                }
+            } else {
+                suspect = Some((process, failure, now));
+            }
         }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "resident process did not start",
+                "resident process did not become ready",
             ));
         }
         thread::sleep(RETRY_INTERVAL);

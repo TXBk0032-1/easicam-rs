@@ -18,9 +18,13 @@ fn server(tag: &str) -> (String, Receiver<Command>) {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     );
+    let reservation = reserve_instance(&name).unwrap();
     let listener = bind(&name).unwrap();
     let (tx, rx) = channel::<Request>();
-    thread::spawn(move || listener.serve(tx));
+    thread::spawn(move || {
+        let _reservation = reservation;
+        listener.serve(tx);
+    });
     let (seen_tx, seen) = channel();
     thread::spawn(move || {
         for req in rx {

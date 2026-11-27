@@ -3,7 +3,7 @@
 //! names so they never touch a real resident process.
 
 use easicam::ipc::{self, Command, Request};
-use easicam::pipe::{IDLE_TIMEOUT, bind};
+use easicam::pipe::{IDLE_TIMEOUT, bind, reserve_instance};
 use easicam::watchdog::{Outcome, Probe, launch_on, probe_on, quit_on};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
@@ -78,7 +78,7 @@ fn hung_main_loop_is_detected_within_timeout() {
 }
 
 #[test]
-fn launches_queue_show_while_the_platform_is_starting() {
+fn launch_waits_until_the_platform_is_ready() {
     let name = r"\\.\pipe\easicam-test-starting-1";
     let (tx, requests) = channel();
     let listener = bind(name).unwrap();
@@ -86,23 +86,40 @@ fn launches_queue_show_while_the_platform_is_starting() {
     lifecycle.starting();
     thread::spawn(move || listener.serve(tx));
 
-    for debug in [false, true] {
-        let outcome = launch_on(name, || panic!("already starting"), TIMEOUT, debug).unwrap();
-        assert_eq!(outcome, Outcome::Shown);
-    }
-
-    lifecycle.ready();
-    let first = requests.recv_timeout(TIMEOUT).unwrap().cmd;
-    let second = requests.recv_timeout(TIMEOUT).unwrap().cmd;
     assert!(matches!(
-        (first, second),
-        (Command::Show, Command::ShowDebug) | (Command::ShowDebug, Command::Show)
+        probe_on(name, TIMEOUT).unwrap(),
+        Probe::Starting(_)
     ));
+    let launch =
+        thread::spawn(move || launch_on(name, || panic!("already starting"), TIMEOUT, true));
+    assert!(requests.recv_timeout(TIMEOUT).is_err());
+    lifecycle.ready();
+    let ping = requests.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(ping.cmd, Command::Ping);
+    ping.reply.send(Command::Pong).unwrap();
+    assert_eq!(
+        requests.recv_timeout(TIMEOUT).unwrap().cmd,
+        Command::ShowDebug
+    );
+    assert_eq!(launch.join().unwrap().unwrap(), Outcome::Shown);
     lifecycle.stopping();
     assert!(matches!(
         probe_on(name, TIMEOUT).unwrap(),
         Probe::Stopping(_)
     ));
+}
+
+#[test]
+fn instance_reservation_outlives_the_pipe() {
+    let name = r"\\.\pipe\easicam-test-instance-reservation";
+    let guard = reserve_instance(name).unwrap();
+    let listener = bind(name).unwrap();
+    drop(listener);
+    assert!(reserve_instance(name).is_err());
+    assert!(matches!(probe_on(name, TIMEOUT).unwrap(), Probe::Busy));
+    drop(guard);
+    assert!(matches!(probe_on(name, TIMEOUT).unwrap(), Probe::NoServer));
+    assert!(reserve_instance(name).is_ok());
 }
 
 #[test]

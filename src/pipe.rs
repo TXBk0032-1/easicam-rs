@@ -22,7 +22,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PIPE_CONNECTED, GetLastError,
+    HANDLE, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -39,11 +40,11 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcessToken, OpenThread,
-    THREAD_TERMINATE,
+    CreateMutexW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenMutexW,
+    OpenProcessToken, OpenThread, PROCESS_SYNCHRONIZE, THREAD_TERMINATE,
 };
 
-/// Pipe name prefix; [`pipe_name`] appends the session id.
+/// 管道名称前缀，后接会话 ID 和用户 SID。
 pub const PIPE_PREFIX: &str = r"\\.\pipe\easicam-control-v1";
 
 /// How long a connection waits for the main loop to answer a ping. Longer than the
@@ -67,17 +68,22 @@ pub fn wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
-/// Production pipe name for the current session, e.g. `\\.\pipe\easicam-control-v1-2`.
-///
-/// Pipe names are machine-wide, so without the session id two users logged in at the
-/// same time would share (and fight over) one pipe.
+/// 管道命名空间在本机共享，用会话 ID 和用户 SID 区分不同登录实例。
 pub fn pipe_name() -> io::Result<String> {
+    Ok(format!(
+        "{PIPE_PREFIX}-{}-{}",
+        current_session()?,
+        current_user_sid()?
+    ))
+}
+
+pub(crate) fn current_session() -> io::Result<u32> {
     let mut session = 0u32;
     // SAFETY: `session` is a valid out-pointer.
     if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(format!("{PIPE_PREFIX}-{session}"))
+    Ok(session)
 }
 
 /// Security descriptor allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
@@ -152,9 +158,52 @@ fn current_user_only() -> io::Result<SecurityDescriptor> {
     Ok(SecurityDescriptor(sd))
 }
 
+fn lock_name(pipe: &str) -> Vec<u16> {
+    let pipe = pipe.rsplit('\\').next().unwrap_or(pipe);
+    wide(&format!(r"Local\easicam-resident-{pipe}"))
+}
+
+/// 持有命名互斥量的唯一句柄，贯穿常驻进程的初始化和清理。
+pub fn reserve_instance(pipe: &str) -> io::Result<OwnedHandle> {
+    let name = lock_name(pipe);
+    let sd = current_user_only()?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    // SAFETY: 名称和安全描述符在调用期间有效。
+    let (handle, error) = unsafe { (CreateMutexW(&sa, 0, name.as_ptr()), GetLastError()) };
+    if handle.is_null() {
+        return Err(io::Error::from_raw_os_error(error as i32));
+    }
+    // SAFETY: CreateMutexW 返回进程拥有的新句柄。
+    let guard = unsafe { OwnedHandle::from_raw_handle(handle) };
+    if error == ERROR_ALREADY_EXISTS {
+        return Err(io::Error::from_raw_os_error(error as i32));
+    }
+    Ok(guard)
+}
+
+pub(crate) fn instance_reserved(pipe: &str) -> io::Result<bool> {
+    let name = lock_name(pipe);
+    // SAFETY: 名称以 NUL 结尾，在调用期间有效。
+    let handle = unsafe { OpenMutexW(PROCESS_SYNCHRONIZE, 0, name.as_ptr()) };
+    if handle.is_null() {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+            Ok(false)
+        } else {
+            Err(error)
+        };
+    }
+    // SAFETY: 关闭 OpenMutexW 返回的新句柄。
+    unsafe { CloseHandle(handle) };
+    Ok(true)
+}
+
 fn create_instance(name: &[u16], first: bool, sd: &SecurityDescriptor) -> io::Result<File> {
-    // FIRST_PIPE_INSTANCE makes creation fail if another resident process already
-    // owns the pipe, which gives single-instance behaviour without a separate mutex.
+    // 首个管道拒绝已经使用此名称的服务端。
     let mut open_mode = PIPE_ACCESS_DUPLEX;
     if first {
         open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
@@ -238,9 +287,7 @@ impl Listener {
 
     /// Accept connections forever and forward commands to `tx`.
     ///
-    /// If a new instance cannot be created (usually because every instance is busy),
-    /// it retries after a short wait. One instance is always either listening or about
-    /// to be, so the server never stops while the process lives.
+    /// 管道暂时满员时稍后再尝试创建新的监听实例。
     pub fn serve(self, tx: Sender<Request>) {
         let mut next = Some(self.first);
         loop {

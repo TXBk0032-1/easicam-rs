@@ -40,8 +40,10 @@ mod win {
         let (req_tx, req_rx) = channel::<Request>();
         let (inbox_tx, inbox_rx) = channel::<Msg>();
 
-        // 初始化前占住管道名，让同一会话只能运行一个常驻进程。
-        let listener = pipe::bind(&pipe::pipe_name()?)?;
+        let name = pipe::pipe_name()?;
+        // 即使管道短暂无实例，也要等常驻进程清理完才能创建新实例。
+        let _instance = pipe::reserve_instance(&name)?;
+        let listener = pipe::bind(&name)?;
         let lifecycle = listener.lifecycle();
         lifecycle.starting();
         thread::spawn(move || listener.serve(req_tx));
@@ -54,8 +56,7 @@ mod win {
 
         let mut resident = Resident::new(platform);
         lifecycle.ready();
-        resident.run(&inbox_rx);
-        lifecycle.stopping();
+        resident.run_until_shutdown(&inbox_rx, || lifecycle.stopping());
         drop(resident);
         Ok(())
     }

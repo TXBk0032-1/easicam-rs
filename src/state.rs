@@ -63,6 +63,10 @@ pub enum Event {
     FirstFrame(u32),
     /// Device unplugged, removed (DEVICE_REMOVED / TDR) or taken by another app.
     DeviceLost(u32),
+    /// 开窗后手动选择了信号源，允许立即结束重试退避。
+    CameraSelected,
+    /// 摄像头列表中出现可自动重连的设备。
+    CameraAvailable,
     /// The backoff timer fired.
     RetryTimer,
 }
@@ -203,6 +207,14 @@ impl Machine {
                 self.schedule_retry(&mut fx);
             }
 
+            (Event::CameraSelected, Backoff) if self.window => {
+                fx.push(CancelRetry);
+                self.activate(&mut fx);
+            }
+            (Event::CameraAvailable, Backoff) => {
+                fx.push(CancelRetry);
+                self.activate(&mut fx);
+            }
             (Event::RetryTimer, Backoff) => self.activate(&mut fx),
 
             // Anything else does not apply in this state, or is stale.
@@ -405,6 +417,19 @@ mod tests {
         let fx = m.handle(Event::Show);
         assert_eq!(fx, vec![ShowWindow, CancelRetry, ActivateDevice(2)]);
         assert_eq!(m.device, Activating);
+    }
+
+    #[test]
+    fn selecting_a_camera_during_backoff_starts_the_new_stream() {
+        let mut m = Machine::default();
+        run(&mut m, &[Event::Show, Event::DeviceFailed(1)]);
+        assert_eq!(
+            m.handle(Event::CameraSelected),
+            vec![CancelRetry, ActivateDevice(2)]
+        );
+        assert_eq!(m.handle(Event::DeviceReady(2)), vec![StartStream]);
+        m.handle(Event::FirstFrame(2));
+        assert_eq!(m.device, Streaming);
     }
 
     #[test]

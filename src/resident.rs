@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 pub trait Platform {
     /// Perform one effect. Never called with `ScheduleRetry` or `CancelRetry`.
     fn perform(&mut self, effect: Effect);
+    /// 恢复已有窗口，保留当前拍摄和批注会话。
+    fn raise_window(&mut self) {}
     fn set_perf_logging(&mut self, _enabled: bool) {}
     /// Answer `reply` with [`Command::Pong`] once the camera release queued
     /// before has finished. It must not wait for that here: the loop keeps
@@ -103,6 +105,11 @@ impl<P: Platform> Resident<P> {
     /// Process messages until `Quit` arrives or every sender is gone.
     /// The camera and window are released before returning.
     pub fn run(&mut self, inbox: &Receiver<Msg>) {
+        self.run_until_shutdown(inbox, || {});
+    }
+
+    /// 先公布退出状态，再通知平台释放窗口和设备。
+    pub fn run_until_shutdown(&mut self, inbox: &Receiver<Msg>, stopping: impl FnOnce()) {
         loop {
             // Fire a due retry before taking another message, so a steady stream of
             // pings or events cannot starve the timer.
@@ -141,6 +148,9 @@ impl<P: Platform> Resident<P> {
                     Command::Show | Command::ShowDebug => {
                         self.platform
                             .set_perf_logging(req.cmd == Command::ShowDebug);
+                        if self.machine.window {
+                            self.platform.raise_window();
+                        }
                         self.apply(Event::Show);
                     }
                     Command::Hide => self.apply(Event::Hide),
@@ -152,6 +162,7 @@ impl<P: Platform> Resident<P> {
                 },
             }
         }
+        stopping();
         self.apply(Event::Release);
     }
 

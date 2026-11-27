@@ -106,6 +106,45 @@ fn show_ready_frame_then_quit_releases_everything() {
 }
 
 #[test]
+fn repeated_show_raises_the_existing_session() {
+    #[derive(Clone, Default)]
+    struct Window {
+        effects: Recorder,
+        raises: Arc<Mutex<usize>>,
+    }
+    impl Platform for Window {
+        fn perform(&mut self, effect: Effect) {
+            self.effects.perform(effect);
+        }
+        fn raise_window(&mut self) {
+            *self.raises.lock().unwrap() += 1;
+        }
+    }
+
+    let window = Window::default();
+    let (tx, inbox) = channel();
+    let mut resident = Resident::new(window.clone());
+    let run = thread::spawn(move || resident.run(&inbox));
+    send(&tx, Command::Show);
+    tx.send(Msg::Event(Event::DeviceReady(1))).unwrap();
+    tx.send(Msg::Event(Event::FirstFrame(1))).unwrap();
+    send(&tx, Command::Show);
+    send(&tx, Command::ShowDebug);
+    sync(&tx);
+    assert_eq!(*window.raises.lock().unwrap(), 2);
+    assert_eq!(
+        *window.effects.0.lock().unwrap(),
+        vec![
+            Effect::ShowWindow,
+            Effect::ActivateDevice(1),
+            Effect::StartStream
+        ]
+    );
+    send(&tx, Command::Quit);
+    run.join().unwrap();
+}
+
+#[test]
 fn failed_activation_retries_after_backoff() {
     let (tx, rec, handle) = start();
     send(&tx, Command::Show);

@@ -54,7 +54,7 @@ fn ping_is_answered_while_the_camera_is_released() {
     thread::sleep(Duration::from_millis(50));
     let (ping, pong) = request(Command::Ping);
     inbox_tx.send(Msg::Pipe(ping)).unwrap();
-    let answered = pong.recv_timeout(crate::watchdog::PING_TIMEOUT);
+    let answered = pong.recv_timeout(Duration::from_millis(200));
     assert_eq!(released.recv().ok(), Some(Command::Pong));
     let (quit, _) = request(Command::Quit);
     inbox_tx.send(Msg::Pipe(quit)).unwrap();
