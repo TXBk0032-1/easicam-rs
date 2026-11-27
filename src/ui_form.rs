@@ -39,14 +39,20 @@ pub(super) struct Control {
 /// A drop-down row: its rect, command, text and whether it is the current value.
 pub(super) type Entry = (Rect, Command, String, bool);
 
+pub(super) struct Dropdown {
+    pub rect: Rect,
+    pub entries: Vec<Entry>,
+    pub offset: usize,
+    pub max_offset: usize,
+}
+
 pub(super) struct Form {
     pub rect: Rect,
     pub title: Option<(Rect, &'static str)>,
     pub separator: Option<Rect>,
     pub labels: Vec<(Rect, &'static str, bool)>,
     pub controls: Vec<Control>,
-    /// Open drop-down: its box and entries.
-    pub dropdown: Option<(Rect, Vec<Entry>)>,
+    pub dropdown: Option<Dropdown>,
     pub scale: f32,
 }
 
@@ -242,8 +248,8 @@ impl Model {
         use Command as C;
         let camera = self
             .current_camera
-            .and_then(|i| self.cameras.get(i))
-            .cloned()
+            .and_then(|id| self.cameras.iter().find(|(i, _)| *i == id))
+            .map(|(_, name)| name.clone())
             .unwrap_or_else(|| "未检测到设备".into());
         let resolution = self
             .current_resolution
@@ -332,12 +338,11 @@ impl Model {
             ComboId::Camera => self
                 .cameras
                 .iter()
-                .enumerate()
-                .map(|(i, name)| {
+                .map(|(id, name)| {
                     (
-                        Command::SelectCamera(i),
+                        Command::SelectCamera(*id),
                         name.clone(),
-                        self.current_camera == Some(i),
+                        self.current_camera == Some(*id),
                     )
                 })
                 .collect(),
@@ -372,7 +377,7 @@ impl Model {
 
     /// 将表单放在入口按钮上方。
     pub(super) fn form_layout(&self, popup: Popup, anchor: Rect, bottom: f32) -> Form {
-        let (window_w, window_h) = self.size;
+        let (window_w, _) = self.size;
         let dpi = self.metrics.radius / Metrics::BASE.radius;
         let (rows, title) = match popup {
             Popup::Settings => (self.image_settings_rows(), Some("图像设置")),
@@ -445,25 +450,7 @@ impl Model {
                 if let (Hit::Combo(id), true) = (spec.hit, row.enabled)
                     && self.combo_open == Some(id)
                 {
-                    let entries = self.combo_entries(id);
-                    let list_h = entries.len() as f32 * ENTRY_H * k;
-                    // Below the box when it fits, otherwise above it.
-                    let below = r.bottom() + 2.0 * k;
-                    let top = if below + list_h <= window_h {
-                        below
-                    } else {
-                        (r.y - 2.0 * k - list_h).max(0.0)
-                    };
-                    let list = Rect::new(r.x, top, r.w, list_h);
-                    let rows = entries
-                        .into_iter()
-                        .enumerate()
-                        .map(|(n, (cmd, label, selected))| {
-                            let er = Rect::new(r.x, top + n as f32 * ENTRY_H * k, r.w, ENTRY_H * k);
-                            (er, cmd, label, selected)
-                        })
-                        .collect();
-                    form.dropdown = Some((list, rows));
+                    form.dropdown = self.dropdown_layout(id, r, k);
                 }
                 form.controls.push(Control {
                     rect: r,
@@ -479,14 +466,81 @@ impl Model {
         form
     }
 
+    fn dropdown_layout(&self, id: ComboId, control: Rect, scale: f32) -> Option<Dropdown> {
+        let entries = self.combo_entries(id);
+        let row_h = ENTRY_H * scale;
+        let bottom = self.size.1 - scale;
+        let above = control.y - 2.0 * scale;
+        let below = control.bottom() + 2.0 * scale;
+        let capacity = |height: f32| (height / row_h) as usize;
+        let rows_above = capacity(above - scale);
+        let rows_below = capacity(bottom - below);
+
+        // 优先向下展开，放不下时选择能容纳更多完整选项的一侧。
+        let open_below = rows_below >= entries.len() || rows_below >= rows_above;
+        let available = if open_below { rows_below } else { rows_above };
+        let visible = available.max(1).min(entries.len());
+        if visible == 0 || bottom <= scale {
+            return None;
+        }
+        let height = (visible as f32 * row_h).min(bottom - scale);
+        let top = if open_below { below } else { above - height };
+        let top = top.clamp(scale, (bottom - height).max(scale));
+        let rect = Rect::new(control.x, top, control.w, height);
+        let max_offset = entries.len() - visible;
+        let offset = self.combo_offset.min(max_offset);
+        let entries = entries
+            .into_iter()
+            .skip(offset)
+            .take(visible)
+            .enumerate()
+            .map(|(n, (cmd, label, selected))| {
+                let row = Rect::new(rect.x, rect.y + n as f32 * row_h, rect.w, row_h.min(height));
+                (row, cmd, label, selected)
+            })
+            .collect();
+        Some(Dropdown {
+            rect,
+            entries,
+            offset,
+            max_offset,
+        })
+    }
+
+    pub(super) fn open_dropdown(&self) -> Option<Dropdown> {
+        self.combo_open?;
+        if self.scan.is_some() || self.scan_dialog || self.info_dialog.is_some() {
+            return None;
+        }
+        self.layout().form?.dropdown
+    }
+
+    /// 下拉框打开时截获其范围内的滚轮，达到首尾时也不会传给底图。
+    pub fn scroll_form_at(&mut self, x: f32, y: f32, delta: i32) -> bool {
+        let Some(list) = self.open_dropdown().filter(|list| list.rect.contains(x, y)) else {
+            return false;
+        };
+        let step = -(delta.signum() as isize);
+        if self.scroll_dropdown_rows(&list, step) {
+            self.pointer_move(x, y);
+        }
+        true
+    }
+
+    pub(super) fn scroll_dropdown_rows(&mut self, list: &Dropdown, step: isize) -> bool {
+        let next = list.offset.saturating_add_signed(step).min(list.max_offset);
+        self.combo_offset = next;
+        next != list.offset
+    }
+
     pub(super) fn form_hit(form: &Form, x: f32, y: f32) -> Option<Hit> {
-        if let Some((list, entries)) = &form.dropdown {
-            if let Some((_, cmd, ..)) = entries.iter().find(|e| e.0.contains(x, y)) {
+        if let Some(list) = &form.dropdown
+            && list.rect.contains(x, y)
+        {
+            if let Some((_, cmd, ..)) = list.entries.iter().find(|e| e.0.contains(x, y)) {
                 return Some(Hit::Popup(*cmd));
             }
-            if list.contains(x, y) {
-                return Some(Hit::Absorb);
-            }
+            return Some(Hit::Absorb);
         }
         if let Some(control) = form.controls.iter().find(|c| c.rect.contains(x, y)) {
             // A checked radio button ignores clicks (IsHitTestVisible = !IsChecked),
@@ -536,10 +590,10 @@ impl Model {
         for control in &form.controls {
             self.draw_control(c, control, k);
         }
-        if let Some((list, entries)) = &form.dropdown {
-            c.fill_round_rect(list.inflate(k), 3.0 * k, theme::FORM_BORDER);
-            c.fill_round_rect(*list, 2.0 * k, self.appearance.form_bg());
-            for (er, cmd, label, selected) in entries {
+        if let Some(list) = &form.dropdown {
+            c.fill_round_rect(list.rect.inflate(k), 3.0 * k, theme::FORM_BORDER);
+            c.fill_round_rect(list.rect, 2.0 * k, self.appearance.form_bg());
+            for (er, cmd, label, selected) in &list.entries {
                 if self.hover == Some(Hit::Popup(*cmd)) {
                     c.fill_round_rect(*er, 0.0, theme::FORM_HOVER);
                 }
@@ -550,6 +604,15 @@ impl Model {
                 };
                 let tr = Rect::new(er.x + 10.0 * k, er.y, er.w - 20.0 * k, er.h);
                 c.text_in(label, tr, CONTROL_FONT * k, color, Align::Left);
+            }
+            if list.max_offset > 0 {
+                let visible = list.entries.len();
+                let fraction = visible as f32 / (visible + list.max_offset) as f32;
+                let height = (list.rect.h * fraction).max(8.0 * k).min(list.rect.h);
+                let y = list.rect.y
+                    + (list.rect.h - height) * list.offset as f32 / list.max_offset as f32;
+                let thumb = Rect::new(list.rect.right() - 5.0 * k, y, 3.0 * k, height);
+                c.fill_round_rect(thumb, 1.5 * k, theme::SIDEBAR_HINT);
             }
         }
     }

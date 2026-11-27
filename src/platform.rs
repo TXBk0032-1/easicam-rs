@@ -9,12 +9,16 @@
 //! answered only while it does ([`Platform::responsive`]).
 
 use crate::device_control::PictureMode;
+use crate::device_keys::{KeyReceiver, LightAction};
 use crate::ipc::Command;
 use crate::mf::{self, Camera, MfThread, Read};
 use crate::pool::FramePool;
 use crate::resident::{Heartbeat, Msg, Platform};
 use crate::state::{Effect, Event};
+use crate::view::WM_APP_RAISE;
 use crate::view::{LiveFrame, OpenCamera, Shared, View, WM_APP_DEVICE, WM_APP_FRAME, WM_APP_HIDE};
+use crate::view::{SignalSource, WM_APP_KEYS};
+use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -40,6 +44,7 @@ const UI_CHECK_WAIT: Duration = Duration::from_secs(1);
 const UI_CONFIRM_WAIT: Duration = Duration::from_millis(100);
 /// 给采集线程留出关闭设备的时间，驱动卡死时进程仍可退出。
 const CAPTURE_EXIT_WAIT: Duration = Duration::from_secs(3);
+const HID_RELEASE_WAIT: Duration = Duration::from_secs(2);
 
 enum Cmd {
     BeginSession(usize),
@@ -57,7 +62,9 @@ enum Cmd {
 /// Per-session camera commands sent from the view to the capture owner thread.
 #[derive(Debug, Clone)]
 pub enum DeviceCommand {
-    SelectCamera(String),
+    SelectCamera(usize),
+    /// 系统设备通知也在窗口隐藏时刷新列表。
+    RefreshDevices(Option<String>),
     Resolution(u32, u32),
     PreferHighFrameRate(bool),
     Light,
@@ -124,6 +131,29 @@ impl LivePlatform {
             })?;
         let handle = view.handle();
         let capture_shared = shared.clone();
+        let light_shared = Arc::downgrade(&shared);
+        let keys = match KeyReceiver::start(
+            move || handle.post(WM_APP_KEYS),
+            move |light, success| {
+                if let Some(shared) = light_shared.upgrade() {
+                    let active = shared.link.lock().unwrap();
+                    if active
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(&active.light, light))
+                    {
+                        *shared.status.lock().unwrap() = light_status(success).into();
+                        handle.post(WM_APP_DEVICE);
+                    }
+                }
+            },
+        ) {
+            Ok(keys) => Some(Arc::new(keys)),
+            Err(e) => {
+                crate::diagnostic!("could not start physical-key worker: {e}");
+                None
+            }
+        };
+        *shared.camera_keys.lock().unwrap() = keys.clone();
         let (done, capture_done) = channel();
         let thread = thread::Builder::new()
             .name("capture".into())
@@ -138,6 +168,8 @@ impl LivePlatform {
                     pool: None,
                     perf: crate::perf::Meter::new("capture"),
                     window_session: None,
+                    keys,
+                    source_ids: HashMap::new(),
                     selection: CameraSelection::new(settings.device_link),
                     resolution: settings.resolution,
                     prefer_high_frame_rate: settings.prefer_high_frame_rate,
@@ -161,6 +193,10 @@ impl LivePlatform {
 }
 
 impl Platform for LivePlatform {
+    fn raise_window(&mut self) {
+        self.view.handle().post(WM_APP_RAISE);
+    }
+
     fn set_perf_logging(&mut self, enabled: bool) {
         self.shared.perf_logging.store(enabled, Ordering::Relaxed);
     }
@@ -317,6 +353,8 @@ struct Capture {
     /// How long reading (waiting, decoding) and converting each frame takes.
     perf: crate::perf::Meter,
     window_session: Option<usize>,
+    keys: Option<Arc<KeyReceiver>>,
+    source_ids: HashMap<String, usize>,
     selection: CameraSelection,
     resolution: Option<(u32, u32)>,
     prefer_high_frame_rate: bool,
@@ -356,7 +394,20 @@ impl Capture {
             match cmd {
                 Some(Cmd::Quit) => break,
                 Some(Cmd::ReleaseBarrier(reply)) => {
-                    let _ = reply.send(Command::Pong);
+                    if self.cam.is_some() {
+                        streaming = false;
+                        awaiting_first = false;
+                        self.close();
+                    }
+                    if self
+                        .keys
+                        .as_ref()
+                        .is_none_or(|keys| keys.wait_closed(HID_RELEASE_WAIT))
+                    {
+                        let _ = reply.send(Command::Pong);
+                    } else {
+                        crate::diagnostic!("camera HID did not close in {HID_RELEASE_WAIT:?}");
+                    }
                 }
                 Some(Cmd::BeginSession(session)) => self.window_session = Some(session),
                 Some(Cmd::EndSession) => {
@@ -376,6 +427,16 @@ impl Capture {
                     if non_presenter {
                         self.close();
                         self.update_status("展台已断开".into());
+                        self.send(Event::DeviceLost(self.epoch));
+                    }
+                }
+                Some(Cmd::Control(_, DeviceCommand::RefreshDevices(removed))) => {
+                    if mf_ok {
+                        self.refresh_devices(
+                            removed.as_deref(),
+                            &mut streaming,
+                            &mut awaiting_first,
+                        );
                     }
                 }
                 Some(Cmd::Control(session, command)) => {
@@ -439,11 +500,7 @@ impl Capture {
                         self.send(Event::DeviceLost(self.epoch));
                         self.update_status("展台已断开，正在重连…".into());
                         self.close();
-                        if let Ok(devices) = mf::enumerate() {
-                            *self.shared.devices.lock().unwrap() =
-                                devices.into_iter().map(|d| (d.name, d.link)).collect();
-                            self.view.post(WM_APP_DEVICE);
-                        }
+                        let _ = self.enumerate();
                         awaiting_first = false;
                         streaming = false;
                     }
@@ -454,8 +511,7 @@ impl Capture {
     }
 
     fn open(&mut self, epoch: u32) -> bool {
-        // Every camera is listed and can be chosen in the sidebar.
-        let devices = match mf::enumerate() {
+        let devices = match self.enumerate() {
             Ok(devs) => devs,
             Err(e) => {
                 crate::diagnostic!("enumerate failed: {e}");
@@ -463,12 +519,6 @@ impl Capture {
                 return false;
             }
         };
-        let ui_devices = devices
-            .iter()
-            .map(|d| (d.name.clone(), d.link.clone()))
-            .collect::<Vec<_>>();
-        *self.shared.devices.lock().unwrap() = ui_devices;
-        self.view.post(WM_APP_DEVICE);
         // 本次会话可手动使用其他摄像头，自动选择只考虑展台。
         let index = self
             .selection
@@ -518,7 +568,7 @@ impl Capture {
             .iter()
             .map(|f| (f.width, f.height))
             .collect::<Vec<_>>();
-        sizes.sort_unstable_by_key(|&(w, h)| std::cmp::Reverse((w as u64) * (h as u64)));
+        sizes.sort_unstable_by_key(|&(w, h)| std::cmp::Reverse((u64::from(w) * u64::from(h), w)));
         sizes.dedup();
         *self.shared.formats.lock().unwrap() = sizes;
         self.update_status(format!(
@@ -528,8 +578,13 @@ impl Capture {
         *self.shared.link.lock().unwrap() = Some(OpenCamera {
             path: dev.link.clone(),
             epoch,
-            light,
+            light: light.clone(),
         });
+        if let Some(keys) = &self.keys
+            && dev.model.is_some()
+        {
+            keys.select(Some((&dev.link, light)));
+        }
         self.epoch = epoch;
         self.cam = Some(cam);
         if let Some(mode) = self.picture_mode {
@@ -542,10 +597,70 @@ impl Capture {
 
     fn close(&mut self) {
         *self.shared.link.lock().unwrap() = None;
+        if let Some(keys) = &self.keys {
+            keys.select(None);
+        }
         self.clear_frames();
         self.cam = None;
         *self.shared.formats.lock().unwrap() = Vec::new();
         self.view.post(WM_APP_DEVICE);
+    }
+
+    fn enumerate(&mut self) -> windows::core::Result<Vec<mf::VideoDevice>> {
+        let devices = mf::enumerate()?;
+        let sources = devices
+            .iter()
+            .map(|d| {
+                let next = self.source_ids.len();
+                let id = *self
+                    .source_ids
+                    .entry(d.link.to_ascii_lowercase())
+                    .or_insert(next);
+                SignalSource {
+                    id,
+                    name: d.name.clone(),
+                    link: d.link.clone(),
+                }
+            })
+            .collect();
+        *self.shared.devices.lock().unwrap() = sources;
+        self.view.post(WM_APP_DEVICE);
+        Ok(devices)
+    }
+
+    fn refresh_devices(
+        &mut self,
+        removed: Option<&str>,
+        streaming: &mut bool,
+        awaiting_first: &mut bool,
+    ) {
+        let devices = self.enumerate();
+        let active = self.shared.link.lock().unwrap().clone();
+        if let Some(active) = active {
+            let gone = removed.is_some_and(|removed| {
+                crate::layout::device_instance(removed)
+                    == crate::layout::device_instance(&active.path)
+            }) || devices.as_ref().is_ok_and(|devices| {
+                !devices
+                    .iter()
+                    .any(|d| crate::camera::same_link(&d.link, &active.path))
+            });
+            if gone {
+                *streaming = false;
+                *awaiting_first = false;
+                self.close();
+                self.update_status("展台已断开，正在重连…".into());
+                self.send(Event::DeviceLost(active.epoch));
+            }
+        } else if removed.is_none()
+            && devices.is_ok_and(|devices| {
+                self.selection
+                    .index(devices.iter().map(|d| (d.link.as_str(), d.model.is_some())))
+                    .is_some()
+            })
+        {
+            self.send(Event::CameraAvailable);
+        }
     }
 
     fn clear_frames(&mut self) {
@@ -575,7 +690,14 @@ impl Capture {
         let Some(buf) = buffer else {
             return Read::Nothing;
         };
-        let mut frame = LiveFrame::new(buf, cam.width, cam.height, pool.recycler(), session);
+        let mut frame = LiveFrame::new(
+            buf,
+            cam.width,
+            cam.height,
+            pool.recycler(),
+            session,
+            cam.light_state().clone(),
+        );
         let started = self.perf.start_timing();
         let mut convert = Duration::ZERO;
         let r = cam.read(&mut frame.frame.data, started.map(|_| &mut convert));
@@ -603,11 +725,25 @@ impl Capture {
 
     fn control(&mut self, command: DeviceCommand, streaming: &mut bool, awaiting_first: &mut bool) {
         match command {
-            DeviceCommand::SelectCamera(link) => {
+            DeviceCommand::SelectCamera(id) => {
+                let link = self
+                    .shared
+                    .devices
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|device| device.id == id)
+                    .map(|device| device.link.clone());
+                let Some(link) = link else { return };
                 self.selection.select(link);
                 self.picture_mode = None;
-                self.reopen_with_current_stream(streaming, awaiting_first);
+                if self.cam.is_some() {
+                    self.reopen_with_current_stream(streaming, awaiting_first);
+                } else {
+                    self.send(Event::CameraSelected);
+                }
             }
+            DeviceCommand::RefreshDevices(_) => unreachable!("设备通知独立处理"),
             DeviceCommand::Resolution(w, h) => {
                 self.resolution = Some((w, h));
                 self.picture_mode = None;
@@ -619,10 +755,10 @@ impl Capture {
                 self.reopen_with_current_stream(streaming, awaiting_first);
             }
             DeviceCommand::Brightness(step) => {
-                self.apply_control(|cam| cam.set_brightness(step), "亮度")
+                self.apply_control(|cam| cam.set_brightness(step), "亮度");
             }
             DeviceCommand::AutoBrightness => {
-                self.apply_control(Camera::set_auto_brightness, "自动亮度")
+                self.apply_control(Camera::set_auto_brightness, "自动亮度");
             }
             DeviceCommand::TextMode => {
                 self.set_picture_mode(PictureMode::Text, streaming, awaiting_first)
@@ -633,8 +769,10 @@ impl Capture {
             DeviceCommand::DynamicMode => {
                 self.set_picture_mode(PictureMode::Dynamic, streaming, awaiting_first)
             }
-            DeviceCommand::Light => self.apply_control(Camera::toggle_light, "展台灯"),
-            DeviceCommand::Focus(auto) => self.apply_control(|cam| cam.set_focus(auto), "对焦"),
+            DeviceCommand::Light => self.light(LightAction::Toggle),
+            DeviceCommand::Focus(auto) => {
+                self.apply_control(|cam| cam.set_focus(auto), "对焦");
+            }
         }
     }
 
@@ -659,7 +797,9 @@ impl Capture {
             PictureMode::Image => "图像模式",
             PictureMode::Dynamic => "动态模式",
         };
-        self.apply_control(|cam| cam.set_picture_mode(mode), name);
+        if self.apply_control(|cam| cam.set_picture_mode(mode), name) && is_dynamic(Some(mode)) {
+            self.light(LightAction::EnsureOn);
+        }
     }
 
     fn reopen_with_current_stream(&mut self, streaming: &mut bool, awaiting_first: &mut bool) {
@@ -691,7 +831,7 @@ impl Capture {
         &self,
         operation: impl FnOnce(&Camera) -> windows::core::Result<()>,
         name: &str,
-    ) {
+    ) -> bool {
         let result = self
             .cam
             .as_ref()
@@ -699,6 +839,7 @@ impl Capture {
                 windows::core::Error::from_hresult(windows::core::HRESULT(0x80004005u32 as i32))
             })
             .and_then(operation);
+        let success = result.is_ok();
         self.update_status(match result {
             Ok(()) => format!("{name}已更新"),
             Err(e) => {
@@ -706,6 +847,26 @@ impl Capture {
                 format!("无法设置{name}，请检查 USB 连接或设备是否支持此操作")
             }
         });
+        success
+    }
+
+    fn light(&self, action: LightAction) {
+        if !self
+            .cam
+            .as_ref()
+            .zip(self.keys.as_ref())
+            .is_some_and(|(cam, keys)| keys.light(cam.light_state(), action))
+        {
+            self.update_status(light_status(false).into());
+        }
+    }
+}
+
+fn light_status(success: bool) -> &'static str {
+    if success {
+        "展台灯已更新"
+    } else {
+        "无法设置展台灯，请检查 USB 连接或设备是否支持此操作"
     }
 }
 

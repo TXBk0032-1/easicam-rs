@@ -25,16 +25,21 @@ pub(super) struct Scan {
     flow: Flow,
     /// Answers to other tickets belong to a scan left or started again.
     ticket: u64,
+    device: Arc<crate::device_control::LightState>,
+    /// 两次检测须来自不同的新帧，进入本轮前读到的帧也不参与。
+    last_read_at: Instant,
     /// What the live picture shows instead of the camera: the picture being
     /// cleaned up, then the result.
     pub(super) shown: Option<Frame>,
 }
 
-fn frame(p: Pixels) -> Frame {
-    Frame {
-        data: p.data,
-        width: p.width,
-        height: p.height,
+impl Scan {
+    fn is_for_camera(&self, active: Option<&OpenCamera>) -> bool {
+        active.is_some_and(|active| Arc::ptr_eq(&active.light, &self.device))
+    }
+
+    fn accepts_frame(&self, frame: &LiveFrame) -> bool {
+        Arc::ptr_eq(&self.device, &frame.device) && frame.read_at > self.last_read_at
     }
 }
 
@@ -45,14 +50,18 @@ impl Ui {
         if self.session.comparison_active || self.session.current().source != Source::Live {
             return;
         }
-        let Some(size) = self
-            .current
-            .as_ref()
-            .map(|f| (f.width as f32, f.height as f32))
-        else {
+        let active = self.shared.link.lock().unwrap().clone();
+        let Some(f) = self.current.as_ref().filter(|f| {
+            active.as_ref().is_some_and(|active| {
+                Arc::ptr_eq(&active.light, &f.device)
+                    && camera::presenter_model(&active.path).is_some()
+            })
+        }) else {
             self.toast(hwnd, "正在连接展台，请稍候");
             return;
         };
+        let size = (f.width as f32, f.height as f32);
+        let device = Arc::clone(&f.device);
         self.frozen = false;
         self.fit_live();
         self.touches.cancel(&mut self.session);
@@ -61,9 +70,12 @@ impl Ui {
             self.scan_worker = Some(ScanWorker::spawn(move || target.post(WM_APP_SCAN)));
         }
         self.scan_ticket += 1;
+        let now = Instant::now();
         self.scan = Some(Scan {
-            flow: Flow::new(kind, size, Instant::now()),
+            flow: Flow::new(kind, size, now),
             ticket: self.scan_ticket,
+            device,
+            last_read_at: now,
             shown: None,
         });
         unsafe {
@@ -77,10 +89,23 @@ impl Ui {
         self.fit_live();
         self.scan_ticket += 1;
         if let Some(scan) = &mut self.scan {
+            let now = Instant::now();
             scan.ticket = self.scan_ticket;
-            scan.flow.start(Instant::now());
+            scan.last_read_at = now;
+            scan.flow.start(now);
         }
         self.scan_sync(hwnd);
+    }
+
+    /// 同一窗口内也可能重开摄像头，需按打开时的实例丢弃旧回包。
+    pub(super) fn scan_check_device(&mut self, hwnd: HWND) {
+        let changed = self
+            .scan
+            .as_ref()
+            .is_some_and(|scan| !scan.is_for_camera(self.shared.link.lock().unwrap().as_ref()));
+        if changed {
+            self.exit_scan(hwnd);
+        }
     }
 
     /// 退出扫描, a camera switch or the window going: the live picture and its
@@ -101,6 +126,7 @@ impl Ui {
 
     /// The scan's clocks moved on: look again when due.
     pub(super) fn scan_tick(&mut self, hwnd: HWND) {
+        self.scan_check_device(hwnd);
         let now = Instant::now();
         let Some(scan) = &mut self.scan else {
             unsafe {
@@ -108,18 +134,25 @@ impl Ui {
             }
             return;
         };
-        if scan.flow.poll(now) == Some(Step::Detect) {
-            let picture = self.current.as_ref().map(|f| Pixels {
+        let rescan = scan.flow.status() == Status::Rescan;
+        scan.flow.advance(now);
+        if rescan && scan.flow.status() == Status::PrepareSearch {
+            scan.last_read_at = now;
+        }
+        if let Some(f) = self.current.as_ref().filter(|f| scan.accepts_frame(f))
+            && scan.flow.poll(now) == Some(Step::Detect)
+        {
+            scan.last_read_at = f.read_at;
+            let picture = Pixels {
                 data: f.data.clone(),
                 width: f.width,
                 height: f.height,
-            });
-            let sent = match (picture, &self.scan_worker) {
-                (Some(p), Some(worker)) => worker.submit(scan.ticket, ScanJob::Detect(p)),
-                _ => false,
             };
-            if !sent {
-                // Nothing to look at (the camera is gone): nothing seen.
+            if !self
+                .scan_worker
+                .as_ref()
+                .is_some_and(|w| w.submit(scan.ticket, ScanJob::Detect(picture)))
+            {
                 scan.flow.detected(None, now);
             }
         }
@@ -133,6 +166,7 @@ impl Ui {
             (t.quarter_turns, t.mirror)
         };
         while let Some((ticket, done)) = self.scan_worker.as_ref().and_then(|w| w.try_recv()) {
+            self.scan_check_device(hwnd);
             let Some(scan) = self.scan.as_mut().filter(|s| s.ticket == ticket) else {
                 continue;
             };
@@ -163,16 +197,24 @@ impl Ui {
                         && let Some(result) = result
                     {
                         // 等待保存时预览扫描结果，保存时沿用直播画面的方向。
-                        scan.shown = Some(frame(result.clone()));
+                        scan.shown = Some(frame_of(result.clone()));
                         self.upload = true;
-                        if !self.worker.submit(Job::Save(
+                        let active = self.shared.link.lock().unwrap();
+                        if !scan.is_for_camera(active.as_ref()) {
+                            drop(active);
+                            self.exit_scan(hwnd);
+                            continue;
+                        }
+                        let sent = self.worker.submit(Job::Save(
                             self.generation,
                             PhotoOrigin::Scan(ticket),
                             result,
                             turns,
                             mirror,
                             false,
-                        )) {
+                        ));
+                        drop(active);
+                        if !sent {
                             scan.flow.saved(false, now);
                             self.toast(hwnd, "暂时无法保存扫描结果，请重新扫描");
                         }
@@ -184,6 +226,7 @@ impl Ui {
     }
 
     pub(super) fn scan_save_finished(&mut self, hwnd: HWND, ticket: u64, ok: bool) {
+        self.scan_check_device(hwnd);
         if let Some(scan) = self.scan.as_mut().filter(|s| s.ticket == ticket) {
             scan.flow.saved(ok, Instant::now());
             self.scan_sync(hwnd);
@@ -271,4 +314,34 @@ pub(super) fn draw_scan_outline(c: &mut dyn Canvas, outline: &[(f32, f32)], dip:
     let mut closed = outline.to_vec();
     closed.push(outline[0]);
     c.stroke_path(&closed, crate::ui::AREA_EDGE, 6.0 * dip);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device_control::LightState;
+
+    #[test]
+    fn detection_waits_for_a_new_frame_from_the_same_camera_opening() {
+        let now = Instant::now();
+        let device = Arc::new(LightState::default());
+        let mut scan = Scan {
+            flow: Flow::new(Kind::Color, (640.0, 480.0), now),
+            ticket: 1,
+            device: Arc::clone(&device),
+            last_read_at: now,
+            shown: None,
+        };
+        let (recycler, _buffers) = std::sync::mpsc::channel();
+        let mut frame = LiveFrame::new(Vec::new(), 640, 480, recycler, 1, device);
+        frame.read_at = now - Duration::from_millis(1);
+        assert!(!scan.accepts_frame(&frame));
+        frame.read_at = now + Duration::from_millis(1);
+        assert!(scan.accepts_frame(&frame));
+        scan.last_read_at = frame.read_at;
+        assert!(!scan.accepts_frame(&frame));
+        frame.read_at += Duration::from_millis(1);
+        frame.device = Arc::new(LightState::default());
+        assert!(!scan.accepts_frame(&frame));
+    }
 }

@@ -2,33 +2,37 @@
 //! CommonHidComponent.DataProcess 与 Regist。
 
 use crate::device_control::{
-    GET_LED_LIGHT, GET_MCU_VERSION, HEARTBEAT_RESPONSE, LightState, TOUCH_LED_OFF, TOUCH_LED_ON,
-    output_report,
+    DEFAULT_LIGHT_LEVEL, GET_LED_LIGHT, GET_MCU_VERSION, HEARTBEAT_RESPONSE, LightState,
+    TOUCH_LED_OFF, TOUCH_LED_ON, light_command, output_report,
 };
-use std::sync::{Arc, Mutex, mpsc};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::HumanInterfaceDevice::{
-    HIDP_CAPS, HidD_FreePreparsedData, HidD_GetPreparsedData, HidP_GetCaps, PHIDP_PREPARSED_DATA,
+    HIDD_ATTRIBUTES, HIDP_CAPS, HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetPreparsedData,
+    HidP_GetCaps, PHIDP_PREPARSED_DATA,
 };
 use windows::core::{Error, HRESULT, Result};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_IO_PENDING, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+    CloseHandle, ERROR_IO_PENDING, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
     WriteFile,
 };
-use windows_sys::Win32::System::IO::{
-    CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED,
-};
-use windows_sys::Win32::System::Threading::CreateEventW;
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 /// 4419 的 HidLibrary.WriteAsync 超时。
 const WRITE_TIMEOUT_MS: u32 = 500;
 const REOPEN_DELAY: Duration = Duration::from_millis(500);
+/// 保留只读连接接收按键，定期尝试恢复完整权限。
+const WRITE_RETRY: Duration = Duration::from_secs(2);
+const MAX_LIGHT_COMMANDS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceKey {
@@ -89,9 +93,9 @@ pub fn parse_notice(report: &[u8]) -> Option<Notice> {
 
 /// 按键接收器在设备重连期间保持有效。释放时通知工作线程取消读取并关闭句柄。
 pub struct KeyReceiver {
-    state: Arc<Mutex<Selection>>,
+    selection: Arc<(Mutex<Selection>, Condvar)>,
     worker: Thread,
-    events: mpsc::Receiver<(Arc<LightState>, DeviceKey)>,
+    events: Mutex<mpsc::Receiver<(Arc<LightState>, DeviceKey)>>,
 }
 
 #[derive(Clone)]
@@ -101,9 +105,18 @@ struct Target {
     light: Arc<LightState>,
 }
 
+#[derive(Default)]
 struct Selection {
     stopped: bool,
     target: Option<Target>,
+    busy: bool,
+    light_commands: VecDeque<LightAction>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LightAction {
+    Toggle,
+    EnsureOn,
 }
 
 impl Selection {
@@ -116,6 +129,7 @@ impl Selection {
 
 struct Connection {
     handle: HANDLE,
+    path: String,
     input_len: usize,
     /// 以只读方式打开时没有可写报文。
     output_len: Option<usize>,
@@ -132,28 +146,30 @@ impl KeyReceiver {
         light: Arc<LightState>,
         notify: impl Fn() + Send + 'static,
     ) -> Result<Self> {
-        let (_, pid) = crate::camera::usb_ids(video_link)
+        crate::camera::usb_ids(video_link)
             .filter(|_| crate::camera::presenter_model(video_link).is_some())
             .ok_or_else(|| failure("Unsupported physical-key camera"))?;
-        let state = Arc::new(Mutex::new(Selection {
-            stopped: false,
-            target: Some(Target {
-                link: video_link.to_owned(),
-                pid,
-                light,
-            }),
-        }));
-        let worker_state = state.clone();
+        let receiver = Self::start(notify, |_, _| {})?;
+        receiver.select(Some((video_link, light)));
+        Ok(receiver)
+    }
+
+    pub(crate) fn start(
+        notify: impl Fn() + Send + 'static,
+        light_result: impl Fn(&Arc<LightState>, bool) + Send + 'static,
+    ) -> Result<Self> {
+        let selection = Arc::new((Mutex::new(Selection::default()), Condvar::new()));
+        let worker_state = selection.clone();
         // 限制窗口滞留的按键数量。
         let (tx, events) = mpsc::sync_channel(32);
         let worker = thread::Builder::new()
             .name("camera-keys".into())
-            .spawn(move || run_worker(&worker_state, tx, notify))
+            .spawn(move || run_worker(&worker_state, tx, notify, light_result))
             .map_err(|e| failure(&format!("Could not start camera key reader: {e}")))?;
         Ok(Self {
-            state,
+            selection,
             worker: worker.thread().clone(),
-            events,
+            events: Mutex::new(events),
         })
     }
 
@@ -164,11 +180,11 @@ impl KeyReceiver {
     pub(crate) fn try_recv_with_light(
         &self,
     ) -> std::result::Result<(Arc<LightState>, DeviceKey), mpsc::TryRecvError> {
-        self.events.try_recv()
+        self.events.lock().unwrap().try_recv()
     }
 
     pub(crate) fn select(&self, camera: Option<(&str, Arc<LightState>)>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.selection.0.lock().unwrap();
         match camera {
             Some((link, light)) if !state.has_light(&light) => {
                 let (_, pid) = crate::camera::usb_ids(link).expect("validated presenter path");
@@ -181,13 +197,33 @@ impl KeyReceiver {
             None if state.target.is_some() => state.target = None,
             _ => return,
         }
+        state.light_commands.clear();
         self.worker.unpark();
+    }
+
+    pub(crate) fn light(&self, light: &Arc<LightState>, action: LightAction) -> bool {
+        let mut state = self.selection.0.lock().unwrap();
+        if !state.has_light(light) || state.light_commands.len() == MAX_LIGHT_COMMANDS {
+            return false;
+        }
+        state.light_commands.push_back(action);
+        self.worker.unpark();
+        true
+    }
+
+    /// 采集线程清空目标后，等工作线程完成挂起读写并关闭句柄。
+    pub(crate) fn wait_closed(&self, timeout: Duration) -> bool {
+        let (state, closed) = &*self.selection;
+        let (state, _) = closed
+            .wait_timeout_while(state.lock().unwrap(), timeout, |state| state.busy)
+            .unwrap();
+        !state.busy
     }
 }
 
 impl Drop for KeyReceiver {
     fn drop(&mut self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.selection.0.lock().unwrap();
         state.stopped = true;
         state.target = None;
         self.worker.unpark();
@@ -197,6 +233,10 @@ impl Drop for KeyReceiver {
 impl Connection {
     fn open(video_link: &str, pid: u16) -> Result<Self> {
         let path = crate::device_control::matching_hid_path(video_link, pid)?;
+        Self::open_path(&path, pid, true)
+    }
+
+    fn open_path(path: &str, pid: u16, allow_read_only: bool) -> Result<Self> {
         let wide = path.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
         unsafe {
             let open = |access| {
@@ -212,7 +252,7 @@ impl Connection {
             };
             let mut writable = true;
             let mut handle = open(GENERIC_READ | GENERIC_WRITE);
-            if handle == INVALID_HANDLE_VALUE {
+            if handle == INVALID_HANDLE_VALUE && allow_read_only {
                 crate::diagnostic!(
                     "SC06 HID write access refused ({}); keys only, no heartbeat or lamp sync",
                     Error::from_thread()
@@ -223,7 +263,7 @@ impl Connection {
             if handle == INVALID_HANDLE_VALUE {
                 return Err(Error::from_thread());
             }
-            let caps = match report_caps(handle) {
+            let caps = match report_caps(handle, pid) {
                 Ok(caps) => caps,
                 Err(e) => {
                     CloseHandle(handle);
@@ -232,6 +272,7 @@ impl Connection {
             };
             Ok(Self {
                 handle,
+                path: path.to_owned(),
                 input_len: caps.InputReportByteLength as usize,
                 output_len: (writable && caps.OutputReportByteLength > 0)
                     .then_some(caps.OutputReportByteLength as usize),
@@ -246,10 +287,22 @@ impl Drop for Connection {
     }
 }
 
-unsafe fn report_caps(handle: HANDLE) -> Result<HIDP_CAPS> {
+unsafe fn report_caps(handle: HANDLE, pid: u16) -> Result<HIDP_CAPS> {
     unsafe {
+        let handle = windows::Win32::Foundation::HANDLE(handle);
+        let mut attrs = HIDD_ATTRIBUTES {
+            Size: std::mem::size_of::<HIDD_ATTRIBUTES>() as u32,
+            ..Default::default()
+        };
+        if !HidD_GetAttributes(handle, &mut attrs)
+            || (attrs.VendorID, attrs.ProductID) != (crate::camera::SEEWO_VID, pid)
+        {
+            return Err(failure(
+                "Matched HID collection does not belong to this SC06 model",
+            ));
+        }
         let mut preparsed = PHIDP_PREPARSED_DATA::default();
-        if !HidD_GetPreparsedData(windows::Win32::Foundation::HANDLE(handle), &mut preparsed) {
+        if !HidD_GetPreparsedData(handle, &mut preparsed) {
             return Err(Error::from_thread());
         }
         let mut caps = HIDP_CAPS::default();
@@ -270,6 +323,7 @@ unsafe fn write_report(handle: HANDLE, event: HANDLE, len: usize, command: &[u8]
         };
         let mut operation: OVERLAPPED = std::mem::zeroed();
         operation.hEvent = event;
+        ResetEvent(event);
         if WriteFile(
             handle,
             report.as_ptr(),
@@ -282,50 +336,82 @@ unsafe fn write_report(handle: HANDLE, event: HANDLE, len: usize, command: &[u8]
             return false;
         }
         let mut written = 0;
-        if GetOverlappedResultEx(handle, &operation, &mut written, WRITE_TIMEOUT_MS, 0) == 0 {
-            if GetLastError() == WAIT_TIMEOUT {
-                CancelIoEx(handle, &operation);
-                // 等取消完成后再释放 OVERLAPPED 和报文缓冲。
-                GetOverlappedResult(handle, &operation, &mut written, 1);
-            }
+        if WaitForSingleObject(event, WRITE_TIMEOUT_MS) != WAIT_OBJECT_0 {
+            cancel_and_wait(handle, &operation);
             return false;
         }
-        written as usize == report.len()
+        GetOverlappedResult(handle, &operation, &mut written, 0) != 0
+            && written as usize == report.len()
+    }
+}
+
+unsafe fn cancel_and_wait(handle: HANDLE, operation: &OVERLAPPED) {
+    unsafe {
+        CancelIoEx(handle, operation);
+        // 取消完成后内核才不会再访问 OVERLAPPED 或缓冲区。
+        GetOverlappedResult(handle, operation, &mut 0, 1);
     }
 }
 
 fn run_worker(
-    selection: &Mutex<Selection>,
+    selection: &(Mutex<Selection>, Condvar),
     tx: mpsc::SyncSender<(Arc<LightState>, DeviceKey)>,
     notify: impl Fn(),
+    light_result: impl Fn(&Arc<LightState>, bool),
 ) {
+    let (state, closed) = selection;
     loop {
         let target = {
-            let state = selection.lock().unwrap();
+            let mut state = state.lock().unwrap();
             if state.stopped {
                 return;
             }
+            state.busy = state.target.is_some();
             state.target.clone()
         };
         let Some(target) = target else {
             thread::park();
             continue;
         };
-        let selected = || selection.lock().unwrap().has_light(&target.light);
-        if !selected() {
-            continue;
-        }
+        let selected = || state.lock().unwrap().has_light(&target.light);
+        let next_light = || {
+            let mut state = state.lock().unwrap();
+            if state.has_light(&target.light) {
+                state.light_commands.pop_front()
+            } else {
+                None
+            }
+        };
         match Connection::open(&target.link, target.pid) {
-            Ok(connection) => {
-                if selected() {
-                    run_session(&connection, &target.light, &selected, &tx, &notify);
-                    target.light.reset();
+            Ok(mut connection) => {
+                while selected() {
+                    match run_session(
+                        &connection,
+                        &target,
+                        &selected,
+                        &next_light,
+                        &tx,
+                        &notify,
+                        &light_result,
+                    ) {
+                        Some(writable) => connection = writable,
+                        None => break,
+                    }
                 }
+                target.light.reset();
             }
             Err(e) => {
                 crate::diagnostic!("camera physical keys: {e}; retrying HID open");
+                while let Some(action) = next_light() {
+                    if action == LightAction::Toggle {
+                        light_result(&target.light, false);
+                    }
+                }
             }
         }
+        // Connection 的 Drop 已完成，采集线程此时可以确认释放。
+        state.lock().unwrap().busy = false;
+        closed.notify_all();
         let retry_at = Instant::now() + REOPEN_DELAY;
         while selected() {
             let Some(wait) = retry_at.checked_duration_since(Instant::now()) else {
@@ -338,21 +424,29 @@ fn run_worker(
 
 fn run_session(
     connection: &Connection,
-    light: &Arc<LightState>,
+    target: &Target,
     selected: &impl Fn() -> bool,
+    next_light: &impl Fn() -> Option<LightAction>,
     tx: &mpsc::SyncSender<(Arc<LightState>, DeviceKey)>,
     notify: &impl Fn(),
-) {
+    light_result: &impl Fn(&Arc<LightState>, bool),
+) -> Option<Connection> {
     unsafe {
         let handle = connection.handle;
-        let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
-        if event.is_null() {
-            return;
+        let light = &target.light;
+        let read_event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+        if read_event.is_null() {
+            return None;
+        }
+        let write_event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+        if write_event.is_null() {
+            CloseHandle(read_event);
+            return None;
         }
         let send = |command: &[u8]| {
             connection
                 .output_len
-                .is_some_and(|len| write_report(handle, event, len, command))
+                .is_some_and(|len| write_report(handle, write_event, len, command))
         };
         if connection.output_len.is_some() {
             // 4419 注册时开启触摸指示灯并查询灯光状态和 MCU 版本。
@@ -368,9 +462,42 @@ fn run_session(
         let mut buf = vec![0u8; connection.input_len];
         let mut last: Option<(DeviceKey, Instant)> = None;
         let mut heartbeat_failed = false;
+        let mut probe_at = Instant::now() + WRITE_RETRY;
+        let mut upgraded = None;
+        let mut service = || {
+            if connection.output_len.is_none() && Instant::now() >= probe_at {
+                probe_at = Instant::now() + WRITE_RETRY;
+                if let Ok(writable) = Connection::open_path(&connection.path, target.pid, false)
+                    && writable.output_len.is_some()
+                {
+                    upgraded = Some(writable);
+                    return false;
+                }
+            }
+            if let Some(action) = next_light() {
+                let level = match action {
+                    LightAction::Toggle => light.next_level(target.pid),
+                    LightAction::EnsureOn if light.is_on() => return true,
+                    LightAction::EnsureOn => DEFAULT_LIGHT_LEVEL,
+                };
+                let on = level != 0;
+                let ok = send(&light_command(on, level));
+                if ok {
+                    light.update(on, on.then_some(level));
+                }
+                if !ok || action == LightAction::Toggle {
+                    light_result(light, ok);
+                }
+            }
+            true
+        };
         'reports: while selected() {
+            if !service() {
+                break;
+            }
             let mut operation: OVERLAPPED = std::mem::zeroed();
-            operation.hEvent = event;
+            operation.hEvent = read_event;
+            ResetEvent(read_event);
             let mut count = 0;
             if ReadFile(
                 handle,
@@ -384,17 +511,22 @@ fn run_session(
                     break;
                 }
                 loop {
-                    if !selected() {
-                        CancelIoEx(handle, &operation);
-                        // 等取消完成后再释放 OVERLAPPED 和读取缓冲。
-                        GetOverlappedResult(handle, &operation, &mut count, 1);
+                    if !selected() || !service() {
+                        cancel_and_wait(handle, &operation);
                         break 'reports;
                     }
-                    if GetOverlappedResultEx(handle, &operation, &mut count, 100, 0) != 0 {
-                        break;
-                    }
-                    if GetLastError() != WAIT_TIMEOUT {
-                        break 'reports;
+                    match WaitForSingleObject(read_event, 100) {
+                        WAIT_OBJECT_0 => {
+                            if GetOverlappedResult(handle, &operation, &mut count, 0) == 0 {
+                                break 'reports;
+                            }
+                            break;
+                        }
+                        WAIT_TIMEOUT => {}
+                        _ => {
+                            cancel_and_wait(handle, &operation);
+                            break 'reports;
+                        }
                     }
                 }
             }
@@ -442,10 +574,12 @@ fn run_session(
         if !selected() {
             // 关闭触摸指示灯。下次打开指示灯时固件会恢复照明灯状态。
             let _ = send(&TOUCH_LED_OFF);
-        } else {
+        } else if upgraded.is_none() {
             crate::diagnostic!("SC06 HID session lost; reopening");
         }
-        CloseHandle(event);
+        CloseHandle(read_event);
+        CloseHandle(write_event);
+        upgraded
     }
 }
 
@@ -462,12 +596,12 @@ mod tests {
         let old = Arc::new(LightState::default());
         let new = Arc::new(LightState::default());
         let selection = Selection {
-            stopped: false,
             target: Some(Target {
                 link: "same path".into(),
                 pid: 0x0F8D,
                 light: new.clone(),
             }),
+            ..Default::default()
         };
         assert!(selection.has_light(&new));
         assert!(!selection.has_light(&old));

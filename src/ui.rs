@@ -353,8 +353,15 @@ struct PanelTransition {
     tab: Tab,
 }
 
-struct SidebarTouch {
-    tab: Tab,
+#[derive(Clone, Copy)]
+enum ScrollTarget {
+    Sidebar(Tab),
+    Dropdown,
+}
+
+struct ListTouch {
+    target: ScrollTarget,
+    row_h: f32,
     start_y: f32,
     steps: isize,
     scrolling: bool,
@@ -378,7 +385,7 @@ pub struct Model {
     long_pressed: bool,
     pub has_frame: bool,
     pub connection_status: String,
-    pub cameras: Vec<String>,
+    pub cameras: Vec<(usize, String)>,
     pub current_camera: Option<usize>,
     pub gallery: Gallery,
     /// Display rows supplied by storage/session. This keeps the UI independent of image bytes.
@@ -407,6 +414,7 @@ pub struct Model {
     pub camera_is_seewo: bool,
     pub current_resolution: Option<(u32, u32)>,
     combo_open: Option<ComboId>,
+    combo_offset: usize,
     /// A just-captured photo whose thumbnail flashes (SlideEnphasizeEffectStoryBoard).
     emphasis: Option<(u64, Instant)>,
     popup: Option<Popup>,
@@ -414,7 +422,7 @@ pub struct Model {
     pub scroll_offset: usize,
     /// 展台与照片列表各自保留滚动位置。
     camera_scroll: usize,
-    sidebar_touch: Option<SidebarTouch>,
+    list_touch: Option<ListTouch>,
     pub resolutions: Vec<(u32, u32)>,
     pub prefer_high_frame_rate: bool,
     pub retention_enabled: bool,
@@ -494,10 +502,11 @@ impl Model {
             camera_is_seewo: false,
             current_resolution: None,
             combo_open: None,
+            combo_offset: 0,
             popup: None,
             scroll_offset: 0,
             camera_scroll: 0,
-            sidebar_touch: None,
+            list_touch: None,
             resolutions: vec![(1920, 1080), (1280, 720), (640, 480)],
             prefer_high_frame_rate: false,
             retention_enabled: true,
@@ -746,8 +755,10 @@ impl Model {
     /// selected thumbnail itself says 再次点击，返回直播).
     fn photo_context_commands(&self) -> Vec<Command> {
         let mut commands = Vec::new();
-        if let Some(id) = self.selected_photo {
+        if self.is_live || self.selected_photo.is_some() {
             commands.push(Command::SendToWhiteboard);
+        }
+        if let Some(id) = self.selected_photo {
             commands.push(Command::DeletePhoto(id));
         }
         if self.compare {
@@ -1089,7 +1100,7 @@ impl Model {
         self.clear_drag_progress = 0.0;
         self.palette_pos = None;
         self.palette_drag = None;
-        self.sidebar_touch = None;
+        self.list_touch = None;
         self.toast = None;
         self.scan_dialog = false;
         self.info_dialog = None;
@@ -1127,7 +1138,7 @@ impl Model {
         self.clear_drag_start = None;
         self.clear_drag_progress = 0.0;
         self.palette_drag = None;
-        self.sidebar_touch = None;
+        self.list_touch = None;
     }
 
     /// A press at (x, y) goes to the UI: it hits the toolbar or a menu, or
@@ -1148,16 +1159,10 @@ impl Model {
 
     fn begin_press(&mut self, x: f32, y: f32, touch: bool) -> bool {
         let hit = self.hit_test(x, y);
-        self.sidebar_touch = match (touch, hit, self.panel) {
-            (true, Some(Hit::Photo(_) | Hit::Camera(_) | Hit::SidebarList), Some(tab)) => {
-                Some(SidebarTouch {
-                    tab,
-                    start_y: y,
-                    steps: 0,
-                    scrolling: false,
-                })
-            }
-            _ => None,
+        self.list_touch = if touch {
+            self.touch_list_at(x, y, hit)
+        } else {
+            None
         };
         self.clear_drag_start = (hit == Some(Hit::Popup(Command::Clear))).then_some(x);
         self.clear_drag_progress = 0.0;
@@ -1182,11 +1187,40 @@ impl Model {
         hit.is_some()
     }
 
+    fn touch_list_at(&self, x: f32, y: f32, hit: Option<Hit>) -> Option<ListTouch> {
+        let (target, row_h) = if let Some(list) = self.open_dropdown()
+            && list.rect.contains(x, y)
+        {
+            if list.max_offset == 0 {
+                return None;
+            }
+            (ScrollTarget::Dropdown, list.entries[0].0.h)
+        } else if let Some(tab) = self.panel
+            && matches!(hit, Some(Hit::Photo(_) | Hit::Camera(_) | Hit::SidebarList))
+        {
+            let sm = self.sidebar_metrics();
+            let row_h = match tab {
+                Tab::Photos => sm.thumb_h + sm.gap,
+                Tab::Cameras => self.camera_row_h(),
+            };
+            (ScrollTarget::Sidebar(tab), row_h)
+        } else {
+            return None;
+        };
+        Some(ListTouch {
+            target,
+            row_h,
+            start_y: y,
+            steps: 0,
+            scrolling: false,
+        })
+    }
+
     /// 更新当前触点的拖动，返回列表的可见行是否发生变化。
     pub fn move_captured_pointer(&mut self, x: f32, y: f32) -> bool {
-        let changed = self.move_sidebar_touch(y);
+        let changed = self.move_list_touch(y);
         if !self
-            .sidebar_touch
+            .list_touch
             .as_ref()
             .is_some_and(|touch| touch.scrolling)
         {
@@ -1195,15 +1229,14 @@ impl Model {
         changed
     }
 
-    fn move_sidebar_touch(&mut self, y: f32) -> bool {
-        let sm = self.sidebar_metrics();
-        let camera_row_h = self.camera_row_h();
-        let Some(touch) = &mut self.sidebar_touch else {
+    fn move_list_touch(&mut self, y: f32) -> bool {
+        let Some(touch) = &mut self.list_touch else {
             return false;
         };
         let dy = y - touch.start_y;
         if !touch.scrolling {
-            if dy.abs() < 8.0 * sm.scale {
+            let scale = self.metrics.radius / Metrics::BASE.radius;
+            if dy.abs() < 8.0 * scale {
                 return false;
             }
             // 列表开始拖动后，即使回到起点，抬手也不能触发原来的点击。
@@ -1212,21 +1245,30 @@ impl Model {
             self.pressed_at = None;
             self.hover = None;
         }
-        let tab = touch.tab;
-        let row_h = match tab {
-            Tab::Photos => sm.thumb_h + sm.gap,
-            Tab::Cameras => camera_row_h,
-        };
-        let steps = (dy / row_h).round() as isize;
+        let steps = (dy / touch.row_h).round() as isize;
         let step = steps.saturating_sub(touch.steps);
         touch.steps = steps;
-        step != 0 && self.scroll_sidebar_rows(tab, step)
+        if step == 0 {
+            return false;
+        }
+        match touch.target {
+            ScrollTarget::Sidebar(tab) => self.scroll_sidebar_rows(tab, step),
+            ScrollTarget::Dropdown => self
+                .open_dropdown()
+                .is_some_and(|list| self.scroll_dropdown_rows(&list, step.saturating_neg())),
+        }
     }
 
     /// Finish a click. Returns a command the window must carry out.
     pub fn pointer_up(&mut self, x: f32, y: f32) -> Option<Command> {
-        self.move_sidebar_touch(y);
-        self.sidebar_touch = None;
+        self.move_list_touch(y);
+        if self
+            .list_touch
+            .take()
+            .is_some_and(|touch| touch.scrolling && matches!(touch.target, ScrollTarget::Dropdown))
+        {
+            return None;
+        }
         let combo = matches!(self.pressed, Some(Hit::Combo(_)));
         let before = self.overlay_key();
         self.palette_drag = None;
@@ -1324,6 +1366,7 @@ impl Model {
             Hit::PaletteTitle => None,
             Hit::Combo(id) => {
                 self.combo_open = (self.combo_open != Some(id)).then_some(id);
+                self.combo_offset = 0;
                 None
             }
             // 4419 NormalSlideMode: clicking the shown photo again deselects it and
@@ -1848,13 +1891,15 @@ impl Model {
                     let row_h = self.camera_row_h();
                     let offset = self.camera_scroll.min(self.max_scroll_offset(tab));
                     rows.extend(
-                        (0..self.cameras.len())
+                        self.cameras
+                            .iter()
                             .skip(offset)
                             .take(self.camera_capacity())
-                            .map(|i| {
-                                let n = (i - offset + 1) as f32;
+                            .enumerate()
+                            .map(|(i, &(id, _))| {
+                                let n = (i + 1) as f32;
                                 (
-                                    Hit::Camera(i),
+                                    Hit::Camera(id),
                                     Rect::new(body.x, body.bottom() - n * row_h, body.w, row_h),
                                 )
                             }),
@@ -2121,14 +2166,18 @@ impl Model {
                             !self.compare || self.add_enabled,
                         );
                     }
-                    Hit::Camera(i) => self.row(
-                        c,
-                        hit,
-                        r,
-                        Icon::Photo,
-                        &self.cameras[i],
-                        self.current_camera == Some(i),
-                    ),
+                    Hit::Camera(id) => {
+                        if let Some((_, name)) = self.cameras.iter().find(|(i, _)| *i == id) {
+                            self.row(
+                                c,
+                                hit,
+                                r,
+                                Icon::Photo,
+                                name,
+                                self.current_camera == Some(id),
+                            );
+                        }
+                    }
                     Hit::Popup(command) => {
                         let action = match command {
                             Command::Compare => {
@@ -2833,7 +2882,7 @@ mod tests {
     #[test]
     fn selecting_a_camera_dismisses_the_countdown_popup() {
         let mut m = model();
-        m.cameras = vec!["SC06".into(), "USB Camera".into()];
+        m.cameras = vec![(0, "SC06".into()), (1, "USB Camera".into())];
         click_item(&mut m, "panel");
         let camera_tab = m.layout().side.unwrap().tabs[1].1;
         click(&mut m, center(camera_tab));
@@ -2845,6 +2894,20 @@ mod tests {
             Some(Command::SelectCamera(1))
         );
         assert_eq!(m.popup, None);
+    }
+
+    #[test]
+    fn reordering_signal_sources_during_a_click_does_not_select_another_camera() {
+        let mut m = model();
+        m.cameras = vec![(7, "SC06".into()), (11, "USB Camera".into())];
+        click_item(&mut m, "panel");
+        let camera_tab = m.layout().side.unwrap().tabs[1].1;
+        click(&mut m, center(camera_tab));
+        let (x, y) = center(m.layout().side.unwrap().rows[0].1);
+        m.pointer_down(x, y);
+        m.cameras.swap(0, 1);
+        assert_eq!(m.pointer_up(x, y), None);
+        assert_eq!(click(&mut m, (x, y)), Some(Command::SelectCamera(11)));
     }
 
     #[test]
@@ -2905,7 +2968,7 @@ mod tests {
         );
         let retention = form_control(&m, Hit::Combo(ComboId::Retention));
         click(&mut m, centre(retention));
-        let (_, choices) = m.layout().form.unwrap().dropdown.unwrap();
+        let choices = m.open_dropdown().unwrap().entries;
         assert_eq!(
             click(&mut m, centre(choices[0].0)),
             Some(Command::RetentionOff)
@@ -3297,6 +3360,24 @@ mod tests {
     }
 
     #[test]
+    fn live_preview_offers_whiteboard_capture() {
+        let mut m = model();
+        click_item(&mut m, "panel");
+        let (_, send) = m
+            .layout()
+            .side
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|(hit, _)| *hit == Hit::Popup(Command::SendToWhiteboard))
+            .unwrap();
+        assert_eq!(
+            click(&mut m, (send.x + send.w * 0.5, send.y + send.h * 0.5)),
+            Some(Command::SendToWhiteboard)
+        );
+    }
+
+    #[test]
     fn gallery_selects_metadata_id_and_exposes_actions() {
         let mut m = model();
         m.photo_rows = vec![(42, "lesson.jpg".into())];
@@ -3354,7 +3435,7 @@ mod tests {
     #[test]
     fn draw_stays_inside_window() {
         let mut m = model();
-        m.cameras = vec!["SC06".into()];
+        m.cameras = vec![(0, "SC06".into())];
         click_item(&mut m, "panel");
         click_item(&mut m, "menu");
         m.show_toast("该功能暂未开放");
@@ -3377,7 +3458,7 @@ mod tests {
     fn lamp_glyph_turns_orange_only_while_the_lamp_is_on() {
         let lamp = format!("{:08x}", theme::LIGHT_ON.0);
         let mut m = model();
-        m.cameras = vec!["SC06".into()];
+        m.cameras = vec![(0, "SC06".into())];
         m.camera_is_seewo = true;
         let mut off = Recorder::default();
         m.draw(&mut off);
@@ -3418,7 +3499,7 @@ mod tests {
             assert!(r.inflate(0.5).contains(x, y), "({x}, {y})");
         }
         // With an SC06 attached the cell shows the link status instead.
-        m.cameras = vec!["SC06".into()];
+        m.cameras = vec![(0, "SC06".into())];
         m.connection_status = "展台已断开，正在重连…".into();
         let mut status = Recorder::default();
         m.draw_live_placeholder(&mut status, r);
@@ -3523,7 +3604,7 @@ mod tests {
     fn the_camera_page_alone_keeps_the_photo_and_a_camera_click_returns_to_live() {
         let mut m = model();
         m.photo_rows = vec![(42, "lesson.jpg".into())];
-        m.cameras = vec!["SC06".into()];
+        m.cameras = vec![(0, "SC06".into())];
         m.selected_photo = Some(42);
         click_item(&mut m, "panel");
         let tab = m.layout().side.unwrap().tabs[1].1;
@@ -3669,7 +3750,7 @@ mod tests {
     #[test]
     fn settings_form_drop_downs_pick_and_close() {
         let mut m = model();
-        m.cameras = vec!["SC06".into(), "USB Camera".into()];
+        m.cameras = vec![(0, "SC06".into()), (1, "USB Camera".into())];
         m.current_camera = Some(0);
         m.resolutions = vec![(1920, 1080), (1280, 720)];
         m.current_resolution = Some((1920, 1080));
@@ -3685,11 +3766,11 @@ mod tests {
         assert_eq!(labels, ["信号源", "对焦", "帧率", "分辨率"]);
         let combo = form_control(&m, Hit::Combo(ComboId::Resolution));
         assert_eq!(click(&mut m, centre(combo)), None);
-        let (list, entries) = m.layout().form.unwrap().dropdown.expect("list");
-        assert_eq!(entries.len(), 2);
-        assert!(entries[0].3 && !entries[1].3);
-        assert!(list.bottom() <= 760.0 && list.y >= 0.0);
-        let pick = entries[1].0;
+        let list = m.open_dropdown().expect("list");
+        assert_eq!(list.entries.len(), 2);
+        assert!(list.entries[0].3 && !list.entries[1].3);
+        assert!(list.rect.bottom() <= 760.0 && list.rect.y >= 0.0);
+        let pick = list.entries[1].0;
         assert_eq!(
             click(&mut m, centre(pick)),
             Some(Command::SetResolution(1280, 720))
@@ -3702,6 +3783,46 @@ mod tests {
         assert!(m.layout().form.unwrap().dropdown.is_some());
         click(&mut m, centre(cams));
         assert!(m.layout().form.unwrap().dropdown.is_none());
+    }
+
+    #[test]
+    fn long_settings_dropdown_scrolls_to_the_last_choice() {
+        let mut m = Model::new(Metrics::for_window(192, 1280));
+        m.resize(1280.0, 720.0);
+        m.cameras = vec![(0, "SC06".into())];
+        m.current_camera = Some(0);
+        m.resolutions = (1..=20).map(|i| (i * 160, i * 90)).collect();
+        click_item(&mut m, "settings");
+        let combo = form_control(&m, Hit::Combo(ComboId::Resolution));
+        click(&mut m, centre(combo));
+
+        let list = m.open_dropdown().unwrap();
+        assert!(list.max_offset > 0);
+        assert!(list.rect.y >= 0.0 && list.rect.bottom() <= 720.0);
+        assert!(list.entries.last().unwrap().0.bottom() <= list.rect.bottom() + 0.01);
+        let (x, y) = centre(list.rect);
+        let row_h = list.entries[0].0.h;
+        assert!(!m.scroll_form_at(0.0, y, -120));
+        assert!(m.scroll_form_at(x, y, -120));
+        assert_eq!(m.open_dropdown().unwrap().offset, 1);
+
+        assert!(m.touch_down(x, y));
+        assert!(m.move_captured_pointer(x, y - row_h));
+        assert_eq!(m.pointer_up(x, y - row_h), None);
+        assert_eq!(m.open_dropdown().unwrap().offset, 2);
+
+        for _ in 0..list.max_offset {
+            assert!(m.scroll_form_at(x, y, -120));
+        }
+        let list = m.open_dropdown().unwrap();
+        assert_eq!(list.offset, list.max_offset);
+        assert_eq!(
+            click(&mut m, centre(list.entries.last().unwrap().0)),
+            Some(Command::SetResolution(3200, 1800)),
+        );
+        assert!(m.open_dropdown().is_none());
+        click(&mut m, centre(combo));
+        assert_eq!(m.open_dropdown().unwrap().offset, 0);
     }
 
     #[test]
@@ -3749,7 +3870,7 @@ mod tests {
     fn lists_stack_from_the_bottom_and_camera_rows_are_double_height() {
         let mut m = model();
         many_photos(&mut m, 3);
-        m.cameras = vec!["SC06".into(), "USB Camera".into()];
+        m.cameras = vec![(0, "SC06".into()), (1, "USB Camera".into())];
         click_item(&mut m, "panel");
         let (one, two, three) = (
             photo_row(&m, 1).unwrap(),
@@ -3784,7 +3905,7 @@ mod tests {
     fn photo_scrolling_never_empties_the_camera_page() {
         let mut m = model();
         many_photos(&mut m, 40);
-        m.cameras = vec!["SC06".into(), "USB Camera".into()];
+        m.cameras = vec![(0, "SC06".into()), (1, "USB Camera".into())];
         click_item(&mut m, "panel");
         let tab = m.layout().side.unwrap().tabs[1].1;
         click(&mut m, (tab.x + 5.0, tab.y + 5.0));
@@ -3820,7 +3941,7 @@ mod tests {
         assert_eq!(m.thumbnail_rects().len(), m.photo_capacity());
         assert!(photo_row(&m, 19).is_some());
 
-        m.cameras = vec!["SC06".into(), "USB Camera".into()];
+        m.cameras = vec![(0, "SC06".into()), (1, "USB Camera".into())];
         let tab = m.layout().side.unwrap().tabs[1].1;
         click(&mut m, (tab.x + 5.0, tab.y + 5.0));
         assert!(!m.scroll(120));
@@ -3854,7 +3975,7 @@ mod tests {
     #[test]
     fn sidebar_touch_scrolls_camera_rows() {
         let mut m = model();
-        m.cameras = (0..16).map(|i| format!("展台 {i}")).collect();
+        m.cameras = (0..16).map(|i| (i, format!("展台 {i}"))).collect();
         click_item(&mut m, "panel");
         let tab = m.layout().side.unwrap().tabs[1].1;
         click(&mut m, (tab.x + 5.0, tab.y + 5.0));

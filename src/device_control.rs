@@ -9,11 +9,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
     SetupDiGetDeviceInterfaceDetailW,
 };
-use windows::Win32::Devices::HumanInterfaceDevice::{
-    HIDD_ATTRIBUTES, HIDP_CAPS, HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetHidGuid,
-    HidD_GetPreparsedData, HidP_GetCaps, PHIDP_PREPARSED_DATA,
-};
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
+use windows::Win32::Devices::HumanInterfaceDevice::HidD_GetHidGuid;
 use windows::Win32::Media::DirectShow::{
     CameraControl_Exposure, CameraControl_Flags_Auto, CameraControl_Flags_Manual,
     CameraControl_Focus, IAMCameraControl, IAMVideoProcAmp, VideoProcAmp_Brightness,
@@ -27,9 +23,6 @@ use windows::Win32::Media::KernelStreaming::{
     PROPSETID_VIDCAP_VIDEOPROCAMP,
 };
 use windows::Win32::Media::MediaFoundation::IMFMediaSource;
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, WriteFile,
-};
 use windows::core::{Error, HRESULT, Interface, PCWSTR, Result};
 
 #[derive(Clone, Copy)]
@@ -291,11 +284,6 @@ impl LightState {
     }
 }
 
-/// 通过当前 Media Foundation 摄像头对应的 HID 接口控制灯光。
-pub fn set_light(video_link: &str, pid: u16, turn_on: bool, level: u8) -> Result<()> {
-    send_hid_command(video_link, pid, &light_command(turn_on, level))
-}
-
 /// Pad a command to the device's full output report, as HidLibrary does in 4419.
 /// The command's first byte is the report ID.
 pub(crate) fn output_report(command: &[u8], report_len: usize) -> Option<Vec<u8>> {
@@ -305,25 +293,6 @@ pub(crate) fn output_report(command: &[u8], report_len: usize) -> Option<Vec<u8>
     let mut report = vec![0u8; report_len];
     report[..command.len()].copy_from_slice(command);
     Some(report)
-}
-
-fn send_hid_command(video_link: &str, pid: u16, command: &[u8]) -> Result<()> {
-    let path = matching_hid_path(video_link, pid)?;
-    unsafe {
-        let path_wide = path.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
-        let handle = CreateFileW(
-            PCWSTR::from_raw(path_wide.as_ptr()),
-            GENERIC_READ.0 | GENERIC_WRITE.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            None,
-        )?;
-        let result = write_hid_report(handle, command);
-        let _ = CloseHandle(handle);
-        result
-    }
 }
 
 pub(crate) fn matching_hid_path(video_link: &str, pid: u16) -> Result<String> {
@@ -372,47 +341,6 @@ fn select_hid_path<'a>(
         })
         .min_by_key(|(path, _)| !path.to_ascii_uppercase().contains("&COL01"))
         .map(|(path, _)| path.as_str())
-}
-
-unsafe fn write_hid_report(handle: HANDLE, command: &[u8]) -> Result<()> {
-    unsafe {
-        let mut attributes = HIDD_ATTRIBUTES {
-            Size: size_of::<HIDD_ATTRIBUTES>() as u32,
-            ..Default::default()
-        };
-        if !HidD_GetAttributes(handle, &mut attributes) {
-            return Err(Error::from_thread());
-        }
-        if attributes.VendorID != crate::camera::SEEWO_VID
-            || ![0x0F51, 0x0F8D].contains(&attributes.ProductID)
-        {
-            return Err(failure(
-                "Matched HID collection is not an approved SC06 device",
-            ));
-        }
-        let mut preparsed = PHIDP_PREPARSED_DATA::default();
-        if !HidD_GetPreparsedData(handle, &mut preparsed) {
-            return Err(Error::from_thread());
-        }
-        let mut caps = HIDP_CAPS::default();
-        let caps_status = HidP_GetCaps(preparsed, &mut caps);
-        let _ = HidD_FreePreparsedData(preparsed);
-        if caps_status.0 < 0 {
-            return Err(failure("Could not inspect SC06 HID report capabilities"));
-        }
-        let report_len = caps.OutputReportByteLength as usize;
-        let Some(report) = output_report(command, report_len) else {
-            return Err(failure(
-                "SC06 output report is shorter than the known light command",
-            ));
-        };
-        let mut written = 0u32;
-        WriteFile(handle, Some(&report), Some(&mut written), None)?;
-        if written as usize != report_len {
-            return Err(failure("SC06 HID output report was only partially written"));
-        }
-        Ok(())
-    }
 }
 
 fn interface_chain(class: &windows::core::GUID, path: &str) -> Result<Option<Vec<String>>> {

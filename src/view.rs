@@ -10,30 +10,31 @@
 //! replaces back through the recycle channel to the capture thread's pool.
 //!
 //! Closing the window posts [`Event::Hide`]; the window is only destroyed on quit.
-//! Removal of the open camera (`WM_DEVICECHANGE`) posts [`Event::DeviceLost`] with the
-//! activation's epoch; arrival of a presenter posts [`Event::RetryTimer`] so a
-//! backoff ends as soon as the device is plugged back in.
+//! 摄像头到达或移除时，采集线程处理通知并刷新信号源列表。
 
 use crate::camera;
 use crate::canvas::{Canvas, Color, Rect};
 use crate::layout;
 use crate::live_texture::{AdapterId, CachedUpload, LiveTexture, Upload, UploadChoice};
 use crate::platform::DeviceCommand;
-use crate::render_canvas::{D2dCanvas, GdiCanvas};
+use crate::render_canvas::{D2dCanvas, GdiCanvas, TextFormats};
 use crate::resident::Msg;
-use crate::session::{Area, Instance, Point, Session, Source, Stroke, ViewTransform};
+use crate::session::{
+    Area, INK_TOLERANCE, Instance, Point, Session, Source, Stroke, ViewTransform, ink_taper_factor,
+    ink_taper_width,
+};
 use crate::state::Event;
 use crate::storage::{Pixels, Recovery, SavedPhoto, Store};
 use crate::touch::{Device, Region, Sample, Tool, Touches};
 use crate::ui::{Command, InfoDialog, Mode, Model};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Foundation::*;
@@ -46,17 +47,21 @@ use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Media::KernelStreaming::{
+    KSCATEGORY_CAPTURE, KSCATEGORY_VIDEO, KSCATEGORY_VIDEO_CAMERA,
+};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GMMP_USE_DISPLAY_POINTS, GetMouseMovePointsEx, MOUSEMOVEPOINT, ReleaseCapture, SetCapture,
     VK_ESCAPE,
 };
-use windows::Win32::UI::Input::Pointer::*;
+use windows::Win32::UI::Input::Pointer::{
+    POINTER_FLAG_CANCELED, POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{GUID, Interface, Result, w};
+use windows::core::{BOOL, GUID, Interface, Result, w};
 use windows_numerics::Matrix3x2;
 
 #[path = "view_scan.rs"]
@@ -68,10 +73,12 @@ pub const WM_APP_HIDE: u32 = WM_APP + 2;
 pub const WM_APP_FRAME: u32 = WM_APP + 3;
 pub const WM_APP_QUIT: u32 = WM_APP + 4;
 pub const WM_APP_DEVICE: u32 = WM_APP + 5;
+pub const WM_APP_RAISE: u32 = WM_APP + 10;
 const WM_APP_WORK: u32 = WM_APP + 6;
-const WM_APP_KEYS: u32 = WM_APP + 7;
+pub(crate) const WM_APP_KEYS: u32 = WM_APP + 7;
 /// The video player has a new picture or status.
 const WM_APP_VIDEO: u32 = WM_APP + 8;
+const VIDEO_RETRY_DELAY: Duration = Duration::from_secs(1);
 const UI_TIMER: usize = 1;
 const TOAST_TIMER: usize = 2;
 const PANEL_TIMER: usize = 3;
@@ -85,9 +92,6 @@ const PREDICT_AHEAD_MS: f64 = 12.0;
 const PREDICT_STALE: Duration = Duration::from_millis(12);
 const PREDICT_MAX: f32 = 12.0;
 const PREDICT_SLOWEST: f64 = 0.08;
-/// How far smoothed ink may stray from its true curve, in pixels; Direct2D
-/// flattens curves to the same tolerance.
-const INK_TOLERANCE: f32 = 0.25;
 /// 1920 像素宽屏上的橡皮大小（DIP）：原版 EraserSettings.DefaultEraserSize
 /// （48×72）的两倍，原版的用起来太小。随屏幕宽度变，不随 DPI 和缩放变；手掌
 /// 橡皮按它放大，所以也一并大了一倍。
@@ -99,9 +103,6 @@ const PALM_MM: (f32, f32) = (25.0, 35.0);
 /// and hold, no tap and barrel feedback, no flicks.
 const WM_TABLET_QUERYSYSTEMGESTURESTATUS: u32 = 0x02CC;
 const TABLET_GESTURES_OFF: isize = 0x1 | 0x8 | 0x10 | 0x1_0000 | 0x8_0000 | 0x10_0000;
-
-/// Interface class of Media Foundation video capture devices.
-const KSCATEGORY_VIDEO_CAMERA: GUID = GUID::from_u128(0xe5323777_f976_4f5b_9b55_b94699c46e44);
 
 /// One top-down BGRA frame.
 #[derive(Clone)]
@@ -115,6 +116,8 @@ pub struct LiveFrame {
     pub(crate) frame: Frame,
     recycler: Sender<Vec<u8>>,
     session: usize,
+    device: Arc<crate::device_control::LightState>,
+    read_at: Instant,
 }
 
 impl LiveFrame {
@@ -124,6 +127,7 @@ impl LiveFrame {
         height: u32,
         recycler: Sender<Vec<u8>>,
         session: usize,
+        device: Arc<crate::device_control::LightState>,
     ) -> Self {
         Self {
             frame: Frame {
@@ -133,6 +137,8 @@ impl LiveFrame {
             },
             recycler,
             session,
+            device,
+            read_at: Instant::now(),
         }
     }
 }
@@ -159,13 +165,20 @@ pub struct OpenCamera {
     pub light: Arc<crate::device_control::LightState>,
 }
 
+pub struct SignalSource {
+    pub id: usize,
+    pub name: String,
+    pub link: String,
+}
+
 #[derive(Default)]
 pub struct Shared {
     pub frame: Mutex<Option<LiveFrame>>,
     pub perf_logging: AtomicBool,
     pub link: Mutex<Option<OpenCamera>>,
     pub controls: Mutex<Option<Sender<(usize, DeviceCommand)>>>,
-    pub devices: Mutex<Vec<(String, String)>>,
+    pub devices: Mutex<Vec<SignalSource>>,
+    pub camera_keys: Mutex<Option<Arc<crate::device_keys::KeyReceiver>>>,
     pub formats: Mutex<Vec<(u32, u32)>>,
     pub status: Mutex<String>,
 }
@@ -236,10 +249,28 @@ enum Job {
     Export(u64, PathBuf, PathBuf),
     Send(u64, Vec<PathBuf>),
     CheckWhiteboard(u64),
-    /// A recovery snapshot, and whom to tell once it is written (a flush).
-    Snapshot(Box<SavedSession>, Option<Sender<()>>),
+    MaintainRegistry,
+    Quit,
+}
+enum RecoveryJob {
+    Snapshot(Box<SavedSession>, SnapshotReply),
     Finish,
     Quit,
+}
+enum SnapshotReply {
+    Notify { generation: u64, revision: u64 },
+    Flush(Sender<io::Result<()>>),
+}
+
+/// 在已经排队的快照之后写入，返回实际写盘结果。
+fn flush_snapshot(tx: &Sender<RecoveryJob>, saved: SavedSession, wait: Duration) -> io::Result<()> {
+    let (done, written) = channel();
+    tx.send(RecoveryJob::Snapshot(
+        Box::new(saved),
+        SnapshotReply::Flush(done),
+    ))
+    .map_err(|_| io::Error::other("recovery worker stopped"))?;
+    written.recv_timeout(wait).map_err(io::Error::other)?
 }
 #[derive(Clone, Copy)]
 enum PhotoOrigin {
@@ -266,7 +297,7 @@ impl Job {
         match self {
             Self::Load(..) | Self::Thumbnail(..) => Some(WorkClass::Load),
             Self::Save(_, PhotoOrigin::Scan(_), ..) => Some(WorkClass::Scan),
-            Self::Snapshot(_, Some(_)) | Self::Finish | Self::Quit => None,
+            Self::MaintainRegistry | Self::Quit => None,
             _ => Some(WorkClass::User),
         }
     }
@@ -278,6 +309,7 @@ enum WorkResult {
     Deleted(u64, u64, io::Result<bool>),
     Notice(u64, String),
     WhiteboardReady(u64, io::Result<()>),
+    SnapshotWritten(u64, u64, bool),
 }
 /// What to tell the user once an import has tried every chosen image. A
 /// single photo that went in says so itself, through the photo it adds.
@@ -301,6 +333,7 @@ fn import_notice(imported: usize, failed: &[(PathBuf, io::Error)]) -> Option<Str
 const SNAPSHOT_MIN: Duration = Duration::from_millis(500);
 /// The longest: what a crash can lose of a very large board.
 const SNAPSHOT_MAX: Duration = Duration::from_secs(10);
+const SHUTDOWN_SNAPSHOT_WAIT: Duration = Duration::from_secs(5);
 
 /// How long to wait after a recovery snapshot before the next, given what
 /// the last one cost to write. Each snapshot serializes the whole session,
@@ -308,6 +341,44 @@ const SNAPSHOT_MAX: Duration = Duration::from_secs(10);
 /// twentieth of the time, between 0.5 s and 10 s apart.
 fn snapshot_interval(cost: Duration) -> Duration {
     cost.saturating_mul(20).clamp(SNAPSHOT_MIN, SNAPSHOT_MAX)
+}
+
+struct SnapshotState {
+    revision: u64,
+    saved_revision: u64,
+    pending: Option<u64>,
+    last_attempt: Instant,
+}
+impl SnapshotState {
+    fn new() -> Self {
+        Self {
+            revision: 0,
+            saved_revision: 0,
+            pending: None,
+            last_attempt: Instant::now(),
+        }
+    }
+    fn changed(&mut self) {
+        self.revision += 1;
+    }
+    fn is_dirty(&self) -> bool {
+        self.revision != self.saved_revision
+    }
+    fn due(&self, interval: Duration) -> bool {
+        self.pending.is_none() && self.is_dirty() && self.last_attempt.elapsed() >= interval
+    }
+    fn queued(&mut self) {
+        self.last_attempt = Instant::now();
+        self.pending = Some(self.revision);
+    }
+    fn completed(&mut self, revision: u64, written: bool) {
+        if self.pending == Some(revision) {
+            self.pending = None;
+            if written {
+                self.saved_revision = revision;
+            }
+        }
+    }
 }
 
 fn frame_of(p: Pixels) -> Frame {
@@ -334,7 +405,10 @@ fn video_lengths(photos: &[SavedPhoto]) -> BTreeMap<u64, Duration> {
     photos
         .iter()
         .filter(|p| p.is_video())
-        .filter_map(|p| p.duration_ms.map(|ms| (p.id, Duration::from_millis(ms))))
+        .filter_map(|p| {
+            let ms = p.duration_ms.filter(|&ms| ms > 0)?;
+            Some((p.id, Duration::from_millis(ms)))
+        })
         .collect()
 }
 
@@ -347,11 +421,28 @@ fn video_failed(path: &std::path::Path) -> String {
     format!("文件 {name} 已损坏，导入失败")
 }
 
-/// Check that `source` plays, then keep a managed copy of it; the poster
-/// frame is what its page shows until it plays.
-fn import_video(store: &Store, source: &std::path::Path) -> io::Result<(SavedPhoto, Frame)> {
-    let (info, poster) = crate::video::probe(source)?;
-    let video = store.import_video(source, info.width, info.height, info.duration)?;
+/// 先探测视频和封面，再保存到相册，分别报告两步的错误。
+fn import_video(
+    store: &Store,
+    source: &std::path::Path,
+) -> std::result::Result<(SavedPhoto, Frame), String> {
+    let (info, poster) = crate::video::probe(source).map_err(|error| {
+        crate::diagnostic!("video probe {}: {error}", source.display());
+        if error.kind() == io::ErrorKind::Unsupported {
+            error.to_string()
+        } else {
+            video_failed(source)
+        }
+    })?;
+    let video = store
+        .import_video(source, info.width, info.height, info.duration)
+        .map_err(|e| {
+            let name = source
+                .file_name()
+                .unwrap_or(source.as_os_str())
+                .to_string_lossy();
+            format!("无法保存视频 {name}：{e}")
+        })?;
     Ok((video, frame_of(poster)))
 }
 
@@ -359,18 +450,64 @@ struct Worker {
     tx: Sender<Job>,
     rx: std::sync::mpsc::Receiver<WorkResult>,
     pending: Arc<[AtomicUsize; 3]>,
-    /// What the last recovery snapshot took to write, in microseconds.
+    closing: Arc<AtomicBool>,
+    recovery_tx: Sender<RecoveryJob>,
+    /// 上一次快照写入耗时（微秒）。
     snapshot_cost: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
+    recovery_thread: Option<JoinHandle<()>>,
 }
 impl Worker {
     fn spawn(store: Store, view: ViewHandle) -> Self {
         let (tx, rx) = channel::<Job>();
+        let (recovery_tx, recovery_rx) = channel();
         let (out, results) = channel();
         let pending = Arc::<[AtomicUsize; 3]>::default();
         let p = pending.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let closing = stop.clone();
         let snapshot_cost = Arc::new(AtomicU64::new(0));
         let cost = snapshot_cost.clone();
+        let recovery_store = store.clone();
+        let recovery_out = out.clone();
+        // 快照和会话结束标志走同一条队列，避开可能耗时的媒体处理。
+        let recovery_thread = thread::spawn(move || {
+            for job in recovery_rx {
+                match job {
+                    RecoveryJob::Snapshot(saved, reply) => {
+                        let started = Instant::now();
+                        let result = recovery_store.save_recovery(&saved);
+                        let took = started.elapsed().as_micros().min(u64::MAX as u128);
+                        cost.store(took as u64, Ordering::Relaxed);
+                        match reply {
+                            SnapshotReply::Notify {
+                                generation,
+                                revision,
+                            } => {
+                                if let Err(e) = &result {
+                                    crate::diagnostic!("recovery: {e}");
+                                }
+                                let _ = recovery_out.send(WorkResult::SnapshotWritten(
+                                    generation,
+                                    revision,
+                                    result.is_ok(),
+                                ));
+                                view.post(WM_APP_WORK);
+                            }
+                            SnapshotReply::Flush(done) => {
+                                let _ = done.send(result);
+                            }
+                        }
+                    }
+                    RecoveryJob::Finish => {
+                        if let Err(e) = recovery_store.finish_recovery() {
+                            crate::diagnostic!("finish recovery: {e}");
+                        }
+                    }
+                    RecoveryJob::Quit => break,
+                }
+            }
+        });
         let thread = thread::spawn(move || {
             // Videos are opened here to probe them (Media Foundation).
             let _mf = crate::mf::MfThread::init()
@@ -378,6 +515,12 @@ impl Worker {
                 .ok();
             for job in rx {
                 let class = job.work_class();
+                if closing.load(Ordering::Relaxed)
+                    && matches!(job, Job::Load(..) | Job::Thumbnail(..))
+                {
+                    p[WorkClass::Load as usize].fetch_sub(1, Ordering::Relaxed);
+                    continue;
+                }
                 let result = match job {
                     Job::Save(generation, origin, pixels, turns, mirror, send) => {
                         let photo = store
@@ -403,6 +546,9 @@ impl Worker {
                         let mut imported = 0;
                         let mut failed = vec![];
                         for source in &paths {
+                            if closing.load(Ordering::Relaxed) {
+                                break;
+                            }
                             if crate::video::is_audio(source) {
                                 continue;
                             }
@@ -415,11 +561,8 @@ impl Worker {
                                             Ok((video, Some(frame))),
                                         ));
                                     }
-                                    Err(_) => {
-                                        let _ = out.send(WorkResult::Notice(
-                                            generation,
-                                            video_failed(source),
-                                        ));
+                                    Err(text) => {
+                                        let _ = out.send(WorkResult::Notice(generation, text));
                                     }
                                 }
                                 view.post(WM_APP_WORK);
@@ -484,21 +627,9 @@ impl Worker {
                         generation,
                         crate::whiteboard::check_available(),
                     )),
-                    Job::Snapshot(saved, done) => {
-                        let started = Instant::now();
-                        if let Err(e) = store.save_recovery(&saved) {
-                            crate::diagnostic!("recovery: {e}");
-                        }
-                        let took = started.elapsed().as_micros().min(u64::MAX as u128);
-                        cost.store(took as u64, Ordering::Relaxed);
-                        if let Some(done) = done {
-                            let _ = done.send(());
-                        }
-                        None
-                    }
-                    Job::Finish => {
-                        if let Err(e) = store.finish_session() {
-                            crate::diagnostic!("finish: {e}");
+                    Job::MaintainRegistry => {
+                        if let Err(e) = store.maintain_registry() {
+                            crate::diagnostic!("photo retention: {e}");
                         }
                         None
                     }
@@ -517,8 +648,11 @@ impl Worker {
             tx,
             rx: results,
             pending,
+            closing: stop,
+            recovery_tx,
             snapshot_cost,
             thread: Some(thread),
+            recovery_thread: Some(recovery_thread),
         }
     }
     /// How long to wait after the last recovery snapshot before the next.
@@ -527,17 +661,27 @@ impl Worker {
             self.snapshot_cost.load(Ordering::Relaxed),
         ))
     }
-    /// Writes `saved` as the recovery snapshot after any already queued (so
-    /// an older one cannot overwrite it), waiting up to `wait` for it to be
-    /// on disk. Whether it was.
-    fn flush_snapshot(&self, saved: SavedSession, wait: Duration) -> bool {
-        let (done, written) = channel();
-        self.tx
-            .send(Job::Snapshot(Box::new(saved), Some(done)))
+    fn queue_snapshot(&self, saved: SavedSession, generation: u64, revision: u64) -> bool {
+        self.recovery_tx
+            .send(RecoveryJob::Snapshot(
+                Box::new(saved),
+                SnapshotReply::Notify {
+                    generation,
+                    revision,
+                },
+            ))
             .is_ok()
-            && written.recv_timeout(wait).is_ok()
+    }
+    fn finish_session(&self) {
+        if !self.closing.load(Ordering::Relaxed) {
+            let _ = self.recovery_tx.send(RecoveryJob::Finish);
+            let _ = self.tx.send(Job::MaintainRegistry);
+        }
     }
     fn submit(&self, job: Job) -> bool {
+        if self.closing.load(Ordering::Relaxed) {
+            return false;
+        }
         let Some(class) = job.work_class() else {
             return self.tx.send(job).is_ok();
         };
@@ -557,15 +701,15 @@ impl Worker {
         }
         true
     }
-    fn is_idle(&self) -> bool {
-        self.pending
-            .iter()
-            .all(|count| count.load(Ordering::Relaxed) == 0)
-    }
 }
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.closing.store(true, Ordering::Relaxed);
         let _ = self.tx.send(Job::Quit);
+        let _ = self.recovery_tx.send(RecoveryJob::Quit);
+        if let Some(t) = self.recovery_thread.take() {
+            let _ = t.join();
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -589,7 +733,6 @@ struct Ui {
     loading: BTreeSet<u64>,
     loading_thumbnails: BTreeSet<u64>,
     failed_images: BTreeSet<u64>,
-    camera_keys: Option<crate::device_keys::KeyReceiver>,
     generation: u64,
     initial_recovery: Option<Recovery<SavedSession>>,
     /// Contacts on the pictures: writing, erasing and gestures.
@@ -618,8 +761,7 @@ struct Ui {
     frame_at: Option<Instant>,
     /// How long the live picture takes from arrival to the screen.
     perf: crate::perf::Meter,
-    dirty: bool,
-    last_snapshot: Instant,
+    snapshot: SnapshotState,
     countdown: Option<(Instant, u8)>,
     /// When the visible window last started without any SC06 (NoCameraPromote timer).
     no_camera_since: Option<Instant>,
@@ -634,6 +776,7 @@ struct Ui {
     player: Option<(u64, crate::video::Player)>,
     /// Ends of the playing video already handled.
     player_ends: u32,
+    playback_retry: PlaybackRetry,
     /// Poster frames of a video whose page shows the player's pictures.
     posters: BTreeMap<u64, Frame>,
     /// Pictures whose pixels changed since the last render (video frames).
@@ -649,7 +792,42 @@ struct Ui {
     /// Numbers the scans, so that late answers of an old one are dropped.
     scan_ticket: u64,
 }
-thread_local! {static UI:RefCell<Option<Ui>>=const{RefCell::new(None)};}
+
+struct ModalRecovery {
+    saved: Option<SavedSession>,
+    tx: Sender<RecoveryJob>,
+    closing: Arc<AtomicBool>,
+}
+/// 每次进入视频页，首次失败允许自动重开一次。
+#[derive(Clone, Copy)]
+enum PlaybackRetry {
+    Available,
+    Scheduled { at: Instant, resume: bool },
+    Opening { resume: bool },
+    Used,
+}
+
+thread_local! {
+    static MODAL_RECOVERY: RefCell<Option<ModalRecovery>> = const { RefCell::new(None) };
+}
+fn session_ending() {
+    // 原生对话框在 Ui 仍被借用时处理关机消息，使用进入对话框前的版本。
+    if let Some(recovery) = MODAL_RECOVERY.with(|state| state.borrow_mut().take()) {
+        recovery.closing.store(true, Ordering::Relaxed);
+        if let Some(saved) = recovery.saved
+            && let Err(e) = flush_snapshot(&recovery.tx, saved, SHUTDOWN_SNAPSHOT_WAIT)
+        {
+            crate::diagnostic!("shutdown recovery: {e}");
+        }
+    } else {
+        with_ui(|ui| ui.session_ending());
+    }
+}
+thread_local! {
+    static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
+    static DEFERRED_LIFECYCLE: RefCell<VecDeque<(u32, WPARAM, LPARAM)>> =
+        const { RefCell::new(VecDeque::new()) };
+}
 struct ComApartment;
 impl Drop for ComApartment {
     fn drop(&mut self) {
@@ -674,9 +852,7 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
             return;
         }
     };
-    unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
+    crate::win_compat::enable_dpi_awareness();
     let hwnd = match unsafe { create_window() } {
         Ok(h) => h,
         Err(e) => {
@@ -703,9 +879,9 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
             None
         });
     let settings = store.settings();
-    let mut model = Model::new(crate::theme::Metrics::scaled(unsafe {
-        GetDpiForWindow(hwnd)
-    }));
+    let mut model = Model::new(crate::theme::Metrics::scaled(
+        crate::win_compat::window_dpi(hwnd),
+    ));
     model.storage_path = settings.photo_dir.display().to_string();
     model.retention_enabled = settings.retention_days.is_some();
     model.retention_days = settings.retention_days.unwrap_or(180).min(u16::MAX as u32) as u16;
@@ -733,7 +909,6 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
             loading: BTreeSet::new(),
             loading_thumbnails: BTreeSet::new(),
             failed_images: BTreeSet::new(),
-            camera_keys: None,
             camera_session: 0,
             generation: 1,
             initial_recovery: recovery,
@@ -749,8 +924,7 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
             upload: false,
             frame_at: None,
             perf: crate::perf::Meter::new("window"),
-            dirty: false,
-            last_snapshot: Instant::now(),
+            snapshot: SnapshotState::new(),
             countdown: None,
             no_camera_since: None,
             frozen: false,
@@ -759,6 +933,7 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
             focus_auto: true,
             player: None,
             player_ends: 0,
+            playback_retry: PlaybackRetry::Available,
             posters: BTreeMap::new(),
             fresh: BTreeSet::new(),
             media_refreshed: Instant::now(),
@@ -772,9 +947,18 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
     let _ = ready.send(Ok(hwnd.0 as isize));
     unsafe {
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+        'messages: while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            // 模态对话框退出且外层分发返回后，再按原顺序执行窗口操作。
+            while let Some((message, wp, lp)) =
+                DEFERRED_LIFECYCLE.with(|pending| pending.borrow_mut().pop_front())
+            {
+                window_message(hwnd, message, wp, lp);
+                if message == WM_APP_QUIT {
+                    break 'messages;
+                }
+            }
         }
         if let Ok(n) = notify {
             let _ = UnregisterDeviceNotification(n);
@@ -790,28 +974,38 @@ unsafe fn touch_setup(hwnd: HWND) {
     use windows::Win32::UI::Shell::PropertiesSystem::{
         IPropertyStore, SHGetPropertyStoreForWindow,
     };
+    type SetFeedback =
+        unsafe extern "system" fn(HWND, FEEDBACK_TYPE, u32, u32, *const core::ffi::c_void) -> BOOL;
+
     unsafe {
-        let off = windows::core::BOOL(0);
-        for kind in [
-            FEEDBACK_TOUCH_CONTACTVISUALIZATION,
-            FEEDBACK_PEN_BARRELVISUALIZATION,
-            FEEDBACK_PEN_TAP,
-            FEEDBACK_PEN_DOUBLETAP,
-            FEEDBACK_PEN_PRESSANDHOLD,
-            FEEDBACK_PEN_RIGHTTAP,
-            FEEDBACK_TOUCH_TAP,
-            FEEDBACK_TOUCH_DOUBLETAP,
-            FEEDBACK_TOUCH_PRESSANDHOLD,
-            FEEDBACK_TOUCH_RIGHTTAP,
-            FEEDBACK_GESTURE_PRESSANDTAP,
-        ] {
-            let _ = SetWindowFeedbackSetting(
-                hwnd,
-                kind,
-                0,
-                size_of::<windows::core::BOOL>() as u32,
-                Some((&off as *const windows::core::BOOL).cast()),
-            );
+        if let Some(proc) =
+            crate::win_compat::user32_proc(windows::core::s!("SetWindowFeedbackSetting"))
+        {
+            // 签名与 user32 的 SetWindowFeedbackSetting 一致，Win7 跳过此设置。
+            let set_feedback =
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, SetFeedback>(proc);
+            let off = BOOL(0);
+            for kind in [
+                FEEDBACK_TOUCH_CONTACTVISUALIZATION,
+                FEEDBACK_PEN_BARRELVISUALIZATION,
+                FEEDBACK_PEN_TAP,
+                FEEDBACK_PEN_DOUBLETAP,
+                FEEDBACK_PEN_PRESSANDHOLD,
+                FEEDBACK_PEN_RIGHTTAP,
+                FEEDBACK_TOUCH_TAP,
+                FEEDBACK_TOUCH_DOUBLETAP,
+                FEEDBACK_TOUCH_PRESSANDHOLD,
+                FEEDBACK_TOUCH_RIGHTTAP,
+                FEEDBACK_GESTURE_PRESSANDTAP,
+            ] {
+                let _ = set_feedback(
+                    hwnd,
+                    kind,
+                    0,
+                    size_of::<BOOL>() as u32,
+                    (&off as *const BOOL).cast(),
+                );
+            }
         }
         // PKEY_EdgeGesture_DisableTouchWhenFullscreen.
         if let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) {
@@ -954,20 +1148,73 @@ unsafe fn message(hwnd: HWND, text: &str) {
     }
 }
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if matches!(
+        msg,
+        WM_CLOSE | WM_APP_SHOW | WM_APP_RAISE | WM_APP_HIDE | WM_APP_QUIT
+    ) && DEFERRED_LIFECYCLE.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        if pending.is_empty() && UI.with(|ui| ui.try_borrow_mut().is_ok()) {
+            return false;
+        }
+        pending.push_back((msg, wp, lp));
+        true
+    }) {
+        return LRESULT(0);
+    }
+    unsafe { window_message(hwnd, msg, wp, lp) }
+}
+
+#[cfg(test)]
+#[test]
+fn modal_lifecycle_messages_preserve_order_and_session() {
+    let hwnd = HWND::default();
+    UI.with(|ui| {
+        let _dialog = ui.borrow_mut();
+        unsafe {
+            wndproc(hwnd, WM_APP_HIDE, WPARAM(0), LPARAM(0));
+            wndproc(hwnd, WM_APP_SHOW, WPARAM(42), LPARAM(0));
+        }
+    });
+    // 外层循环分发前，后来到达的消息也排在队尾。
+    unsafe {
+        wndproc(hwnd, WM_APP_RAISE, WPARAM(0), LPARAM(0));
+        wndproc(hwnd, WM_APP_QUIT, WPARAM(0), LPARAM(0));
+    }
+    let pending = DEFERRED_LIFECYCLE.with(|pending| {
+        pending
+            .borrow_mut()
+            .drain(..)
+            .map(|(msg, wp, _)| (msg, wp.0))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        pending,
+        [
+            (WM_APP_HIDE, 0),
+            (WM_APP_SHOW, 42),
+            (WM_APP_RAISE, 0),
+            (WM_APP_QUIT, 0),
+        ]
+    );
+}
+
+unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_CLOSE => {
                 with_ui(|ui| ui.send(Event::Hide));
                 LRESULT(0)
             }
-            WM_APP_SHOW => {
+            WM_APP_SHOW | WM_APP_RAISE => {
                 if IsIconic(hwnd).as_bool() {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
                 cover_monitor(hwnd);
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
-                with_ui(|ui| ui.show(hwnd, wp.0));
+                if msg == WM_APP_SHOW {
+                    with_ui(|ui| ui.show(hwnd, wp.0));
+                }
                 LRESULT(0)
             }
             WM_APP_HIDE => {
@@ -981,6 +1228,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_APP_DEVICE => {
                 with_ui(|ui| {
+                    ui.scan_check_device(hwnd);
                     ui.device_status();
                     ui.invalidate(hwnd);
                 });
@@ -1017,7 +1265,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_ENDSESSION => {
                 if wp.0 != 0 {
-                    with_ui(|ui| ui.session_ending());
+                    session_ending();
                 }
                 LRESULT(0)
             }
@@ -1071,9 +1319,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE => {
-                // Windows synthesizes mouse messages for touch; WM_POINTER owns those contacts.
-                let touch = (GetMessageExtraInfo().0 as usize & 0xffffff00) == 0xff515700;
-                if !touch {
+                // Win7 通过系统合成的鼠标消息接收触控和笔输入。
+                // 能读取 WM_POINTER 时才过滤同一接触点合成的鼠标消息。
+                let from_pointer = (GetMessageExtraInfo().0 as usize & 0xffffff00) == 0xff515700;
+                if !(from_pointer && PointerApi::get().is_some()) {
                     let p = Point {
                         x: lp.0 as i16 as f32,
                         y: (lp.0 >> 16) as i16 as f32,
@@ -1106,9 +1355,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
+                let Some(api) = PointerApi::get() else {
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                };
                 let id = (wp.0 & 0xffff) as u32;
                 if let Some((device, samples, flags)) =
-                    pointer_samples(hwnd, id, msg == WM_POINTERUPDATE)
+                    pointer_samples(api, hwnd, id, msg == WM_POINTERUPDATE)
                 {
                     let canceled = flags.0 & POINTER_FLAG_CANCELED.0 != 0;
                     let last = *samples.last().expect("at least the current sample");
@@ -1164,11 +1416,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 };
                 let _ = ScreenToClient(hwnd, &mut at);
                 with_ui(|ui| {
-                    if ui.model.info_dialog_open() {
+                    if ui.model.info_dialog_open()
+                        || ui.model.scan_dialog_open()
+                        || ui.scan.is_some()
+                        || ui.countdown.is_some()
+                    {
+                        return;
+                    }
+                    let delta = (wp.0 >> 16) as i16 as i32;
+                    if ui.model.scroll_form_at(at.x as f32, at.y as f32, delta) {
+                        ui.invalidate(hwnd);
                         return;
                     }
                     if ui.model.over_sidebar(at.x as f32, at.y as f32) {
-                        if ui.model.scroll((wp.0 >> 16) as i16 as i32) {
+                        if ui.model.scroll(delta) {
                             ui.ensure_images();
                         }
                     } else {
@@ -1177,17 +1438,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             x: at.x as f32,
                             y: at.y as f32,
                         };
-                        let factor = if (wp.0 >> 16) as i16 > 0 {
-                            1.14
-                        } else {
-                            1.0 / 1.14
-                        };
+                        let factor = if delta > 0 { 1.14 } else { 1.0 / 1.14 };
                         if let Some((id, _, rect)) = ui.picture_at(at)
                             && let Some(i) = ui.session.instance_mut(id)
                         {
                             crate::touch::zoom_about(&mut i.transform, rect, at, at, factor);
                         }
-                        ui.dirty = true;
+                        ui.snapshot.changed();
                     }
                     ui.invalidate(hwnd);
                 });
@@ -1307,14 +1564,14 @@ impl Ui {
                 saved.activity.format("%H:%M:%S")
             );
             let prompt: Vec<u16> = prompt.encode_utf16().chain(Some(0)).collect();
-            let response = unsafe {
+            let response = self.native_dialog(|| unsafe {
                 MessageBoxW(
                     Some(hwnd),
                     windows::core::PCWSTR(prompt.as_ptr()),
                     w!("恢复上次会话"),
                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
                 )
-            };
+            });
             if response == IDYES {
                 self.session = saved.payload.session;
                 let mut missing = 0;
@@ -1331,13 +1588,13 @@ impl Ui {
                 }
                 self.ensure_images();
             } else {
-                let _ = self.worker.tx.send(Job::Finish);
+                self.worker.finish_session();
             }
         }
         self.no_camera_since = None;
         self.sync_model();
         self.device_status();
-        self.dirty = true;
+        self.snapshot.changed();
         unsafe {
             SetTimer(Some(hwnd), UI_TIMER, 100, None);
         }
@@ -1349,18 +1606,31 @@ impl Ui {
             photos: self.photos.clone(),
         }
     }
-    /// Windows is ending the session (sign-out, shutdown) and will end the
-    /// process once this returns: the latest changes, which the snapshot
-    /// pacing may not have written yet, are saved for recovery first.
+    fn native_dialog<T>(&self, open: impl FnOnce() -> T) -> T {
+        let recovery = ModalRecovery {
+            saved: self.snapshot.is_dirty().then(|| self.saved_session()),
+            tx: self.worker.recovery_tx.clone(),
+            closing: self.worker.closing.clone(),
+        };
+        MODAL_RECOVERY.with(|state| *state.borrow_mut() = Some(recovery));
+        let result = open();
+        MODAL_RECOVERY.with(|state| state.borrow_mut().take());
+        result
+    }
+    /// 关机或注销时，直接等最新版本落盘，即使它仍在普通快照队列中。
     fn session_ending(&mut self) {
-        if self.visible && self.dirty {
-            if self
-                .worker
-                .flush_snapshot(self.saved_session(), Duration::from_secs(5))
-            {
-                self.dirty = false;
-            } else {
-                crate::diagnostic!("recovery: the last snapshot was not written in time");
+        let already_ending = self.worker.closing.swap(true, Ordering::Relaxed);
+        if !already_ending && self.visible && self.snapshot.is_dirty() {
+            match flush_snapshot(
+                &self.worker.recovery_tx,
+                self.saved_session(),
+                SHUTDOWN_SNAPSHOT_WAIT,
+            ) {
+                Ok(()) => {
+                    self.snapshot.saved_revision = self.snapshot.revision;
+                    self.snapshot.pending = None;
+                }
+                Err(e) => crate::diagnostic!("shutdown recovery: {e}"),
             }
         }
     }
@@ -1396,8 +1666,8 @@ impl Ui {
         self.sync_model();
         // 窗口空闲时释放 GPU 缓冲和交换链。
         self.renderer = Renderer::Gdi { retry_at: None };
-        self.dirty = false;
-        let _ = self.worker.tx.send(Job::Finish);
+        self.snapshot = SnapshotState::new();
+        self.worker.finish_session();
         unsafe {
             let _ = KillTimer(Some(hwnd), UI_TIMER);
             let _ = KillTimer(Some(hwnd), TOAST_TIMER);
@@ -1448,6 +1718,7 @@ impl Ui {
         self.model.storage_path = settings.photo_dir.display().to_string();
         self.model.clamp_sidebar_scroll();
         self.sync_media();
+        self.sync_touch_regions();
     }
     /// The video page shown, outside comparisons (whose cells show posters).
     fn video_page(&self) -> Option<&SavedPhoto> {
@@ -1462,9 +1733,7 @@ impl Ui {
     /// Open a player when a video page is shown and stop it when the page is
     /// left (Video.Unloaded): coming back starts from the beginning.
     fn sync_media(&mut self) {
-        let page = self
-            .video_page()
-            .map(|p| (p.id, p.path.clone(), p.duration_ms));
+        let page = self.video_page().map(|p| (p.id, p.path.clone()));
         let playing = self.player.as_ref().map(|(id, _)| *id);
         if playing == page.as_ref().map(|p| p.0) && (page.is_none() || self.model.media.is_some()) {
             return;
@@ -1474,18 +1743,32 @@ impl Ui {
         }
         self.model.media = None;
         self.media_pointer = None;
-        if let Some((id, path, duration_ms)) = page {
+        self.playback_retry = PlaybackRetry::Available;
+        if let Some((id, path)) = page {
             let volume = 0.5;
-            let handle = self.handle;
-            let player =
-                crate::video::Player::open(path, volume, move || handle.post(WM_APP_VIDEO));
-            self.player = Some((id, player));
-            self.player_ends = 0;
-            let duration = duration_ms.unwrap_or(0) as f64 / 1000.0;
-            self.model.media = Some(crate::ui::MediaBar::new(duration, volume));
-            self.media_refreshed = Instant::now();
+            self.open_player(id, path, volume);
+            self.model.media = Some(crate::ui::MediaBar::new(0.0, volume));
             self.place_play_button();
         }
+    }
+    fn open_player(&mut self, id: u64, path: PathBuf, volume: f64) {
+        let handle = self.handle;
+        let player = crate::video::Player::open(path, volume, move || handle.post(WM_APP_VIDEO));
+        self.player = Some((id, player));
+        self.player_ends = 0;
+        self.media_refreshed = Instant::now();
+    }
+    fn retry_player(&mut self, resume: bool) {
+        let Some((id, path)) = self.video_page().map(|p| (p.id, p.path.clone())) else {
+            return;
+        };
+        let Some(media) = &mut self.model.media else {
+            return;
+        };
+        media.retrying();
+        let volume = media.volume;
+        self.playback_retry = PlaybackRetry::Opening { resume };
+        self.open_player(id, path, volume);
     }
     /// Put the poster frame back on a video's page.
     fn show_poster(&mut self, id: u64) {
@@ -1513,38 +1796,49 @@ impl Ui {
         let id = *id;
         let status = player.status();
         let frame = player.take_frame();
-        if status.failed.is_some() {
-            // MediaFailed: say so and remove the page.
-            let text = self
-                .photos
-                .iter()
-                .find(|p| p.id == id)
-                .map(|p| video_failed(&p.path))
-                .unwrap_or_default();
-            crate::diagnostic!("video {id}: {:?}", status.failed);
-            self.player = None;
-            self.model.media = None;
-            self.show_poster(id);
-            if self.worker.submit(Job::Delete(self.generation, id)) {
-                self.toast(hwnd, text);
-            } else {
-                self.toast(hwnd, format!("{text}，暂时无法从相册移除"));
-            }
-            return;
-        }
         let Some(media) = &mut self.model.media else {
             return;
         };
-        if status.duration > 0.0 {
+        if let Some(error) = status.failed {
+            if !media.is_failed() {
+                crate::diagnostic!("video {id}: {error}");
+                if matches!(self.playback_retry, PlaybackRetry::Available) {
+                    self.playback_retry = PlaybackRetry::Scheduled {
+                        at: Instant::now() + VIDEO_RETRY_DELAY,
+                        resume: media.state == crate::ui::PlayState::Play,
+                    };
+                } else {
+                    self.playback_retry = PlaybackRetry::Used;
+                }
+                media.failed();
+                self.show_poster(id);
+                self.invalidate(hwnd);
+            }
+            return;
+        }
+        let mut changed = false;
+        if status.ready && media.duration != status.duration {
             media.duration = status.duration;
+            changed = true;
+        }
+        if status.ready
+            && let PlaybackRetry::Opening { resume } = self.playback_retry
+        {
+            self.playback_retry = PlaybackRetry::Used;
+            media.recovered(resume);
+            if resume {
+                player.play();
+            }
+            changed = true;
         }
         if status.ends != self.player_ends {
             // MediaEnded: stopped at the start, the poster and the button back.
             self.player_ends = status.ends;
             media.ended();
             self.show_poster(id);
+            changed = true;
         } else if let Some(frame) = frame
-            && media.state != crate::ui::PlayState::Stop
+            && media.shows_frame()
         {
             if !self.posters.contains_key(&id)
                 && let Some(poster) = self.images.remove(&id)
@@ -1553,32 +1847,44 @@ impl Ui {
             }
             self.images.insert(id, frame_of(frame));
             self.fresh.insert(id);
+            changed = true;
         }
-        self.invalidate(hwnd);
+        if changed {
+            self.invalidate(hwnd);
+        }
     }
     /// Carry out what the video controls ask for.
     fn media_actions(&mut self, actions: Vec<crate::ui::MediaAction>) {
         use crate::ui::MediaAction as A;
-        let Some((_, player)) = &self.player else {
-            return;
-        };
-        for a in actions {
-            match a {
+        for action in actions {
+            let Some((_, player)) = &self.player else {
+                return;
+            };
+            match action {
                 A::Play => player.play(),
                 A::Pause => player.pause(),
                 A::Seek(s) => player.seek(s),
                 A::Volume(v) => player.set_volume(v),
+                A::Retry => self.retry_player(true),
             }
         }
         self.media_refreshed = Instant::now();
     }
     /// The bar's time and progress (once a second) and its automatic hide.
     fn media_tick(&mut self, hwnd: HWND) {
+        // 即使通知消息未能投递，定时器也会处理播放结束或失败。
+        self.video_ready(hwnd);
+        if let PlaybackRetry::Scheduled { at, resume } = self.playback_retry
+            && Instant::now() >= at
+        {
+            self.retry_player(resume);
+            self.invalidate(hwnd);
+        }
         let (Some((_, player)), Some(media)) = (&self.player, &mut self.model.media) else {
             return;
         };
         let mut changed = media.tick(Instant::now());
-        if media.state != crate::ui::PlayState::Stop
+        if media.shows_frame()
             && !media.dragging()
             && self.media_refreshed.elapsed() >= crate::ui::refresh_interval(media.duration)
         {
@@ -1599,7 +1905,7 @@ impl Ui {
             self.model.connection_status = status;
         }
         let devices = self.shared.devices.lock().unwrap();
-        self.model.cameras = devices.iter().map(|(n, _)| n.clone()).collect();
+        self.model.cameras = devices.iter().map(|d| (d.id, d.name.clone())).collect();
         self.model.clamp_sidebar_scroll();
         if !self.model.cameras.is_empty() {
             self.no_camera_since = None;
@@ -1610,28 +1916,12 @@ impl Ui {
         let presenter = active
             .as_ref()
             .filter(|active| camera::presenter_model(&active.path).is_some());
-        match (&self.camera_keys, presenter) {
-            (Some(keys), active) => {
-                keys.select(active.map(|active| (active.path.as_str(), active.light.clone())));
-            }
-            (None, Some(active)) => {
-                let target = self.handle;
-                match crate::device_keys::KeyReceiver::open_with_notify(
-                    &active.path,
-                    active.light.clone(),
-                    move || target.post(WM_APP_KEYS),
-                ) {
-                    Ok(keys) => self.camera_keys = Some(keys),
-                    Err(e) => crate::diagnostic!("could not start physical-key worker: {e}"),
-                }
-            }
-            (None, None) => {}
-        }
         self.model.camera_is_seewo = presenter.is_some();
         self.model.current_camera = active.as_ref().and_then(|active| {
             devices
                 .iter()
-                .position(|(_, l)| camera::same_link(l, &active.path))
+                .find(|d| camera::same_link(&d.link, &active.path))
+                .map(|d| d.id)
         });
         self.model.resolutions = self.shared.formats.lock().unwrap().clone();
         if active.is_none() {
@@ -1645,7 +1935,7 @@ impl Ui {
     fn physical_keys(&mut self, hwnd: HWND) {
         use crate::device_keys::DeviceKey;
         let mut keys = Vec::new();
-        if let Some(receiver) = &self.camera_keys {
+        if let Some(receiver) = self.shared.camera_keys.lock().unwrap().as_ref() {
             let active = self.shared.link.lock().unwrap();
             while let Ok((light, key)) = receiver.try_recv_with_light() {
                 if active
@@ -1707,6 +1997,10 @@ impl Ui {
             return;
         }
         self.current = Some(frame);
+        if self.scan.as_ref().is_some_and(|s| s.shown.is_some()) {
+            // 定格时仍保留最新直播帧，恢复直播时再上传。
+            return;
+        }
         self.perf
             .set_enabled(self.shared.perf_logging.load(Ordering::Relaxed));
         self.perf.count("frame taken");
@@ -1725,6 +2019,12 @@ impl Ui {
     fn work_results(&mut self, hwnd: HWND) {
         let mut received = false;
         while let Ok(r) = self.worker.rx.try_recv() {
+            if let WorkResult::SnapshotWritten(generation, revision, written) = r {
+                if generation == self.generation {
+                    self.snapshot.completed(revision, written);
+                }
+                continue;
+            }
             received = true;
             match r {
                 WorkResult::Photo(generation, origin, result)
@@ -1750,7 +2050,7 @@ impl Ui {
                             }
                             self.animate(hwnd);
                             self.ensure_images();
-                            self.dirty = true;
+                            self.snapshot.changed();
                             if !video {
                                 self.toast(hwnd, "照片已保存");
                             }
@@ -1772,11 +2072,7 @@ impl Ui {
                             // A video already playing keeps its picture; the
                             // poster waits for it to stop.
                             let playing = self.player.as_ref().is_some_and(|(p, _)| *p == id)
-                                && self
-                                    .model
-                                    .media
-                                    .as_ref()
-                                    .is_some_and(|m| m.state != crate::ui::PlayState::Stop)
+                                && self.model.media.as_ref().is_some_and(|m| m.shows_frame())
                                 && self.images.contains_key(&id);
                             if playing {
                                 self.posters.insert(id, frame);
@@ -1789,7 +2085,7 @@ impl Ui {
                             self.loading.remove(&id);
                             self.failed_images.insert(id);
                             let text = match self.photos.iter().find(|p| p.id == id) {
-                                Some(p) if p.is_video() => video_failed(&p.path),
+                                Some(p) if p.is_video() => format!("无法读取视频封面：{e}"),
                                 _ => format!("照片无法读取：{e}"),
                             };
                             self.toast(hwnd, text);
@@ -1816,7 +2112,7 @@ impl Ui {
                             self.failed_images.remove(&id);
                             self.session.forget_photo(id);
                             self.sync_model();
-                            self.dirty = true;
+                            self.snapshot.changed();
                         }
                         Err(e) => self.toast(hwnd, format!("删除失败：{e}")),
                     }
@@ -1956,17 +2252,16 @@ impl Ui {
             }
             self.invalidate(hwnd);
         }
-        // A snapshot only while active and changed, at most every 0.5 s and
-        // less often the longer the last one took to write.
-        if self.dirty
-            && self.last_snapshot.elapsed() >= self.worker.snapshot_interval()
-            && self.worker.is_idle()
-            && self
-                .worker
-                .submit(Job::Snapshot(Box::new(self.saved_session()), None))
+        // 同时只排一个定时快照。失败仍保留待写版本，按原间隔重试。
+        if !self.worker.closing.load(Ordering::Relaxed)
+            && self.snapshot.due(self.worker.snapshot_interval())
+            && self.worker.queue_snapshot(
+                self.saved_session(),
+                self.generation,
+                self.snapshot.revision,
+            )
         {
-            self.dirty = false;
-            self.last_snapshot = Instant::now();
+            self.snapshot.queued();
         }
     }
     /// Run the 16 ms animation timer while the sidebar moves, a thumbnail flashes
@@ -2036,6 +2331,9 @@ impl Ui {
     }
     fn command(&mut self, hwnd: HWND, cmd: Command) {
         use Command::*;
+        if self.countdown.is_some() {
+            return;
+        }
         match cmd {
             Minimize => unsafe {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
@@ -2051,6 +2349,9 @@ impl Ui {
             TakePhoto => self.capture(hwnd, false),
             Countdown(seconds) => {
                 if self.current.is_some() && self.session.current().source == Source::Live {
+                    self.touches.cancel(&mut self.session);
+                    self.drag = None;
+                    self.dragging = None;
                     self.countdown = Some((Instant::now(), seconds));
                 }
             }
@@ -2058,11 +2359,13 @@ impl Ui {
                 self.session.current_mut().undo();
             }
             Clear => {
-                self.session.current_mut().clear();
+                let picture = self.session.current().id;
+                self.touches.clear_ink(&mut self.session, picture);
                 self.model.mode = crate::ui::Mode::Pen;
             }
             ClearInk => {
-                self.session.current_mut().clear();
+                let picture = self.session.current().id;
+                self.touches.clear_ink(&mut self.session, picture);
                 self.toast(hwnd, "长按清屏，单击撤销");
             }
             RotateLeft => {
@@ -2119,7 +2422,7 @@ impl Ui {
                 self.session.exit_fullscreen();
             }
             Import => {
-                let paths = crate::dialogs::open_imports(hwnd);
+                let paths = self.native_dialog(|| crate::dialogs::open_imports(hwnd));
                 if !paths.is_empty() && !self.worker.submit(Job::Import(self.generation, paths)) {
                     self.toast(hwnd, "暂时无法导入，请稍后重试");
                 }
@@ -2131,14 +2434,14 @@ impl Ui {
                 } else {
                     (w!("删除这张照片文件？"), w!("删除照片"))
                 };
-                let answer = unsafe {
+                let answer = self.native_dialog(|| unsafe {
                     MessageBoxW(
                         Some(hwnd),
                         text,
                         title,
                         MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
                     )
-                };
+                });
                 if answer == IDYES && !self.worker.submit(Job::Delete(self.generation, id)) {
                     self.toast(hwnd, "暂时无法删除，请稍后重试");
                 }
@@ -2147,7 +2450,7 @@ impl Ui {
                 if let Some(id) = self.model.selected_photo
                     && let Some(p) = self.photos.iter().find(|p| p.id == id)
                 {
-                    match crate::dialogs::save_copy(hwnd, &p.path) {
+                    match self.native_dialog(|| crate::dialogs::save_copy(hwnd, &p.path)) {
                         Ok(Some(to)) => {
                             if !self
                                 .worker
@@ -2185,7 +2488,8 @@ impl Ui {
                         .iter()
                         .find(|p| p.id == id)
                         .map(|p| Job::Send(self.generation, vec![p.path.clone()])),
-                    None => Some(Job::CheckWhiteboard(self.generation)),
+                    None if self.model.is_live => Some(Job::CheckWhiteboard(self.generation)),
+                    None => None,
                 };
                 if let Some(job) = job
                     && !self.worker.submit(job)
@@ -2193,14 +2497,15 @@ impl Ui {
                     self.toast(hwnd, "暂时无法发送到希沃白板，请稍后重试");
                 }
             }
-            SelectCamera(i) => {
+            SelectCamera(id) => {
                 let link = self
                     .shared
                     .devices
                     .lock()
                     .unwrap()
-                    .get(i)
-                    .map(|(_, l)| l.clone());
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| d.link.clone());
                 let open = self.shared.link.lock().unwrap().clone();
                 let same =
                     matches!((&link, &open), (Some(l), Some(o)) if camera::same_link(l, &o.path));
@@ -2219,7 +2524,7 @@ impl Ui {
                     }
                     self.frozen = false;
                     self.picture_reset();
-                    self.control(DeviceCommand::SelectCamera(link));
+                    self.control(DeviceCommand::SelectCamera(id));
                 }
                 if !self.session.comparison_active {
                     self.session.set_source(Source::Live);
@@ -2311,9 +2616,9 @@ impl Ui {
                 }
             }
             ChangePhotoFolder => {
-                if let Some(path) =
+                if let Some(path) = self.native_dialog(|| {
                     crate::dialogs::choose_folder(hwnd, &self.store.settings().photo_dir)
-                {
+                }) {
                     let mut s = self.store.settings();
                     s.photo_dir = path;
                     if let Err(e) = self.store.save_settings(s) {
@@ -2348,7 +2653,7 @@ impl Ui {
             PenColor(_) | PenWidth(_) | Menu | Mode(_) | OpenCountdown | Adjust | Settings
             | AppSettings | TogglePanel | Custom(_) | OpenScan => {}
         }
-        self.dirty = true;
+        self.snapshot.changed();
         self.sync_model();
         self.ensure_images();
         self.invalidate(hwnd);
@@ -2404,6 +2709,31 @@ impl Ui {
         size.filter(|&(w, h)| w > 0 && h > 0)
             .map(|(w, h)| (w as f32, h as f32))
     }
+
+    /// 画面移位、变形或隐藏后，不再用之前的坐标解释已按下的触点。
+    fn sync_touch_regions(&mut self) {
+        if self.touches.is_empty() {
+            return;
+        }
+        let regions: Vec<Region> = self
+            .regions()
+            .into_iter()
+            .filter_map(|(i, rect)| {
+                Some(Region {
+                    id: i.id,
+                    rect,
+                    image: self.dimensions(i.source)?,
+                })
+            })
+            .collect();
+        if self
+            .touches
+            .settle_changed_regions(&mut self.session, &regions)
+        {
+            self.snapshot.changed();
+        }
+    }
+
     fn touch_settings(&self) -> crate::touch::Settings {
         crate::touch::Settings {
             tool: match self.model.mode {
@@ -2464,8 +2794,13 @@ impl Ui {
         let Some((picture, source, rect)) = self.picture_at(p) else {
             return;
         };
-        if self.session.comparison_active {
-            self.session.select_cell(picture);
+        if self.session.comparison_active
+            && self.session.active_cell_id() != Some(picture)
+            && self.session.select_cell(picture)
+        {
+            self.snapshot.changed();
+            self.sync_model();
+            self.ensure_images();
         }
         // In the move mode a press on a video shows or hides its controls.
         if self.model.mode == Mode::Move
@@ -2484,6 +2819,7 @@ impl Ui {
             rect,
             image,
         };
+        self.sync_touch_regions();
         let settings = self.touch_settings();
         self.touches
             .down(&mut self.session, &settings, region, id, device, s);
@@ -2525,6 +2861,7 @@ impl Ui {
             }
             return;
         }
+        self.sync_touch_regions();
         let settings = self.touch_settings();
         self.touches.moved(&mut self.session, &settings, id, s);
         self.invalidate(hwnd);
@@ -2558,12 +2895,18 @@ impl Ui {
                 let _ = self.session.apply_drop(cell, area);
             }
         } else if self.touches.contains(id) {
-            self.touches.up(&mut self.session, id, canceled);
+            if canceled {
+                self.touches.forget(&mut self.session, id);
+            } else {
+                self.sync_touch_regions();
+                let settings = self.touch_settings();
+                self.touches.finish(&mut self.session, &settings, id, s);
+            }
         } else {
             return;
         }
         self.animate(hwnd);
-        self.dirty = true;
+        self.snapshot.changed();
         self.sync_model();
         self.ensure_images();
         self.invalidate(hwnd);
@@ -2590,8 +2933,10 @@ impl Ui {
     }
     fn resize(&mut self, hwnd: HWND) {
         let (w, h) = client_size(hwnd);
-        self.model.metrics = crate::theme::Metrics::for_window(unsafe { GetDpiForWindow(hwnd) }, w);
+        self.model.metrics =
+            crate::theme::Metrics::for_window(crate::win_compat::window_dpi(hwnd), w);
         self.model.resize(w as f32, h as f32);
+        self.sync_touch_regions();
         (self.screen_width, self.palm) = screen_px(hwnd);
         self.refresh_hz = refresh_hz(hwnd);
         self.ensure_images();
@@ -2610,6 +2955,7 @@ impl Ui {
         if !self.visible {
             return;
         }
+        self.sync_touch_regions();
         let dip = self.model.metrics.radius / crate::theme::Metrics::BASE.radius;
         let tips = self.touches.tips(
             PREDICT_AHEAD_MS,
@@ -2711,6 +3057,7 @@ impl Ui {
             }
         }
         // GDI draws the pictures straight from their pixels.
+        self.sync_touch_regions();
         self.frame_at = None;
         self.fresh.clear();
         let (w, h) = client_size(hwnd);
@@ -2727,6 +3074,22 @@ impl Ui {
                 brush,
             );
             let _ = DeleteObject(brush.into());
+        }
+        if let Some(countdown) = self.countdown {
+            let preview = countdown_preview(&self.session);
+            let rect = self.model.video_rect();
+            unsafe {
+                gdi_region(
+                    hdc,
+                    self.live_frame(),
+                    preview.current(),
+                    rect,
+                    &self.model,
+                    false,
+                );
+            }
+            draw_countdown(&mut GdiCanvas(hdc), rect, countdown);
+            return;
         }
         let inkless = self.inkless();
         for (i, r) in self.regions() {
@@ -2781,19 +3144,27 @@ impl Ui {
     }
     fn device_change(&mut self, event: u32, name: &str, class: GUID) {
         let open = self.shared.link.lock().unwrap().clone();
-        match (event, open) {
-            (DBT_DEVICEREMOVECOMPLETE, Some(active))
-                if layout::device_instance(name) == layout::device_instance(&active.path) =>
-            {
-                self.current = None;
-                self.frozen = false;
-                self.send(Event::DeviceLost(active.epoch));
-            }
-            // Any camera: a Seewo opens by itself, others join the camera list.
-            (DBT_DEVICEARRIVAL, None) if class == KSCATEGORY_VIDEO_CAMERA => {
-                self.send(Event::RetryTimer)
-            }
-            _ => {}
+        let removed = event == DBT_DEVICEREMOVECOMPLETE;
+        let active_removed = removed
+            && open.as_ref().is_some_and(|active| {
+                layout::device_instance(name) == layout::device_instance(&active.path)
+            });
+        if active_removed {
+            self.exit_scan(HWND(self.handle.0 as *mut _));
+            self.current = None;
+            self.frozen = false;
+        }
+        if (active_removed
+            || matches!(
+                class,
+                KSCATEGORY_VIDEO_CAMERA | KSCATEGORY_VIDEO | KSCATEGORY_CAPTURE
+            ))
+            && let Some(tx) = self.shared.controls.lock().unwrap().as_ref()
+        {
+            let _ = tx.send((
+                0,
+                DeviceCommand::RefreshDevices(removed.then(|| name.to_owned())),
+            ));
         }
     }
 }
@@ -2856,7 +3227,7 @@ struct D2d {
     thumbnails: HashMap<u64, AssetBitmap>,
     max_bitmap_size: u32,
     write: IDWriteFactory,
-    formats: HashMap<u32, IDWriteTextFormat>,
+    formats: TextFormats,
     /// Signalled when the swap chain can take a frame without queueing it behind
     /// others; waiting on it keeps ink one frame behind the pointer at most.
     waitable: Option<HANDLE>,
@@ -3160,6 +3531,9 @@ impl D2d {
         {
             self.clear_live();
         }
+        if !upload && self.bitmap.is_some() {
+            return Ok(());
+        }
         let mut save_choice = false;
         loop {
             let way = self.upload_choice.next();
@@ -3260,6 +3634,8 @@ impl D2d {
             }
             self.wait_ready();
             let vr = model.video_rect();
+            let preview = countdown.map(|_| countdown_preview(session));
+            let session = preview.as_ref().unwrap_or(session);
             let cells = regions(session, vr);
             let texture = |source| match source {
                 Source::Live => self.bitmap.as_ref().map(|(bmp, w, h)| (bmp, *w, *h)),
@@ -3274,7 +3650,7 @@ impl D2d {
                 formats: &mut self.formats,
             };
             for (i, r) in &cells {
-                if inkless == Some(i.id) {
+                if countdown.is_some() || inkless == Some(i.id) {
                     continue;
                 }
                 if let Some((_, w, h)) = texture(i.source) {
@@ -3322,7 +3698,7 @@ impl D2d {
                         None,
                     );
                     self.ctx.SetTransform(&identity());
-                    if inkless != Some(i.id) {
+                    if countdown.is_none() && inkless != Some(i.id) {
                         self.ink.draw(&self.ctx, i.id);
                         let mut c = D2dCanvas {
                             ctx: &self.ctx,
@@ -3358,6 +3734,12 @@ impl D2d {
                 write: &self.write,
                 formats: &mut self.formats,
             };
+            if let Some(countdown) = countdown {
+                draw_countdown(&mut canvas, vr, countdown);
+                self.ctx.EndDraw(None, None)?;
+                self.ready = false;
+                return self.swap.Present(1, DXGI_PRESENT(0)).ok();
+            }
             if let Some(outline) = outline {
                 let dip = model.metrics.radius / crate::theme::Metrics::BASE.radius;
                 scan::draw_scan_outline(&mut canvas, outline, dip);
@@ -3764,7 +4146,7 @@ impl<'a> InkView<'a> {
 }
 
 fn taper_ink_start(ink: &mut Vec<(f32, f32, f32)>, width: f32, start_distance: f32) {
-    let taper = width.max(INK_TOLERANCE);
+    let taper = ink_taper_width(width, INK_TOLERANCE);
     if start_distance >= taper {
         return;
     }
@@ -3800,7 +4182,7 @@ fn taper_ink_start(ink: &mut Vec<(f32, f32, f32)>, width: f32, start_distance: f
             }
             break;
         }
-        point.2 *= 0.15 + 0.85 * (next / taper);
+        point.2 *= ink_taper_factor(next, taper);
         distance = next;
         previous = original;
     }
@@ -4208,6 +4590,22 @@ impl InkLayers {
         self.0.retain(|id, _| keep(*id));
     }
 }
+fn countdown_preview(session: &Session) -> Session {
+    let mut preview = Session::new();
+    let transform = session.current().transform;
+    preview.current_mut().transform.quarter_turns = transform.quarter_turns;
+    preview.current_mut().transform.mirror = transform.mirror;
+    preview
+}
+
+fn draw_countdown(c: &mut dyn Canvas, rect: Rect, (at, seconds): (Instant, u8)) {
+    let elapsed = at.elapsed().as_secs();
+    if elapsed < u64::from(seconds) {
+        let remain = u64::from(seconds) - elapsed;
+        c.text(&remain.to_string(), rect, 88.0, Color(0xFFFFFFFF));
+    }
+}
+
 fn draw_overlay(
     c: &mut dyn Canvas,
     model: &Model,
@@ -4260,11 +4658,7 @@ fn draw_overlay(
         }
     }
     if let Some((at, s)) = countdown {
-        let remain = s.saturating_sub(at.elapsed().as_secs() as u8);
-        if remain > 0 {
-            let r = model.video_rect();
-            c.text(&remain.to_string(), r, 88.0, Color(0xFFFFFFFF));
-        }
+        draw_countdown(c, model.video_rect(), (at, s));
     }
 }
 /// The application icon at the system size `metric`; none if it is missing.
@@ -4377,6 +4771,47 @@ unsafe fn gdi_region(
     }
 }
 
+type ReadPointer<T> = unsafe extern "system" fn(u32, *mut T) -> BOOL;
+type ReadPointerHistory<T> = unsafe extern "system" fn(u32, *mut u32, *mut T) -> BOOL;
+
+struct PointerApi {
+    kind: ReadPointer<POINTER_INPUT_TYPE>,
+    info: ReadPointer<POINTER_INFO>,
+    info_history: ReadPointerHistory<POINTER_INFO>,
+    pen_info: ReadPointer<POINTER_PEN_INFO>,
+    pen_history: ReadPointerHistory<POINTER_PEN_INFO>,
+    touch_info: ReadPointer<POINTER_TOUCH_INFO>,
+    touch_history: ReadPointerHistory<POINTER_TOUCH_INFO>,
+    device_rects: unsafe extern "system" fn(HANDLE, *mut RECT, *mut RECT) -> BOOL,
+}
+
+impl PointerApi {
+    fn get() -> Option<&'static Self> {
+        static API: OnceLock<Option<PointerApi>> = OnceLock::new();
+        // 这些入口从 Win8 开始提供，运行时查找以免 Win7 在加载 EXE 时失败。
+        macro_rules! load {
+            ($name:literal) => {{
+                let proc = crate::win_compat::user32_proc(windows::core::s!($name));
+                // 各字段的函数签名与 user32 对应导出一致。
+                unsafe { std::mem::transmute::<FARPROC, Option<_>>(proc) }?
+            }};
+        }
+        API.get_or_init(|| {
+            Some(Self {
+                kind: load!("GetPointerType"),
+                info: load!("GetPointerInfo"),
+                info_history: load!("GetPointerInfoHistory"),
+                pen_info: load!("GetPointerPenInfo"),
+                pen_history: load!("GetPointerPenInfoHistory"),
+                touch_info: load!("GetPointerTouchInfo"),
+                touch_history: load!("GetPointerTouchInfoHistory"),
+                device_rects: load!("GetPointerDeviceRects"),
+            })
+        })
+        .as_ref()
+    }
+}
+
 thread_local! {
     /// Each pointer device's HIMETRIC rectangle and the screen pixels it maps to.
     static DEVICE_RECTS: RefCell<HashMap<isize, Option<(RECT, RECT)>>> =
@@ -4386,7 +4821,7 @@ thread_local! {
 /// Where a pointer sample is in the window, to a fraction of a pixel where the
 /// digitizer is finer than the screen: its HIMETRIC position mapped through
 /// the device's rectangles. The whole pixel stands where the two disagree.
-fn pointer_point(hwnd: HWND, info: &POINTER_INFO) -> Point {
+fn pointer_point(api: &PointerApi, hwnd: HWND, info: &POINTER_INFO) -> Point {
     let pixel = info.ptPixelLocation;
     let (mut x, mut y) = (pixel.x as f64, pixel.y as f64);
     let rects = DEVICE_RECTS.with(|d| {
@@ -4394,9 +4829,9 @@ fn pointer_point(hwnd: HWND, info: &POINTER_INFO) -> Point {
             .entry(info.sourceDevice.0 as isize)
             .or_insert_with(|| {
                 let (mut device, mut display) = (RECT::default(), RECT::default());
-                unsafe { GetPointerDeviceRects(info.sourceDevice, &mut device, &mut display) }
-                    .ok()
-                    .map(|_| (device, display))
+                unsafe { (api.device_rects)(info.sourceDevice, &mut device, &mut display) }
+                    .as_bool()
+                    .then_some((device, display))
             })
     });
     if let Some((device, display)) = rects {
@@ -4430,12 +4865,16 @@ fn pointer_point(hwnd: HWND, info: &POINTER_INFO) -> Point {
 /// `history`, those Windows merged into it come before it. Also its device
 /// and flags.
 fn pointer_samples(
+    api: &PointerApi,
     hwnd: HWND,
     id: u32,
     history: bool,
 ) -> Option<(Device, Vec<Sample>, POINTER_FLAGS)> {
     let mut kind = POINTER_INPUT_TYPE::default();
-    unsafe { GetPointerType(id, &mut kind) }.ok()?;
+    if !unsafe { (api.kind)(id, &mut kind) }.as_bool() {
+        return None;
+    }
+
     /// All of `first`'s merged entries when asked for, newest first.
     fn entries<T: Copy + Default>(
         first: T,
@@ -4455,18 +4894,20 @@ fn pointer_samples(
     }
     let now = qpc_ms();
     let sample = |info: &POINTER_INFO, newest: &POINTER_INFO| Sample {
-        point: pointer_point(hwnd, info),
+        point: pointer_point(api, hwnd, info),
         time: pointer_ms(info, newest, now),
         ..Default::default()
     };
     let (device, mut samples, flags) = if kind == PT_PEN {
         let mut pen = POINTER_PEN_INFO::default();
-        unsafe { GetPointerPenInfo(id, &mut pen) }.ok()?;
+        if !unsafe { (api.pen_info)(id, &mut pen) }.as_bool() {
+            return None;
+        }
         let all = entries(
             pen,
             pen.pointerInfo.historyCount,
             history,
-            |n, out| unsafe { GetPointerPenInfoHistory(id, n, Some(out)).is_ok() },
+            |n, out| unsafe { (api.pen_history)(id, n, out).as_bool() },
         );
         let samples = all.iter().map(|p| Sample {
             pressure: (p.penMask & PEN_MASK_PRESSURE != 0)
@@ -4481,12 +4922,14 @@ fn pointer_samples(
         )
     } else if kind == PT_TOUCH {
         let mut touch = POINTER_TOUCH_INFO::default();
-        unsafe { GetPointerTouchInfo(id, &mut touch) }.ok()?;
+        if !unsafe { (api.touch_info)(id, &mut touch) }.as_bool() {
+            return None;
+        }
         let all = entries(
             touch,
             touch.pointerInfo.historyCount,
             history,
-            |n, out| unsafe { GetPointerTouchInfoHistory(id, n, Some(out)).is_ok() },
+            |n, out| unsafe { (api.touch_history)(id, n, out).as_bool() },
         );
         let samples = all.iter().map(|t| {
             let c = t.rcContact;
@@ -4505,9 +4948,11 @@ fn pointer_samples(
         )
     } else {
         let mut info = POINTER_INFO::default();
-        unsafe { GetPointerInfo(id, &mut info) }.ok()?;
+        if !unsafe { (api.info)(id, &mut info) }.as_bool() {
+            return None;
+        }
         let all = entries(info, info.historyCount, history, |n, out| unsafe {
-            GetPointerInfoHistory(id, n, Some(out)).is_ok()
+            (api.info_history)(id, n, out).as_bool()
         });
         let samples = all.iter().map(|i| sample(i, &all[0]));
         (
@@ -4601,6 +5046,7 @@ mod import_tests {
             photo(1, "a.jpg", None),
             photo(2, "b.mp4", Some(83_000)),
             photo(3, "c.avi", None),
+            photo(4, "d.avi", Some(0)),
         ];
         let lengths = video_lengths(&photos);
         assert_eq!(lengths.keys().copied().collect::<Vec<_>>(), [2]);
@@ -4716,8 +5162,25 @@ mod snapshot_tests {
     /// once they are written.
     #[test]
     fn a_flush_writes_the_latest_snapshot_last() {
+        let (root, store) = test_store("ordering");
+        let worker = Worker::spawn(store.clone(), ViewHandle(0));
+        for id in 1..=3 {
+            assert!(worker.queue_snapshot(with_photo(id), 1, id));
+        }
+        flush_snapshot(&worker.recovery_tx, with_photo(9), Duration::from_secs(5)).unwrap();
+        let saved = store.load_recovery::<SavedSession>().unwrap().unwrap();
+        assert_eq!(saved.photos[0].id, 9);
+
+        assert!(worker.queue_snapshot(with_photo(10), 1, 10));
+        worker.finish_session();
+        drop(worker);
+        assert!(store.load_recovery::<SavedSession>().unwrap().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn test_store(name: &str) -> (PathBuf, Store) {
         let root = std::env::temp_dir().join(format!(
-            "easicam-snapshot-{}-{}",
+            "easicam-snapshot-{name}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4728,23 +5191,43 @@ mod snapshot_tests {
             photo_dir: root.join("photos"),
             ..Default::default()
         };
-        let store = Store::at(root.join("config"), settings.clone()).unwrap();
+        let store = Store::at(root.join("config"), settings).unwrap();
+        (root, store)
+    }
+
+    #[test]
+    fn a_failed_write_is_retried_and_an_old_receipt_preserves_new_edits() {
+        let (root, store) = test_store("retry");
+        let blocked = root.join("config").join("recovery.json");
+        std::fs::create_dir(&blocked).unwrap();
         let worker = Worker::spawn(store, ViewHandle(0));
-        for id in 1..=3 {
-            assert!(worker.submit(Job::Snapshot(Box::new(with_photo(id)), None)));
-        }
-        let flushed = worker.flush_snapshot(with_photo(9), Duration::from_secs(30));
-        let idle = worker.is_idle();
+
+        assert!(
+            flush_snapshot(&worker.recovery_tx, with_photo(1), Duration::from_secs(5)).is_err()
+        );
+        let mut snapshot = SnapshotState::new();
+        snapshot.changed();
+        assert!(worker.queue_snapshot(with_photo(1), 1, snapshot.revision));
+        snapshot.queued();
+        let receive = || match worker.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            WorkResult::SnapshotWritten(1, revision, written) => (revision, written),
+            _ => panic!("expected a snapshot receipt"),
+        };
+        let (revision, written) = receive();
+        assert!(!written);
+        snapshot.completed(revision, written);
+        assert!(snapshot.due(Duration::ZERO));
+
+        std::fs::remove_dir(&blocked).unwrap();
+        assert!(worker.queue_snapshot(with_photo(1), 1, snapshot.revision));
+        snapshot.queued();
+        snapshot.changed();
+        let (revision, written) = receive();
+        assert!(written);
+        snapshot.completed(revision, written);
+        assert!(snapshot.due(Duration::ZERO));
         drop(worker);
-        // The process ended without finishing the session.
-        let loaded = Store::at(root.join("config"), settings)
-            .unwrap()
-            .load_recovery::<SavedSession>()
-            .map(|s| s.map(|s| s.photos.iter().map(|p| p.id).collect::<Vec<_>>()));
-        let _ = std::fs::remove_dir_all(&root);
-        assert!(flushed, "the flush did not report the snapshot written");
-        assert!(idle, "the flush upset the queue count");
-        assert_eq!(loaded.map_err(|e| e.to_string()), Ok(Some(vec![9])));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -4757,12 +5240,16 @@ mod worker_queue_tests {
         // 不启动消费者，确保提交时已经入队的任务都还占着各自的名额。
         let (tx, queued) = channel();
         let (_out, rx) = channel();
+        let (recovery_tx, _recovery_rx) = channel();
         let worker = Worker {
             tx,
             rx,
             pending: Arc::default(),
+            closing: Arc::default(),
+            recovery_tx,
             snapshot_cost: Arc::default(),
             thread: None,
+            recovery_thread: None,
         };
         let photo = SavedPhoto {
             id: 1,
@@ -4833,7 +5320,45 @@ mod d2d_tests {
         ctx: ID2D1DeviceContext,
         target: ID2D1Bitmap1,
         write: IDWriteFactory,
-        formats: HashMap<u32, IDWriteTextFormat>,
+        formats: TextFormats,
+    }
+
+    #[test]
+    fn native_text_respects_alignment_at_the_same_size() {
+        use crate::canvas::Align;
+
+        let (width, height) = (120, 96);
+        unsafe {
+            let mut o = offscreen(D3D_DRIVER_TYPE_WARP, width, height);
+            o.ctx.BeginDraw();
+            o.ctx.Clear(None);
+            let mut c = D2dCanvas {
+                ctx: &o.ctx,
+                write: &o.write,
+                formats: &mut o.formats,
+            };
+            for (i, align) in [Align::Left, Align::Center, Align::Right]
+                .into_iter()
+                .enumerate()
+            {
+                let row = Rect::new(0.0, i as f32 * 32.0, width as f32, 32.0);
+                c.text_in("A", row, 18.0, Color(0xFFFFFFFF), align);
+            }
+            o.ctx.EndDraw(None, None).unwrap();
+            let data = pixels(&o, width, height);
+            for (i, expected) in [0..20, 50..70, 100..120].into_iter().enumerate() {
+                let row = 32 * width as usize * 4;
+                let text_x: Vec<_> = data[i * row..(i + 1) * row]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p[0] > 20)
+                    .map(|(index, _)| index % width as usize)
+                    .collect();
+                assert!(!text_x.is_empty() && text_x.iter().all(|x| expected.contains(x)));
+            }
+        }
     }
 
     #[test]
@@ -5787,7 +6312,7 @@ mod d2d_tests {
                 let mut m = Model::new(Metrics::for_window(96, size.0));
                 m.resize(size.0 as f32, size.1 as f32);
                 m.has_frame = true;
-                m.cameras = vec!["希沃展台 SC06".into()];
+                m.cameras = vec![(0, "希沃展台 SC06".into())];
                 m.current_camera = Some(0);
                 m.camera_is_seewo = true;
                 m.photo_rows = vec![

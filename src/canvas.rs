@@ -79,8 +79,7 @@ pub trait Canvas {
     /// One line of text centred in `r`. `size` is the font size in pixels.
     fn text(&mut self, s: &str, r: Rect, size: f32, color: Color);
     /// One line of text vertically centred in `r` with the given horizontal alignment.
-    fn text_in(&mut self, s: &str, r: Rect, size: f32, color: Color, align: Align) {
-        let _ = align;
+    fn text_in(&mut self, s: &str, r: Rect, size: f32, color: Color, _align: Align) {
         self.text(s, r, size, color);
     }
     /// One continuous open stroke with round caps and joins, drawn as a single
@@ -317,7 +316,7 @@ fn arc(out: &mut Vec<Pt>, c: Pt, r: f32, from: Pt, mid: Pt, tol: f32) {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Align {
     Left,
     Center,

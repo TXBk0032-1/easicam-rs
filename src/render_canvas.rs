@@ -1,5 +1,5 @@
 //! Native drawing adapters used by the toolbar and image-coordinate ink layers.
-use crate::canvas::{Canvas, Color, Rect};
+use crate::canvas::{Align, Canvas, Color, Rect};
 use std::collections::HashMap;
 use windows::Win32::Foundation::{COLORREF, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::{Common::*, *};
@@ -17,10 +17,12 @@ pub fn rect(r: Rect) -> D2D_RECT_F {
     }
 }
 
+pub type TextFormats = HashMap<(u32, Align), IDWriteTextFormat>;
+
 pub struct D2dCanvas<'a> {
     pub ctx: &'a ID2D1DeviceContext,
     pub write: &'a IDWriteFactory,
-    pub formats: &'a mut HashMap<u32, IDWriteTextFormat>,
+    pub formats: &'a mut TextFormats,
 }
 
 impl D2dCanvas<'_> {
@@ -179,7 +181,10 @@ impl Canvas for D2dCanvas<'_> {
         }
     }
     fn text(&mut self, s: &str, r: Rect, size: f32, c: Color) {
-        let key = (size * 10.0).round() as u32;
+        self.text_in(s, r, size, c, Align::Center);
+    }
+    fn text_in(&mut self, s: &str, r: Rect, size: f32, c: Color, align: Align) {
+        let key = ((size * 10.0).round() as u32, align);
         if !self.formats.contains_key(&key) {
             unsafe {
                 if let Ok(f) = self.write.CreateTextFormat(
@@ -191,7 +196,11 @@ impl Canvas for D2dCanvas<'_> {
                     size,
                     w!("zh-CN"),
                 ) {
-                    let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    let _ = f.SetTextAlignment(match align {
+                        Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                        Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                        Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    });
                     let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                     let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                     self.formats.insert(key, f);
@@ -427,6 +436,14 @@ impl Canvas for GdiCanvas {
         }
     }
     fn text(&mut self, s: &str, r: Rect, size: f32, c: Color) {
+        self.text_in(s, r, size, c, Align::Center);
+    }
+    fn text_in(&mut self, s: &str, r: Rect, size: f32, c: Color, align: Align) {
+        let alignment = match align {
+            Align::Left => DT_LEFT,
+            Align::Center => DT_CENTER,
+            Align::Right => DT_RIGHT,
+        };
         unsafe {
             let font = CreateFontW(
                 -(size.round() as i32),
@@ -457,7 +474,7 @@ impl Canvas for GdiCanvas {
                 self.0,
                 &mut s.encode_utf16().collect::<Vec<_>>(),
                 &mut rc,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                alignment | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
             SetTextColor(self.0, color);
             SetBkMode(self.0, BACKGROUND_MODE(bg as u32));

@@ -83,6 +83,13 @@ pub fn enumerate() -> Result<Vec<VideoDevice>> {
                     &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
                 )
                 .unwrap_or_default();
+                if link.is_empty()
+                    || out
+                        .iter()
+                        .any(|d: &VideoDevice| camera::same_link(&d.link, &link))
+                {
+                    continue;
+                }
                 let model = camera::presenter_model(&link);
                 out.push(VideoDevice {
                     name,
@@ -139,7 +146,6 @@ pub struct Camera {
     pub height: u32,
     output: Output,
     pid: u16,
-    link: String,
     /// 与处理设备上报的 HID 会话共享灯的状态。
     light: Arc<LightState>,
 }
@@ -259,7 +265,7 @@ enum Output {
     Yuy2 {
         /// Bytes per row in the reader's output; negative means bottom-up.
         stride: i32,
-        color: YuvColor,
+        color: Cell<YuvColor>,
     },
 }
 
@@ -337,14 +343,22 @@ impl Camera {
                 };
                 (native.width, native.height, output)
             } else {
-                let current = select_yuy2_output(&reader, native.width, native.height)?;
+                // 已选中原生 YUY2，保留驱动报告的色彩矩阵、范围和步幅。
+                let current = reader.GetCurrentMediaType(STREAM)?;
                 let (width, height, stride) = yuy2_layout(&current)?;
                 let color = YuvColor::from_media_type(&current, width);
                 crate::diagnostic!(
                     "capture output YUY2 {width}x{height}, stride={stride}, color={color:?}; legacy RGB processing disabled; decoders: {}",
                     decoders(&reader)
                 );
-                (width, height, Output::Yuy2 { stride, color })
+                (
+                    width,
+                    height,
+                    Output::Yuy2 {
+                        stride,
+                        color: Cell::new(color),
+                    },
+                )
             };
 
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
@@ -364,7 +378,6 @@ impl Camera {
                 height,
                 output,
                 pid,
-                link: dev.link.clone(),
                 light: Arc::default(),
             })
         }
@@ -388,23 +401,12 @@ impl Camera {
         self
     }
 
+    pub(crate) fn light_state(&self) -> &Arc<LightState> {
+        &self.light
+    }
+
     pub fn set_picture_mode(&self, mode: PictureMode) -> Result<()> {
-        device_control::picture_mode(&self.source.media, self.pid, mode)?;
-        if matches!(mode, PictureMode::Dynamic) && !self.light.is_on() {
-            self.set_light(device_control::DEFAULT_LIGHT_LEVEL)?;
-        }
-        Ok(())
-    }
-
-    pub fn toggle_light(&self) -> Result<()> {
-        self.set_light(self.light.next_level(self.pid))
-    }
-
-    fn set_light(&self, level: u8) -> Result<()> {
-        let on = level != 0;
-        device_control::set_light(&self.link, self.pid, on, level)?;
-        self.light.update(on, on.then_some(level));
-        Ok(())
+        device_control::picture_mode(&self.source.media, self.pid, mode)
     }
 
     /// 一帧输出的字节数（自顶向下 BGRA，无填充）。
@@ -452,11 +454,11 @@ impl Camera {
                     | MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0)
                 != 0
             {
-                let unchanged = self
+                let compatible = self
                     .reader
                     .GetCurrentMediaType(STREAM)
-                    .is_ok_and(|t| self.same_output(&t));
-                if !unchanged {
+                    .is_ok_and(|t| self.refresh_output(&t));
+                if !compatible {
                     crate::diagnostic!(
                         "capture media type changed; reopening before copying frames"
                     );
@@ -469,7 +471,7 @@ impl Camera {
             let started = convert_time.is_some().then(Instant::now);
             let copied = match &self.output {
                 Output::Mjpeg { wic, failed } => self.decode(&sample, wic, failed, out),
-                Output::Yuy2 { stride, color } => self.convert(&sample, *stride, *color, out),
+                Output::Yuy2 { stride, color } => self.convert(&sample, *stride, color.get(), out),
             };
             if let (Some(convert_time), Some(started)) = (convert_time, started) {
                 *convert_time = started.elapsed();
@@ -481,8 +483,8 @@ impl Camera {
         }
     }
 
-    /// 检查 reader 的当前格式是否仍符合此摄像头的输出要求。
-    unsafe fn same_output(&self, t: &IMFMediaType) -> bool {
+    /// 确认布局仍匹配缓冲区，并以新媒体类型更新同一布局下的色彩信息。
+    unsafe fn refresh_output(&self, t: &IMFMediaType) -> bool {
         unsafe {
             match &self.output {
                 Output::Mjpeg { .. } => {
@@ -490,8 +492,12 @@ impl Camera {
                         && t.GetUINT64(&MF_MT_FRAME_SIZE).ok().map(unpack)
                             == Some((self.width, self.height))
                 }
-                Output::Yuy2 { stride, .. } => {
-                    yuy2_layout(t).ok() == Some((self.width, self.height, *stride))
+                Output::Yuy2 { stride, color } => {
+                    if yuy2_layout(t).ok() != Some((self.width, self.height, *stride)) {
+                        return false;
+                    }
+                    color.set(YuvColor::from_media_type(t, self.width));
+                    true
                 }
             }
         }
@@ -642,6 +648,7 @@ unsafe fn decoders(reader: &IMFSourceReader) -> String {
     }
 }
 
+#[cfg(test)]
 unsafe fn select_yuy2_output(
     reader: &IMFSourceReader,
     width: u32,
@@ -673,14 +680,9 @@ unsafe fn yuy2_layout(t: &IMFMediaType) -> Result<(u32, u32, i32)> {
             .GetUINT32(&MF_MT_DEFAULT_STRIDE)
             .map(|s| s as i32)
             .unwrap_or(row as i32);
-        if width == 0
-            || width % 2 != 0
-            || height == 0
+        if !camera::valid_frame_size(width, height)
+            || !width.is_multiple_of(2)
             || stride.unsigned_abs() < row
-            || (width as usize)
-                .checked_mul(height as usize)
-                .and_then(|n| n.checked_mul(4))
-                .is_none()
         {
             return Err(MF_E_INVALIDMEDIATYPE.into());
         }
@@ -853,7 +855,9 @@ unsafe fn native_types(reader: &IMFSourceReader) -> Result<Vec<(Format, IMFMedia
                 Err(e) if e.code() == MF_E_NO_MORE_TYPES => break,
                 Err(e) => return Err(e),
             };
-            if let Some(f) = describe(&t) {
+            if let Some(f) = describe(&t).filter(Format::is_usable)
+                && (f.subtype != Subtype::Yuy2 || yuy2_layout(&t).is_ok())
+            {
                 out.push((f, t));
             }
         }
@@ -883,6 +887,7 @@ unsafe fn describe(t: &IMFMediaType) -> Option<Format> {
     }
 }
 
+#[cfg(test)]
 fn pack(hi: u32, lo: u32) -> u64 {
     (hi as u64) << 32 | lo as u64
 }

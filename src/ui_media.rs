@@ -23,6 +23,7 @@ pub enum PlayState {
 pub enum MediaAction {
     Play,
     Pause,
+    Retry,
     /// Go to this many seconds; while dragging, show the frame there.
     Seek(f64),
     /// 0..=1.
@@ -77,8 +78,15 @@ enum Part {
     VolumeButton,
     VolumeTrack,
     PlayButton,
+    Retry,
     /// On the bar or the bubble but on nothing that acts.
     Absorb,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    Failed,
+    Retrying,
 }
 
 /// Where everything is, in window pixels.
@@ -115,6 +123,8 @@ pub struct MediaBar {
     auto_hide_used: bool,
     drag: Option<Drag>,
     pressed: Option<Part>,
+    preview: bool,
+    failure: Option<Failure>,
 }
 
 /// The current time as the bar shows it (MediaEditor's Progress): to the
@@ -157,6 +167,8 @@ impl MediaBar {
             auto_hide_used: false,
             drag: None,
             pressed: None,
+            preview: false,
+            failure: None,
         }
     }
 
@@ -181,7 +193,35 @@ impl MediaBar {
         self.state = PlayState::Stop;
         self.position = 0.0;
         self.drag = None;
+        self.preview = false;
         self.show();
+    }
+
+    pub fn failed(&mut self) {
+        self.ended();
+        self.pressed = None;
+        self.volume_open = false;
+        self.failure = Some(Failure::Failed);
+    }
+
+    pub fn retrying(&mut self) {
+        self.failure = Some(Failure::Retrying);
+        self.pressed = None;
+    }
+
+    pub fn recovered(&mut self, resume: bool) {
+        self.failure = None;
+        if resume {
+            self.play();
+        }
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.failure == Some(Failure::Failed)
+    }
+
+    pub fn shows_frame(&self) -> bool {
+        self.state != PlayState::Stop || self.preview
     }
 
     fn show(&mut self) {
@@ -196,6 +236,9 @@ impl MediaBar {
 
     /// A press on the picture in the move mode shows or hides the bar.
     pub fn toggle_visible(&mut self) {
+        if self.failure.is_some() {
+            return;
+        }
         self.hide_at = None;
         if self.visible {
             self.hide();
@@ -226,7 +269,10 @@ impl MediaBar {
 
     /// The play button shows over a video that is not playing, with the bar.
     pub fn play_button_shown(&self) -> bool {
-        self.state != PlayState::Play && self.visible && self.center.is_some()
+        self.failure.is_none()
+            && self.state != PlayState::Play
+            && self.visible
+            && self.center.is_some()
     }
 
     fn play_button(&self, k: f32) -> Option<Rect> {
@@ -236,11 +282,20 @@ impl MediaBar {
     }
 
     fn time_text(&self) -> String {
-        format!(
-            "{} / {}",
-            format_time(shown_position(self.position, self.duration)),
+        let length = if self.duration > 0.0 {
             format_time(Duration::from_secs_f64(self.duration))
+        } else {
+            "--:--".into()
+        };
+        format!(
+            "{} / {length}",
+            format_time(shown_position(self.position, self.duration)),
         )
+    }
+
+    fn failure_button(&self, k: f32) -> Option<Rect> {
+        let (x, y) = self.center?;
+        Some(Rect::new(x - 95.0 * k, y - 24.0 * k, 190.0 * k, 48.0 * k))
     }
 
     /// The bar centred at the bottom of `video`, its bottom at `bottom`.
@@ -281,6 +336,18 @@ impl MediaBar {
     }
 
     fn part_at(&self, l: &Layout, x: f32, y: f32) -> Option<Part> {
+        if let Some(failure) = self.failure {
+            return self
+                .failure_button(l.k)
+                .filter(|r| r.contains(x, y))
+                .map(|_| {
+                    if failure == Failure::Failed {
+                        Part::Retry
+                    } else {
+                        Part::Absorb
+                    }
+                });
+        }
         if self.play_button_shown() && self.play_button(l.k).is_some_and(|r| r.contains(x, y)) {
             return Some(Part::PlayButton);
         }
@@ -301,7 +368,7 @@ impl MediaBar {
             Part::Toggle
         } else if l.volume.contains(x, y) {
             Part::VolumeButton
-        } else if l.track.contains(x, y) {
+        } else if self.duration > 0.0 && l.track.contains(x, y) {
             Part::Progress
         } else {
             Part::Absorb
@@ -314,9 +381,13 @@ impl MediaBar {
         (((x - track.x - THUMB * k / 2.0) / travel).clamp(0.0, 1.0)) as f64
     }
 
-    fn seek_to(&mut self, l: &Layout, x: f32) -> MediaAction {
+    fn seek_to(&mut self, l: &Layout, x: f32) -> Option<MediaAction> {
+        if self.duration <= 0.0 {
+            return None;
+        }
         self.position = Self::fraction(l.track, x, l.k) * self.duration;
-        MediaAction::Seek(self.position)
+        self.preview = true;
+        Some(MediaAction::Seek(self.position))
     }
 
     fn volume_to(&mut self, l: &Layout, x: f32) -> MediaAction {
@@ -344,7 +415,7 @@ impl MediaBar {
                 }
                 self.drag = Some(Drag::Progress { resume });
                 self.hide_at = None;
-                actions.push(self.seek_to(l, x));
+                actions.extend(self.seek_to(l, x));
             }
             Some(Part::VolumeTrack) => {
                 self.drag = Some(Drag::Volume);
@@ -357,7 +428,7 @@ impl MediaBar {
 
     fn moved(&mut self, l: &Layout, x: f32) -> Vec<MediaAction> {
         match self.drag {
-            Some(Drag::Progress { .. }) => vec![self.seek_to(l, x)],
+            Some(Drag::Progress { .. }) => self.seek_to(l, x).into_iter().collect(),
             Some(Drag::Volume) => vec![self.volume_to(l, x)],
             None => vec![],
         }
@@ -367,7 +438,7 @@ impl MediaBar {
         let pressed = self.pressed.take();
         match self.drag.take() {
             Some(Drag::Progress { resume }) => {
-                let mut actions = vec![self.seek_to(l, x)];
+                let mut actions: Vec<_> = self.seek_to(l, x).into_iter().collect();
                 if resume {
                     actions.push(self.play());
                 }
@@ -387,6 +458,7 @@ impl MediaBar {
                 self.play()
             }],
             Some(Part::PlayButton) => vec![self.play()],
+            Some(Part::Retry) => vec![MediaAction::Retry],
             Some(Part::VolumeButton) => {
                 self.volume_open = !self.volume_open;
                 vec![]
@@ -406,6 +478,18 @@ impl MediaBar {
 
     fn draw(&self, c: &mut dyn Canvas, l: &Layout) {
         let k = l.k;
+        if let Some(failure) = self.failure {
+            if let Some(r) = self.failure_button(k) {
+                c.fill_round_rect(r, 8.0 * k, BAR_BG);
+                let text = if failure == Failure::Failed {
+                    "播放失败 · 重试"
+                } else {
+                    "正在重试…"
+                };
+                c.text(text, r, TIME_FONT * k, Color(0xFFFFFFFF));
+            }
+            return;
+        }
         if self.play_button_shown()
             && let Some(r) = self.play_button(k)
         {
@@ -424,12 +508,14 @@ impl MediaBar {
         };
         glyph.draw(c, l.toggle, ICON, BAR_BG, 0.0);
         c.text(&self.time_text(), l.time, TIME_FONT * k, Color(0xFFFFFFFF));
-        let played = if self.duration > 0.0 {
-            (self.position / self.duration).clamp(0.0, 1.0)
+        if self.duration > 0.0 {
+            let played = (self.position / self.duration).clamp(0.0, 1.0);
+            slider(c, l.track, played, k);
         } else {
-            0.0
-        };
-        slider(c, l.track, played, k);
+            let h = TRACK_H * k;
+            let track = Rect::new(l.track.x, l.track.y + (l.track.h - h) / 2.0, l.track.w, h);
+            c.fill_round_rect(track, h / 2.0, THUMB_STROKE);
+        }
         Icon::MediaVolume.draw(c, l.volume, ICON, BAR_BG, 0.0);
         if self.volume_open {
             c.fill_path(&[bubble_outline(l.bubble, 0.0)], BUBBLE_FRAME);
@@ -682,12 +768,32 @@ mod tests {
         assert!(matches!(up[0], MediaAction::Seek(s) if (s - 75.0).abs() < 1e-3));
         assert_eq!(up[1], MediaAction::Play);
         assert_eq!(bar.state, PlayState::Play);
-        // Stopped: a drag only moves the position.
+        // 停止状态下显示定位画面，仍保持停止。
         let mut stopped = MediaBar::new(100.0, 0.5);
         assert_eq!(stopped.down(&l, at(0.5), y), [MediaAction::Seek(50.0)]);
         assert_eq!(stopped.up(&l, at(0.5), y), [MediaAction::Seek(50.0)]);
         assert_eq!(stopped.state, PlayState::Stop);
         assert_eq!(stopped.position, 50.0);
+        assert!(stopped.shows_frame());
+        stopped.ended();
+        assert!(!stopped.shows_frame());
+    }
+
+    #[test]
+    fn unknown_duration_disables_seeking_and_failure_offers_retry() {
+        let mut bar = MediaBar::new(0.0, 0.5);
+        let button = (960.0, 540.0);
+        bar.center = Some(button);
+        let progress = center(layout(&bar).track);
+        assert!(click(&mut bar, progress).is_empty());
+        assert_eq!(bar.time_text(), "00:00 / --:--");
+        bar.failed();
+        bar.toggle_visible();
+        assert_eq!(click(&mut bar, button), [MediaAction::Retry]);
+        bar.retrying();
+        assert!(click(&mut bar, button).is_empty());
+        bar.recovered(true);
+        assert!(bar.shows_frame());
     }
 
     #[test]
