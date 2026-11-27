@@ -18,6 +18,7 @@ EasiCam's resident process itself. No frames are saved.
 [CmdletBinding()]
 param(
     [string]$Exe = (Join-Path $PSScriptRoot '..\target\release\easicam.exe'),
+    [ValidateRange(1, [int]::MaxValue)]
     [int]$WindowSeconds = 45,
     [ValidateSet('auto', 'texture', 'copy')]
     [string]$Upload = 'auto',
@@ -37,8 +38,15 @@ function Invoke-EasiCam([string[]]$arguments) {
     # The release build is a GUI program: its output only comes through a pipe. Its
     # log lines go to stderr, which Windows PowerShell would otherwise turn into errors.
     $ErrorActionPreference = 'Continue'
+    $global:LASTEXITCODE = $null
     $output = & $exePath @arguments 2>&1 | ForEach-Object { $_.ToString() }
-    [pscustomobject]@{ Code = $LASTEXITCODE; Output = @($output) }
+    $code = $global:LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    Write-Report "$($arguments -join ' ') (exit $code): $($output -join ' ')"
+    if ($code -ne 0) {
+        throw "EasiCam $($arguments[0]) failed (exit $code). See $Report."
+    }
+    $output
 }
 
 if (Get-Process -Name 'EasiCamera' -ErrorAction SilentlyContinue) {
@@ -54,21 +62,24 @@ $screens = Get-CimInstance Win32_VideoController |
     ForEach-Object { "$($_.CurrentHorizontalResolution)x$($_.CurrentVerticalResolution)@$($_.CurrentRefreshRate)Hz" }
 Write-Report "screens: $($screens -join '; ')"
 
-$quit = Invoke-EasiCam @('quit')
-Write-Report "quit: $($quit.Output -join ' ')"
-Start-Sleep -Seconds 2
+$null = Invoke-EasiCam @('quit')
 
 Write-Report ''
 Write-Report "== app window, $WindowSeconds s, upload $Upload =="
 $since = Get-Date
 $previousUpload = $env:EASICAM_UPLOAD
+$started = $false
 try {
     if ($Upload -eq 'auto') {
         Remove-Item Env:EASICAM_UPLOAD -ErrorAction SilentlyContinue
     } else {
         $env:EASICAM_UPLOAD = $Upload
     }
-    Start-Process -FilePath $exePath -ArgumentList 'show', '--debug'
+    $show = Invoke-EasiCam @('show', '--debug')
+    if ($show -notcontains 'Started' -and $show -notcontains 'Restarted') {
+        throw 'EasiCam did not start a new resident process for this measurement.'
+    }
+    $started = $true
     Write-Host "Use the app now at the resolution to check (writing on it too, if you like)."
     Start-Sleep -Seconds $WindowSeconds
     Get-Content -LiteralPath $log -Encoding UTF8 |
@@ -80,8 +91,9 @@ try {
         ForEach-Object { Write-Report $_ }
 } finally {
     $env:EASICAM_UPLOAD = $previousUpload
-    $quit = Invoke-EasiCam @('quit')
-    Write-Report "quit: $($quit.Output -join ' ')"
+    if ($started) {
+        $null = Invoke-EasiCam @('quit')
+    }
 }
 
 Write-Host ''

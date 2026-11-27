@@ -26,6 +26,7 @@ if ($Title) {
   [W]::PrintWindow($h, $hdc, 2) | Out-Null
   $g.ReleaseHdc($hdc)
 } else {
+  Add-Type -AssemblyName System.Windows.Forms
   $s = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
   $bmp = New-Object System.Drawing.Bitmap $s.Width, $s.Height
   $g = [System.Drawing.Graphics]::FromImage($bmp)
