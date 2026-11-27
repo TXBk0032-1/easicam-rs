@@ -113,7 +113,7 @@ cargo fmt --check
 
 #### Windows 7 兼容构建
 
-Windows 7 SP1 x64 可单独交叉构建兼容版，目标系统需要提供 Media Foundation。兼容版使用 GDI 渲染，触控和笔按鼠标输入处理，视频导入与播放不可用。目前已通过交叉链接和 EXE 导入表检查，实机运行待验证。
+Windows 7 SP1 x64 可单独交叉构建兼容版，目标系统需要提供 Media Foundation。兼容版在不支持 Direct2D 1.1 的系统上自动回退 GDI 渲染，触控和笔按鼠标输入处理，视频导入与播放改用 Media Foundation SourceReader 与 waveOut 后端。目前已通过交叉链接和 EXE 导入表检查，实机运行待验证。
 
 ```powershell
 rustup toolchain install nightly --profile minimal --component rust-src
