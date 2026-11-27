@@ -57,9 +57,7 @@ fn choice_is_always_a_streamable_format() {
                 })
             });
         let high = rng.chance(0.5);
-        let any = formats
-            .iter()
-            .any(|f| f.subtype != Subtype::Other && f.width > 0 && f.height > 0);
+        let any = formats.iter().any(Format::is_usable);
         for choice in [
             choose_format(&formats),
             choose_format_with_settings(&formats, resolution, high),

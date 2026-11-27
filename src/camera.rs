@@ -73,6 +73,12 @@ pub struct Format {
 }
 
 impl Format {
+    pub(crate) fn is_usable(&self) -> bool {
+        self.subtype != Subtype::Other
+            && valid_frame_size(self.width, self.height)
+            && (self.subtype != Subtype::Yuy2 || self.width.is_multiple_of(2))
+    }
+
     fn area(&self) -> u64 {
         self.width as u64 * self.height as u64
     }
@@ -93,6 +99,11 @@ impl Format {
             (n, d) => FRAME_INTERVAL_UNITS * d as u64 / n as u64,
         }
     }
+}
+
+pub(crate) fn valid_frame_size(width: u32, height: u32) -> bool {
+    // WIC 和显示接口使用 32 位缓冲区长度或步幅。
+    width != 0 && height != 0 && (u64::from(width) * u64::from(height)) <= (i32::MAX as u64) / 4
 }
 
 /// 100 ns units in a second.
@@ -132,8 +143,8 @@ pub fn choose_format(formats: &[Format]) -> Option<usize> {
             .enumerate()
             .filter(|(_, f)| {
                 f.subtype == sub
+                    && f.is_usable()
                     && f.millifps() >= MIN_PREVIEW_MILLIFPS
-                    && f.area() > 0
                     && f.area() <= MAX_PREVIEW_AREA
             })
             .max_by_key(|(_, f)| rank(f));
@@ -144,8 +155,7 @@ pub fn choose_format(formats: &[Format]) -> Option<usize> {
     formats
         .iter()
         .enumerate()
-        // A format without a size cannot be opened.
-        .filter(|(_, f)| f.subtype != Subtype::Other && f.area() > 0)
+        .filter(|(_, f)| f.is_usable())
         // Fastest; among equals prefer MJPEG, then the smaller frame.
         .max_by_key(|(_, f)| {
             (
@@ -168,11 +178,10 @@ pub fn choose_format_with_settings(
     resolution: Option<(u32, u32)>,
     prefer_high_frame_rate: bool,
 ) -> Option<usize> {
-    let usable = |f: &&Format| f.subtype != Subtype::Other && f.width > 0 && f.height > 0;
     let at_size = |(w, h)| {
         formats
             .iter()
-            .any(|f| usable(&f) && (f.width, f.height) == (w, h))
+            .any(|f| f.is_usable() && (f.width, f.height) == (w, h))
     };
     let remembered = resolution.filter(|&size| at_size(size));
     let live_rate = |f: &Format| f.millifps() >= u64::from(LOW_FRAME_RATE) * 1000;
@@ -181,7 +190,7 @@ pub fn choose_format_with_settings(
         .then(|| {
             formats
                 .iter()
-                .filter(usable)
+                .filter(|f| f.is_usable())
                 .filter(|f| f.area() <= MAX_PREVIEW_AREA && live_rate(f))
                 .max_by_key(|f| (f.area(), f.width))
                 .map(|f| (f.width, f.height))
@@ -204,7 +213,7 @@ pub fn choose_format_with_settings(
             .iter()
             .enumerate()
             .filter(|(_, f)| {
-                f.subtype != Subtype::Other
+                f.is_usable()
                     && (f.width, f.height) == (w, h)
                     && (preview.is_none() || live_rate(f))
             })
@@ -221,7 +230,7 @@ pub fn choose_format_with_settings(
         formats
             .iter()
             .enumerate()
-            .filter(|(_, f)| usable(f))
+            .filter(|(_, f)| f.is_usable())
             .max_by_key(|(_, f)| (f.millifps(), f.subtype == Subtype::Mjpeg, f.area()))
             .map(|(i, _)| i)
     } else {
@@ -233,7 +242,7 @@ pub fn choose_format_with_settings(
 pub(crate) fn choose_dynamic_format(formats: &[Format]) -> Option<usize> {
     let size = formats
         .iter()
-        .filter(|f| f.subtype != Subtype::Other && f.area() > 0)
+        .filter(|f| f.is_usable())
         .min_by_key(|f| ((f.width, f.height) != (1280, 720), f.area(), f.width))
         .map(|f| (f.width, f.height))?;
     choose_format_with_settings(formats, Some(size), true)
@@ -384,6 +393,21 @@ mod tests {
     fn no_usable_subtype() {
         assert_eq!(choose_format(&[fmt(Other, 1920, 1080, 30)]), None);
         assert_eq!(choose_format(&[]), None);
+    }
+
+    #[test]
+    fn unusable_dimensions_cannot_override_a_valid_resolution() {
+        let f = [
+            fmt(Yuy2, 1919, 1080, 60),
+            fmt(Mjpeg, u32::MAX, 720, 60),
+            fmt(Mjpeg, 1280, 720, 30),
+        ];
+        assert_eq!(choose_format(&f), Some(2));
+        assert_eq!(
+            choose_format_with_settings(&f, Some((1919, 1080)), true),
+            Some(2)
+        );
+        assert_eq!(choose_dynamic_format(&f), Some(2));
     }
 
     #[test]
