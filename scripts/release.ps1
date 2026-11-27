@@ -1,20 +1,16 @@
-<#
+﻿<#
 .SYNOPSIS
-Build a release: check, test, build, and make the installer.
+检查、构建并打包 Windows x64 发布版。
 
 .DESCRIPTION
-Only releases make the installer; everyday builds and tests do not need it.
-The version comes from Cargo.toml. The installer lands in dist\
-as EasiCam-Setup-<version>.exe, with its SHA-256 printed.
-
-Needs Inno Setup 6 (winget install JRSoftware.InnoSetup). ISCC.exe is found
-on PATH, in the usual install folders, or through $env:ISCC.
+使用 Cargo.toml 中的版本号，生成 dist\EasiCam-Setup-<版本>.exe 并打印 SHA-256。
+需要 Inno Setup 6.3 或更新版本。脚本通过 $env:ISCC、PATH 或常用安装目录查找 ISCC.exe。
 
 .PARAMETER AllowDirty
-Build even with uncommitted changes (the result is not a real release).
+允许工作区有未提交改动，供本地检查打包流程。
 
 .PARAMETER SkipChecks
-Skip fmt, clippy and tests, e.g. when CI has just run them.
+跳过格式、clippy 和测试。
 #>
 param(
     [switch]$AllowDirty,
@@ -45,21 +41,64 @@ function Find-Iscc {
     throw 'Inno Setup 6 not found: winget install JRSoftware.InnoSetup, or set $env:ISCC'
 }
 
+function Build-ReleaseExecutable {
+    $flagsVariable = 'RUSTFLAGS'
+    $flagSeparator = ' '
+    if (Test-Path Env:CARGO_ENCODED_RUSTFLAGS) {
+        $flagsVariable = 'CARGO_ENCODED_RUSTFLAGS'
+        $flagSeparator = [string][char]31
+    }
+    $originalFlags = [Environment]::GetEnvironmentVariable($flagsVariable)
+    $staticCrtFlags = '-C', 'target-feature=+crt-static' -join $flagSeparator
+    $releaseFlags = @($originalFlags, $staticCrtFlags) | Where-Object { $_ }
+
+    Write-Host '==> cargo build --release (x86_64-pc-windows-msvc, static CRT)' -ForegroundColor Cyan
+    try {
+        [Environment]::SetEnvironmentVariable($flagsVariable, ($releaseFlags -join $flagSeparator))
+        $artifacts = @(cargo build --release --locked --target x86_64-pc-windows-msvc --bin easicam `
+                --message-format=json-render-diagnostics |
+            ForEach-Object {
+                $message = ConvertFrom-Json -InputObject $_
+                if ($message.message.rendered) {
+                    Write-Host $message.message.rendered -NoNewline
+                }
+                if ($message.reason -eq 'compiler-artifact' -and $message.target.name -eq 'easicam' `
+                        -and $message.target.kind -contains 'bin' -and $message.executable) {
+                    $message.executable
+                }
+            })
+        if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
+    } finally {
+        if ($null -eq $originalFlags) {
+            [Environment]::SetEnvironmentVariable($flagsVariable, [NullString]::Value)
+        } else {
+            [Environment]::SetEnvironmentVariable($flagsVariable, $originalFlags)
+        }
+    }
+    if ($artifacts.Count -ne 1 -or -not (Test-Path -LiteralPath $artifacts[0] -PathType Leaf)) {
+        throw 'Cargo did not report a single easicam executable'
+    }
+    return $artifacts[0]
+}
+
 $iscc = Find-Iscc
 
 $dirty = git status --porcelain
+if ($LASTEXITCODE -ne 0) { throw "git status failed (exit $LASTEXITCODE)" }
 if ($dirty -and -not $AllowDirty) {
     throw "Uncommitted changes; commit them or pass -AllowDirty:`n$dirty"
 }
 
-$version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
+$metadata = cargo metadata --no-deps --locked --format-version 1
+if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed (exit $LASTEXITCODE)" }
+$version = ($metadata | ConvertFrom-Json).packages |
     Where-Object name -eq 'easicam' | Select-Object -ExpandProperty version
 if ($version -notmatch '^\d+\.\d+\.\d+$') {
     throw "Version '$version' in Cargo.toml must be plain x.y.z for the installer"
 }
 Write-Host "EasiCam $version" -ForegroundColor Green
 
-# Some machines overflow rustc's stack compiling the windows crate.
+# 部分机器编译 windows crate 时需要更大的 rustc 线程栈。
 if (-not $env:RUST_MIN_STACK) { $env:RUST_MIN_STACK = '268435456' }
 
 if (-not $SkipChecks) {
@@ -67,8 +106,8 @@ if (-not $SkipChecks) {
     Step 'cargo clippy' { cargo clippy --all-targets --locked -- -D warnings }
     Step 'cargo test' { cargo test --locked }
 }
-Step 'cargo build --release' { cargo build --release --locked }
-Step 'installer' { & $iscc /Q "/DAppVersion=$version" packaging\easicam.iss }
+$appSource = Build-ReleaseExecutable
+Step 'installer' { & $iscc /Q "/DAppVersion=$version" "/DAppSource=$appSource" packaging\easicam.iss }
 
 $setup = Join-Path $root "dist\EasiCam-Setup-$version.exe"
 $hash = (Get-FileHash $setup -Algorithm SHA256).Hash

@@ -1,5 +1,4 @@
-# Releases: pushing a tag vX.Y.Z (matching Cargo.toml) builds the installer
-# with scripts/release.ps1 and publishes it as a GitHub release.
+# 推送与 Cargo.toml 一致的 vX.Y.Z 标签后，构建安装包并发布 GitHub Release。
 name: Release
 
 on:
@@ -18,7 +17,9 @@ jobs:
       - name: Tag matches Cargo.toml
         shell: pwsh
         run: |
-          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
+          $metadata = cargo metadata --no-deps --locked --format-version 1
+          if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed (exit $LASTEXITCODE)" }
+          $version = ($metadata | ConvertFrom-Json).packages |
             Where-Object name -eq 'easicam' | Select-Object -ExpandProperty version
           if ("v$version" -ne $env:GITHUB_REF_NAME) {
             throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
@@ -33,5 +34,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist/EasiCam-Setup-*.exe).FullName `
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          gh release create $env:GITHUB_REF_NAME "dist/EasiCam-Setup-$version.exe" `
             --title "EasiCam $env:GITHUB_REF_NAME" --generate-notes --prerelease
