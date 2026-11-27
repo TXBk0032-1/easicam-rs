@@ -71,9 +71,30 @@ pub fn pressure_scale(pressure: f32) -> f32 {
     0.25 + 1.5 * pressure.clamp(0.0, 1.0)
 }
 
+/// 绘制墨迹的拟合容差（屏幕像素）。
+pub(crate) const INK_TOLERANCE: f32 = 0.25;
+
+pub(crate) fn ink_taper_width(width: f32, tolerance: f32) -> f32 {
+    width.max(tolerance)
+}
+
+pub(crate) fn ink_taper_factor(distance: f32, taper: f32) -> f32 {
+    0.15 + 0.85 * (distance / taper).min(1.0)
+}
+
 fn stroke_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EraseSweep(u64);
+
+impl EraseSweep {
+    pub(crate) fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
 }
 
 /// One undoable change to the strokes, keeping only what it took away.
@@ -89,6 +110,8 @@ enum Edit {
     Cut {
         removed: Vec<(usize, Stroke)>,
         added: Vec<usize>,
+        #[serde(skip)]
+        sweep: Option<EraseSweep>,
     },
     /// Every stroke was cleared.
     Cleared(Vec<Stroke>),
@@ -357,6 +380,7 @@ impl Instance {
         self.pending.clear();
     }
     pub fn clear(&mut self) {
+        self.cancel_strokes();
         if !self.strokes.is_empty() {
             let all = std::mem::take(&mut self.strokes);
             self.record(Edit::Cleared(all));
@@ -366,6 +390,10 @@ impl Instance {
         let Some(edit) = self.history.pop() else {
             return false;
         };
+        // 撤销之后继续擦时另起一步，不能回头合并更早的编辑。
+        if let Some(Edit::Cut { sweep, .. }) = self.history.last_mut() {
+            *sweep = None;
+        }
         match edit {
             Edit::Added => {
                 self.strokes.pop();
@@ -382,7 +410,7 @@ impl Instance {
                 self.strokes = all;
             }
             // Without the pieces the rest is as it was, less what was cut.
-            Edit::Cut { removed, added } => {
+            Edit::Cut { removed, added, .. } => {
                 let mut added = added.into_iter().peekable();
                 let mut at = 0;
                 self.strokes.retain(|_| {
@@ -408,12 +436,36 @@ impl Instance {
     /// came between: one sweep of the eraser is one step to undo. Returns how
     /// many strokes it cut.
     pub fn erase(&mut self, from: Point, to: Point, half: (f32, f32), more: bool) -> usize {
+        self.erase_box(from, to, half, None, more, INK_TOLERANCE)
+    }
+
+    /// 同一触点连续命中的编辑可以合并，交错的编辑各自撤销。
+    pub(crate) fn erase_sweep(
+        &mut self,
+        from: Point,
+        to: Point,
+        half: (f32, f32),
+        sweep: EraseSweep,
+        tolerance: f32,
+    ) {
+        self.erase_box(from, to, half, Some(sweep), true, tolerance);
+    }
+
+    fn erase_box(
+        &mut self,
+        from: Point,
+        to: Point,
+        half: (f32, f32),
+        sweep: Option<EraseSweep>,
+        more: bool,
+        tolerance: f32,
+    ) -> usize {
         let ground = Swept::new(from, to, half);
         let cuts: Vec<(usize, Vec<Stroke>)> = self
             .strokes
             .iter()
             .enumerate()
-            .filter_map(|(at, s)| Some((at, cut(s, &ground)?)))
+            .filter_map(|(at, s)| Some((at, cut(s, &ground, tolerance)?)))
             .collect();
         if cuts.is_empty() {
             return 0;
@@ -421,11 +473,11 @@ impl Instance {
         let n = cuts.len();
         // Strokes the cut before took out, by where they were, and where what
         // it left of them is now.
-        let last = self
-            .history
-            .pop_if(|e| more && matches!(e, Edit::Cut { .. }));
+        let last = self.history.pop_if(|e| {
+            more && matches!(e, Edit::Cut { sweep: previous, .. } if *previous == sweep)
+        });
         let (mut removed, before) = match last {
-            Some(Edit::Cut { removed, added }) => (removed, added),
+            Some(Edit::Cut { removed, added, .. }) => (removed, added),
             _ => (vec![], vec![]),
         };
         let mut before = before.into_iter().peekable();
@@ -469,7 +521,11 @@ impl Instance {
             removed.extend(taken);
             removed.sort_by_key(|(at, _)| *at);
         }
-        self.record(Edit::Cut { removed, added });
+        self.record(Edit::Cut {
+            removed,
+            added,
+            sweep,
+        });
         n
     }
 
@@ -555,14 +611,15 @@ const SHORTEST_PIECE: f32 = 0.5;
 const GRAZE: f32 = 0.01;
 
 /// 计算擦除后的笔画片段。未碰到墨迹时返回 `None`。
-fn cut(stroke: &Stroke, ground: &Swept) -> Option<Vec<Stroke>> {
+fn cut(stroke: &Stroke, ground: &Swept, tolerance: f32) -> Option<Vec<Stroke>> {
     let points = &stroke.points;
     let pressure = |k: usize| stroke.pressure.get(k).or(stroke.pressure.last()).copied();
     let radius = |p: Option<f32>| stroke.width.max(0.0) * 0.5 * p.map_or(1.0, pressure_scale);
+    let min_radius = tolerance * (0.1 / INK_TOLERANCE);
     match points.len() {
         0 => return None,
         1 => {
-            let r = radius(pressure(0));
+            let r = radius(pressure(0)).max(min_radius);
             return ground.clip(points[0], points[0], r, r).map(|_| vec![]);
         }
         _ => {}
@@ -585,6 +642,11 @@ fn cut(stroke: &Stroke, ground: &Swept) -> Option<Vec<Stroke>> {
     let (mut pieces, mut piece) = (Vec::new(), Vec::new());
     let mut traveled = stroke.start_distance;
     let mut piece_start = traveled;
+    let taper = ink_taper_width(stroke.width, tolerance);
+    let tapers = traveled < taper
+        && points[1..]
+            .iter()
+            .any(|&p| distance(points[0], p) > tolerance);
     // 损坏的恢复文件可能含有极端坐标，片段的起笔距离仍需可序列化。
     let advance = |distance: f32, segment: f32| (distance + segment).min(f32::MAX);
     let mut touched = false;
@@ -598,16 +660,41 @@ fn cut(stroke: &Stroke, ground: &Swept) -> Option<Vec<Stroke>> {
             (p, pa.zip(pb).map(|(pa, pb)| pa + (pb - pa) * t))
         };
         let len = distance(a, b);
-        let hit = ground
-            .clip(a, b, radius(pa), radius(pb))
-            .and_then(|(t0, t1)| {
-                if len <= GRAZE {
-                    return Some((0.0, 1.0));
+        let next = advance(traveled, len);
+        let mut ra = radius(pa);
+        let mut rb = radius(pb);
+        let hit = if tapers && traveled < taper {
+            ra *= ink_taper_factor(traveled, taper);
+            if next > taper {
+                // 首段可能跨过渐粗范围，和绘制一样在到达正常线宽处断成两段。
+                let t = (taper - traveled) / len;
+                let (middle, p) = at(t);
+                let rm = radius(p).max(min_radius);
+                let left = ground
+                    .clip(a, middle, ra.max(min_radius), rm)
+                    .map(|(t0, t1)| (t0 * t, t1 * t));
+                let right = ground
+                    .clip(middle, b, rm, rb.max(min_radius))
+                    .map(|(t0, t1)| (t + t0 * (1.0 - t), t + t1 * (1.0 - t)));
+                match (left, right) {
+                    (Some((t0, _)), Some((_, t1))) => Some((t0, t1)),
+                    (left, right) => left.or(right),
                 }
-                let t0 = if t0 * len < GRAZE { 0.0 } else { t0 };
-                let t1 = if (1.0 - t1) * len < GRAZE { 1.0 } else { t1 };
-                ((t1 - t0) * len >= GRAZE).then_some((t0, t1))
-            });
+            } else {
+                rb *= ink_taper_factor(next, taper);
+                ground.clip(a, b, ra.max(min_radius), rb.max(min_radius))
+            }
+        } else {
+            ground.clip(a, b, ra.max(min_radius), rb.max(min_radius))
+        };
+        let hit = hit.and_then(|(t0, t1)| {
+            if len <= GRAZE {
+                return Some((0.0, 1.0));
+            }
+            let t0 = if t0 * len < GRAZE { 0.0 } else { t0 };
+            let t1 = if (1.0 - t1) * len < GRAZE { 1.0 } else { t1 };
+            ((t1 - t0) * len >= GRAZE).then_some((t0, t1))
+        });
         if piece.is_empty() && hit.is_none_or(|(t0, _)| t0 > 0.0) {
             piece_start = traveled;
             piece.push((a, pa));
@@ -627,7 +714,7 @@ fn cut(stroke: &Stroke, ground: &Swept) -> Option<Vec<Stroke>> {
                 }
             }
         }
-        traveled = advance(traveled, len);
+        traveled = next;
     }
     if !touched {
         return None;
@@ -929,6 +1016,10 @@ impl Session {
         if target.is_full() {
             return self.enter_fullscreen(id);
         }
+        // 半屏只能和另外两格共存，四格时连占用一格的落点也不能交换。
+        if target.is_half() && self.cells.len() > 3 {
+            return Err(SessionError::CannotReflow);
+        }
         let overlaps: Vec<usize> = self
             .cells
             .iter()
@@ -954,9 +1045,6 @@ impl Session {
             return Ok(());
         }
         if target.is_half() && overlaps.len() > 1 {
-            if self.cells.len() > 3 {
-                return Err(SessionError::CannotReflow);
-            }
             let other = if target.x < 0.25 {
                 Area::RIGHT
             } else {
@@ -1556,6 +1644,18 @@ mod tests {
     }
 
     #[test]
+    fn erasing_respects_the_width_of_the_tapered_start() {
+        let mut i = Instance::new(1, Source::Live);
+        i.pen_begin(0, at(0.0, 0.0), 0xff00ff00, 20.0, None);
+        i.pen_append(0, at(100.0, 0.0), None);
+        i.pen_end(0);
+        assert_eq!(erase_at(&mut i, 0.0, 7.0, 1.0, false), 0);
+        assert_eq!(erase_at(&mut i, 0.0, 1.5, 1.0, false), 1);
+        assert!(i.strokes[0].start_distance > 0.0);
+        assert_eq!(erase_at(&mut i, 40.0, 7.0, 1.0, false), 1);
+    }
+
+    #[test]
     fn undo_keeps_the_latest_steps_only() {
         let mut i = Instance::new(1, Source::Live);
         for k in 0..UNDO_LIMIT + 6 {
@@ -1662,6 +1762,9 @@ mod tests {
             );
         }
         assert_eq!(s.cells()[0].instance.strokes.len(), 1);
+        let before = s.clone();
+        assert_eq!(s.apply_drop(a, Area::LEFT), Err(SessionError::CannotReflow));
+        assert_eq!(s, before);
         assert_eq!(s.add_comparison(Source::Live), Err(SessionError::Full));
     }
 }

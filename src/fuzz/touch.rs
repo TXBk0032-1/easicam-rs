@@ -174,7 +174,12 @@ fn random_contacts_keep_strokes_and_gestures_in_step() {
                 9 | 10 => {
                     let canceled = rng.chance(0.2);
                     log.push(format!("up {id} {canceled}"));
-                    t.up(&mut s, id, canceled);
+                    if canceled {
+                        t.forget(&mut s, id);
+                    } else {
+                        let r = t.contacts.get(&id).map(|c| c.region).unwrap_or(pictures[0]);
+                        t.finish(&mut s, &set, id, sample(&mut rng, &r, time));
+                    }
                 }
                 11 => {
                     log.push("undo".into());
@@ -187,13 +192,16 @@ fn random_contacts_keep_strokes_and_gestures_in_step() {
                 _ => match rng.below(4) {
                     0 => {
                         log.push("clear".into());
-                        s.current_mut().clear();
+                        let picture = s.current().id;
+                        t.clear_ink(&mut s, picture);
                     }
                     1 => {
-                        // The window removes a picture; its contacts go.
+                        // 画面移除后，它的触点停止。
                         if let Some(cell) = s.cells().first().map(|c| c.id()) {
                             log.push(format!("remove {cell}"));
                             s.remove_cell(cell);
+                            let regions_after_removal = regions(&s);
+                            t.settle_changed_regions(&mut s, &regions_after_removal);
                         }
                     }
                     2 => {

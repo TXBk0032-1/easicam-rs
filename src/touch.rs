@@ -21,7 +21,7 @@
 
 use crate::canvas::Rect;
 use crate::ink_predict::Predictor;
-use crate::session::{Point, Session, ViewTransform};
+use crate::session::{EraseSweep, INK_TOLERANCE, Point, Session, ViewTransform};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -118,8 +118,9 @@ struct Contact {
     last: Sample,
     /// How far it has moved, in window pixels.
     travel: f32,
-    /// It erased something: later erasing joins that undo step.
-    erased: bool,
+    sweep: Option<EraseSweep>,
+    /// 手掌和笔的橡皮头不随工具切换。
+    independent_eraser: bool,
     at: Instant,
     tip: Predictor,
     /// When its last sample came, to predict only while it moves.
@@ -227,22 +228,49 @@ impl Touches {
         if was.is_none_or(|t| t == settings.tool) {
             return;
         }
-        for (k, c) in &mut self.contacts {
-            let by_tool = match c.role {
+        self.still_contacts(session, |c| match c.role {
+            Role::Ink => true,
+            Role::Erase(_) => !c.independent_eraser,
+            Role::Gesture => settings.tool == Tool::Eraser,
+            Role::Resting => false,
+        });
+    }
+
+    /// 清掉目标画面的已完成笔画和正写的笔画，原触点抬起前不再写。
+    pub fn clear_ink(&mut self, session: &mut Session, picture: u64) {
+        if let Some(i) = session.instance_mut(picture) {
+            i.clear();
+        }
+        self.still_contacts(session, |c| c.region.id == picture && c.role == Role::Ink);
+    }
+
+    /// 布局或画面尺寸变了，按旧坐标开始的触点在这里收笔或停止。
+    pub fn settle_changed_regions(&mut self, session: &mut Session, regions: &[Region]) -> bool {
+        self.still_contacts(session, |c| !regions.contains(&c.region))
+    }
+
+    fn still_contacts(&mut self, session: &mut Session, stop: impl Fn(&Contact) -> bool) -> bool {
+        let mut changed = false;
+        let mut moving = Vec::new();
+        for (id, c) in &mut self.contacts {
+            if c.role == Role::Resting || !stop(c) {
+                continue;
+            }
+            changed = true;
+            match std::mem::replace(&mut c.role, Role::Resting) {
                 Role::Ink => {
                     if let Some(i) = session.instance_mut(c.region.id) {
-                        i.pen_end(*k);
+                        i.pen_end(*id);
                     }
-                    true
                 }
-                // 手掌的橡皮比工具的大，笔的橡皮头按下时就标明了。
-                Role::Erase(size) => size == settings.eraser && !c.down.eraser,
-                Role::Gesture | Role::Resting => false,
-            };
-            if by_tool {
-                c.role = Role::Resting;
+                Role::Gesture => moving.push(c.region.id),
+                _ => {}
             }
         }
+        for picture in moving {
+            self.rebase(picture);
+        }
+        changed
     }
 
     pub fn down(
@@ -299,11 +327,13 @@ impl Touches {
             }
             (Tool::Pen, _) => Role::Ink,
         };
+        let mut independent_eraser = device == Device::Pen && s.eraser;
         if device == Device::Touch
             && role != Role::Resting
             && let Some(r) = palm(settings, s.contact)
         {
             role = Role::Erase(r);
+            independent_eraser = true;
         }
         if device == Device::Pen && role == Role::Ink {
             // The hand holding the pen often touches first: what it was doing
@@ -340,7 +370,8 @@ impl Touches {
                 down: s,
                 last: s,
                 travel: 0.0,
-                erased: false,
+                sweep: matches!(role, Role::Erase(_)).then(EraseSweep::new),
+                independent_eraser,
                 at: now,
                 tip: Predictor::default(),
                 arrived: now,
@@ -350,7 +381,7 @@ impl Touches {
             // Joining a gesture moves nothing until the contacts move.
             self.rebase(picture);
         } else {
-            self.act(session, settings, id, s.point);
+            self.act(session, settings, id, None);
         }
     }
 
@@ -370,6 +401,8 @@ impl Touches {
             && let Some(r) = palm(settings, s.contact)
         {
             let was = std::mem::replace(&mut c.role, Role::Erase(r));
+            c.sweep = Some(EraseSweep::new());
+            c.independent_eraser = true;
             match was {
                 Role::Ink => {
                     if let Some(i) = session.instance_mut(picture) {
@@ -380,11 +413,11 @@ impl Touches {
                 _ => {}
             }
         }
-        self.act(session, settings, id, from);
+        self.act(session, settings, id, Some(from));
     }
 
-    /// Do what contact `id` does on reaching its last sample from `from`.
-    fn act(&mut self, session: &mut Session, settings: &Settings, id: u32, from: Point) {
+    /// 处理最新采样。没有上一个位置表示刚落下。
+    fn act(&mut self, session: &mut Session, settings: &Settings, id: u32, from: Option<Point>) {
         let Some(c) = self.contacts.get_mut(&id) else {
             return;
         };
@@ -396,7 +429,7 @@ impl Touches {
         match c.role {
             Role::Ink => {
                 let (q, scale) = to_image(&i.transform, &c.region, s.point);
-                if i.pending().any(|(p, _)| p == id) {
+                if from.is_some() {
                     i.pen_append(id, q, s.pressure);
                 } else {
                     i.pen_begin(id, q, settings.color, settings.width / scale, s.pressure);
@@ -408,19 +441,46 @@ impl Touches {
             Role::Erase((w, h)) => {
                 // All the way it went, so a fast hand leaves nothing behind;
                 // upright on screen is upright in the image turned on its side.
-                let (a, scale) = to_image(&i.transform, &c.region, from);
+                let (a, scale) = to_image(&i.transform, &c.region, from.unwrap_or(s.point));
                 let (b, _) = to_image(&i.transform, &c.region, s.point);
                 let (w, h) = if i.transform.quarter_turns % 2 == 1 {
                     (h, w)
                 } else {
                     (w, h)
                 };
-                let n = i.erase(a, b, (w * 0.5 / scale, h * 0.5 / scale), c.erased);
-                c.erased |= n > 0;
+                if let Some(sweep) = c.sweep {
+                    i.erase_sweep(
+                        a,
+                        b,
+                        (w * 0.5 / scale, h * 0.5 / scale),
+                        sweep,
+                        INK_TOLERANCE / scale,
+                    );
+                }
             }
             Role::Gesture => self.apply(session, picture),
             Role::Resting => {}
         }
+    }
+
+    /// 合入抬手位置。设备在抬笔时报告的零压感沿用最后一个有效值。
+    pub(crate) fn finish(
+        &mut self,
+        session: &mut Session,
+        settings: &Settings,
+        id: u32,
+        mut sample: Sample,
+    ) {
+        self.retool(session, settings);
+        if let Some(c) = self.contacts.get_mut(&id)
+            && c.role != Role::Resting
+            && dist(c.last.point, sample.point) > INK_TOLERANCE
+        {
+            sample.pressure = sample.pressure.filter(|&p| p > 0.0);
+            let from = std::mem::replace(&mut c.last, sample).point;
+            self.act(session, settings, id, Some(from));
+        }
+        self.up(session, id, false);
     }
 
     /// End contact `id`: its stroke is kept, or dropped when `canceled`.
@@ -571,6 +631,98 @@ mod tests {
 
     fn image_under(s: &Session, r: &Region, p: Point) -> Point {
         to_image(&s.current().transform, r, p).0
+    }
+
+    #[test]
+    fn lifting_includes_a_new_end_without_a_zero_pressure_tail() {
+        let (mut s, r) = board();
+        let mut t = Touches::default();
+        let mut down = at(100.0, 100.0, 0.0);
+        down.pressure = Some(0.7);
+        let mut up = at(125.0, 100.0, 10.0);
+        up.pressure = Some(0.0);
+        t.down(&mut s, &PEN, r, 1, Device::Pen, down);
+        t.finish(&mut s, &PEN, 1, up);
+        assert_eq!(s.current().strokes[0].points, [down.point, up.point]);
+        assert_eq!(s.current().strokes[0].pressure, [0.7, 0.7]);
+
+        t.down(&mut s, &PEN, r, 2, Device::Pen, down);
+        t.finish(&mut s, &PEN, 2, down);
+        assert_eq!(s.current().strokes[1].points, [down.point]);
+        assert_eq!(s.current().strokes[1].pressure, [0.7]);
+    }
+
+    #[test]
+    fn clear_and_layout_change_stop_the_original_touch() {
+        let (mut s, r) = board();
+        let mut t = Touches::default();
+        let down = at(100.0, 100.0, 0.0);
+        let up = at(125.0, 100.0, 10.0);
+        t.down(&mut s, &PEN, r, 1, Device::Pen, down);
+        t.clear_ink(&mut s, r.id);
+        t.moved(&mut s, &PEN, 1, up);
+        t.finish(&mut s, &PEN, 1, up);
+        assert_eq!(s.current().visible_strokes().count(), 0);
+        assert!(!s.current_mut().undo());
+
+        t.down(&mut s, &PEN, r, 2, Device::Pen, down);
+        assert!(t.settle_changed_regions(
+            &mut s,
+            &[Region {
+                rect: Rect::new(500.0, 0.0, 500.0, 500.0),
+                ..r
+            }],
+        ));
+        t.finish(&mut s, &PEN, 2, up);
+        assert_eq!(s.current().strokes[0].points, [down.point]);
+    }
+
+    #[test]
+    fn choosing_eraser_stops_a_moving_contact() {
+        let (mut s, r) = board();
+        let mut t = Touches::default();
+        let moving = Settings {
+            tool: Tool::Move,
+            ..PEN
+        };
+        let eraser = Settings {
+            tool: Tool::Eraser,
+            ..PEN
+        };
+        t.down(&mut s, &moving, r, 1, Device::Touch, at(100.0, 100.0, 0.0));
+        t.finish(&mut s, &moving, 1, at(130.0, 100.0, 10.0));
+        assert_eq!(s.current().transform.pan_x, 30.0);
+        t.down(&mut s, &moving, r, 1, Device::Touch, at(130.0, 100.0, 10.0));
+        let before = s.current().transform;
+        t.retool(&mut s, &eraser);
+        t.moved(&mut s, &eraser, 1, at(200.0, 100.0, 20.0));
+        assert_eq!(s.current().transform, before);
+        assert_eq!(t.role(1), Some(Role::Resting));
+        assert_eq!(t.moving().count(), 0);
+    }
+
+    #[test]
+    fn a_returning_eraser_keeps_its_undo_separate_from_another_contact() {
+        let (mut s, r) = board();
+        let mut t = Touches::default();
+        for y in [100.0, 200.0, 300.0] {
+            t.down(&mut s, &PEN, r, 0, Device::Mouse, at(100.0, y, 0.0));
+            t.finish(&mut s, &PEN, 0, at(900.0, y, 10.0));
+        }
+        let original = s.current().strokes.clone();
+        let eraser = Settings {
+            tool: Tool::Eraser,
+            ..PEN
+        };
+        t.down(&mut s, &eraser, r, 1, Device::Touch, at(500.0, 100.0, 20.0));
+        let first = s.current().strokes.clone();
+        t.down(&mut s, &eraser, r, 2, Device::Touch, at(800.0, 300.0, 30.0));
+        let second = s.current().strokes.clone();
+        t.finish(&mut s, &eraser, 1, at(500.0, 200.0, 40.0));
+        for expected in [&second, &first, &original] {
+            assert!(s.current_mut().undo());
+            assert_eq!(&s.current().strokes, expected);
+        }
     }
 
     #[test]
