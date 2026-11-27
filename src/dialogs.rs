@@ -1,13 +1,16 @@
 use std::io;
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Controls::Dialogs::*;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW,
-    SHGetPathFromIDListW, StrCmpLogicalW,
+    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
+    FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileSaveDialog, IFileSaveDialog, SHBrowseForFolderW,
+    SHGetPathFromIDListW, SIGDN_FILESYSPATH, StrCmpLogicalW,
 };
-use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::core::{HRESULT, HSTRING, PCWSTR, PWSTR, w};
 
 /// `*.a;*.b` for the extensions.
 fn patterns(extensions: &[&str]) -> String {
@@ -60,24 +63,21 @@ pub fn open_imports(owner: HWND) -> Vec<PathBuf> {
     paths
 }
 
-/// 为原格式副本选择位置，照片扩展名需与实际格式匹配。
+/// 为原格式副本选择位置，扩展名需与实际格式匹配。
 pub fn save_copy(owner: HWND, source: &Path) -> io::Result<Option<PathBuf>> {
     let flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
-    let video = crate::storage::is_video_path(source);
     let extension = copy_extension(source)?;
     let extension = extension.as_str();
+    if crate::storage::is_video_path(source) {
+        return save_video_copy(owner, source, extension);
+    }
     let extensions: &[&str] = match extension {
         "jpg" => &["jpg", "jpeg"],
         _ => std::slice::from_ref(&extension),
     };
-    let (title, label) = if video {
-        ("保存视频", "视频")
-    } else {
-        ("选择照片", "图片文件")
-    };
     let spec = Spec {
-        title,
-        filter: format!("{label}\0{}\0\0", patterns(extensions)),
+        title: "选择照片",
+        filter: format!("图片文件\0{}\0\0", patterns(extensions)),
         index: 1,
         default_extension: extension,
     };
@@ -88,21 +88,52 @@ pub fn save_copy(owner: HWND, source: &Path) -> io::Result<Option<PathBuf>> {
     else {
         return Ok(None);
     };
-    if video && path.extension().is_none() {
-        return Ok(Some(path.with_extension(extension)));
-    }
-    if !video {
-        validate_copy_path(&path, extensions)?;
-    }
+    validate_copy_path(&path, extensions)?;
+    Ok(Some(path))
+}
+
+/// 保存对话框在确认覆盖前追加完整扩展名，包括四字符的 .rmvb。
+fn save_video_copy(owner: HWND, source: &Path, extension: &str) -> io::Result<Option<PathBuf>> {
+    let dialog: IFileSaveDialog =
+        unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)? };
+    let pattern = HSTRING::from(format!("*.{extension}"));
+    let extension_wide = HSTRING::from(extension);
+    let name = HSTRING::from(source.file_name().unwrap_or(source.as_os_str()));
+    let path = unsafe {
+        dialog.SetTitle(w!("保存视频"))?;
+        dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+            pszName: w!("视频"),
+            pszSpec: PCWSTR(pattern.as_ptr()),
+        }])?;
+        dialog.SetDefaultExtension(&extension_wide)?;
+        dialog.SetFileName(&name)?;
+        let flags = dialog.GetOptions()?;
+        dialog.SetOptions(
+            flags | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST,
+        )?;
+        match dialog.Show(Some(owner)) {
+            Ok(()) => {}
+            Err(e) if e.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        let raw = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = PathBuf::from(std::ffi::OsString::from_wide(raw.as_wide()));
+        CoTaskMemFree(Some(raw.as_ptr().cast()));
+        path
+    };
+    validate_copy_path(&path, &[extension])?;
     Ok(Some(path))
 }
 
 fn copy_extension(source: &Path) -> io::Result<String> {
+    if crate::storage::is_video_path(source) {
+        return Ok(path_extension(source).into());
+    }
     let extension = path_extension(source).to_ascii_lowercase();
     if extension == "jpeg" {
         return Ok("jpg".into());
     }
-    if IMAGE_EXTENSIONS.contains(&extension.as_str()) || crate::storage::is_video_path(source) {
+    if IMAGE_EXTENSIONS.contains(&extension.as_str()) {
         return Ok(extension);
     }
     // 旧版本导入的图片可能使用 .img 后缀。读取文件头确定副本的扩展名。
@@ -237,12 +268,16 @@ mod tests {
             ("2.bmp", "bmp"),
             ("3.mp4", "mp4"),
             ("4.jpeg", "jpg"),
+            ("5.AVI", "AVI"),
+            ("6.rmvb", "rmvb"),
         ] {
             assert_eq!(copy_extension(Path::new(source)).unwrap(), extension);
         }
         assert!(validate_copy_path(Path::new("作业.PNG"), &["png"]).is_ok());
         assert!(validate_copy_path(Path::new("作业.jpg"), &["png"]).is_err());
         assert!(validate_copy_path(Path::new("作业.jpeg"), &["jpg", "jpeg"]).is_ok());
+        assert!(validate_copy_path(Path::new("演示.mKv"), &["MKV"]).is_ok());
+        assert!(validate_copy_path(Path::new("演示.mp4"), &["MKV"]).is_err());
     }
 
     #[test]
