@@ -19,8 +19,8 @@ const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 /// boards its undo steps keep, can pass the state files' limit by far.
 const MAX_RECOVERY_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: u64 = 100_000_000;
-const MAX_CLOCK_GAP_DAYS: i64 = 7;
 const STALE_TEMP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const CONFIG_AUTHORITY: &str = "active-config.json";
 const CONFIG_FILES: [&str; 5] = [
     "settings.json",
     "managed-photos.json",
@@ -78,6 +78,9 @@ pub struct SavedPhoto {
 /// counts as a video, by extension.
 pub const VIDEO_EXTENSIONS: [&str; 8] = ["rm", "rmvb", "wmv", "avi", "mp4", "3gp", "mkv", "flv"];
 
+/// 视频海报与播放画面共用的画布尺寸。
+pub const VIDEO_PAGE: (u32, u32) = (1280, 720);
+
 /// Whether `path` names a video by its extension, as 4419 tells them apart.
 pub fn is_video_path(path: &Path) -> bool {
     path.extension()
@@ -121,7 +124,7 @@ struct ManagedPhoto {
     // 扫描只按目录和文件名推断归属，自动清理须跳过这类条目。
     #[serde(default)]
     inferred: bool,
-    // 校正保留期的起算日，侧栏仍显示原来的拍摄时间。
+    // 兼容旧登记表中已校正的保留期起算日。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retention_start: Option<String>,
 }
@@ -148,6 +151,7 @@ struct Registry {
 struct StoreState {
     settings: Settings,
     registry: Registry,
+    registry_needs_save: bool,
     recovery_available: bool,
 }
 
@@ -161,6 +165,22 @@ pub struct Recovery<T> {
 #[derive(Serialize, Deserialize)]
 struct SessionMarker {
     unclean: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ConfigAuthority {
+    generation: u64,
+    migrated: bool,
+}
+
+impl ConfigAuthority {
+    fn data_dir(&self, root: &Path) -> PathBuf {
+        if self.migrated {
+            root.join(format!("config-{}", self.generation))
+        } else {
+            root.to_owned()
+        }
+    }
 }
 
 impl Store {
@@ -205,12 +225,16 @@ impl Store {
             }
             registry => (registry?.unwrap_or_default(), false),
         };
-        if (rebuild_pending(&mut registry) || damaged)
-            && let Err(e) = persist_registry(&root, &registry)
-            && !cfg!(test)
-        {
-            crate::diagnostic!("照片登记表恢复结果未保存：{e}");
-        }
+        let registry_needs_save = if rebuild_pending(&mut registry) || damaged {
+            persist_registry(&root, &registry).is_err_and(|e| {
+                if !cfg!(test) {
+                    crate::diagnostic!("照片登记表恢复结果未保存：{e}");
+                }
+                true
+            })
+        } else {
+            false
+        };
         // A marker cut short by a power cut was being written while the
         // program ran: the session it belongs to did not end cleanly.
         let recovery_available = match read_json::<SessionMarker>(&root.join("session.json")) {
@@ -226,6 +250,7 @@ impl Store {
             state: Arc::new(Mutex::new(StoreState {
                 settings,
                 registry,
+                registry_needs_save,
                 recovery_available,
             })),
         };
@@ -358,7 +383,12 @@ impl Store {
                 io::Error::new(io::ErrorKind::InvalidInput, "video has no usable extension")
             })?;
         let duration_ms = duration.as_millis().min(u64::MAX as u128) as u64;
-        self.copy_managed(source, &extension, (width, height), Some(duration_ms))
+        self.copy_managed(
+            source,
+            &extension,
+            (width, height),
+            (duration_ms > 0).then_some(duration_ms),
+        )
     }
 
     /// Copy `source` byte for byte to a new managed `extension` file and
@@ -454,7 +484,9 @@ impl Store {
             Managed::Unavailable => return Err(unavailable_error()),
         }
         registry.photos.remove(index);
-        self.publish_registry(registry, true)?;
+        if let Err(error) = self.publish_registry(registry, true) {
+            crate::diagnostic!("照片已删除，登记表将在下次维护时重写：{error}");
+        }
         Ok(true)
     }
 
@@ -538,7 +570,7 @@ impl Store {
         recovery.and(cleanup)
     }
 
-    fn finish_recovery(&self) -> io::Result<()> {
+    pub(crate) fn finish_recovery(&self) -> io::Result<()> {
         let _writer = self.writers.recovery.lock().map_err(lock_error)?;
         self.state.lock().map_err(lock_error)?.recovery_available = false;
         let marker = self.write_marker(false);
@@ -546,21 +578,25 @@ impl Store {
         marker.and(remove)
     }
 
-    fn maintain_registry(&self) -> io::Result<()> {
+    pub(crate) fn maintain_registry(&self) -> io::Result<()> {
         let _writer = self.writers.registry.lock().map_err(lock_error)?;
-        let (mut registry, settings) = {
+        let (mut registry, settings, needs_save) = {
             let state = self.state.lock().map_err(lock_error)?;
-            (state.registry.clone(), state.settings.clone())
+            (
+                state.registry.clone(),
+                state.settings.clone(),
+                state.registry_needs_save,
+            )
         };
         let retention_days = settings.retention_days;
         let today = Local::now().date_naive();
         let today_key = today.format("%Y-%m-%d").to_string();
         let rebuilt = rebuild_pending(&mut registry);
-        if observe_clock(&mut registry, retention_days, today) {
+        if !observe_cleanup_date(&mut registry, today) {
             return self.publish_registry(registry, false);
         }
         if registry.last_cleanup_day.as_deref() == Some(today_key.as_str()) {
-            if rebuilt {
+            if rebuilt || needs_save {
                 self.publish_registry(registry, false)?;
             }
             return Ok(());
@@ -585,7 +621,9 @@ impl Store {
             registry.last_cleanup_day = previous_day;
         }
         // 删除已经发生，即使登记表暂时写不进磁盘，列表也应反映结果。
-        self.state.lock().map_err(lock_error)?.registry = registry;
+        let mut state = self.state.lock().map_err(lock_error)?;
+        state.registry = registry;
+        state.registry_needs_save = persisted.is_err();
         cleanup.and(persisted)
     }
 
@@ -628,12 +666,7 @@ impl Store {
             })?
             .to_owned();
         let _writer = self.writers.registry.lock().map_err(lock_error)?;
-        let (mut registry, retention_days) = {
-            let state = self.state.lock().map_err(lock_error)?;
-            (state.registry.clone(), state.settings.retention_days)
-        };
-        let today = Local::now().date_naive();
-        observe_clock(&mut registry, retention_days, today);
+        let mut registry = self.state.lock().map_err(lock_error)?.registry.clone();
         registry.photos.push(ManagedPhoto {
             id: photo.id,
             photo_root: photo_root.to_owned(),
@@ -643,7 +676,7 @@ impl Store {
             height: photo.height,
             duration_ms: photo.duration_ms,
             inferred: false,
-            retention_start: (photo.created.date_naive() != today).then(|| today.to_string()),
+            retention_start: None,
         });
         if let Err(err) = self.publish_registry(registry, false) {
             let _ = fs::remove_file(path);
@@ -655,7 +688,9 @@ impl Store {
     fn publish_registry(&self, registry: Registry, files_already_changed: bool) -> io::Result<()> {
         let persisted = persist_registry(&self.root, &registry);
         if persisted.is_ok() || files_already_changed {
-            self.state.lock().map_err(lock_error)?.registry = registry;
+            let mut state = self.state.lock().map_err(lock_error)?;
+            state.registry = registry;
+            state.registry_needs_save = persisted.is_err();
         }
         persisted
     }
@@ -729,24 +764,76 @@ fn config_dir() -> io::Result<PathBuf> {
     select_config_dir(&candidates)
 }
 
-/// Old installations may have a protected roaming directory. Use a writable
-/// per-user location, then the portable directory, without requiring elevation.
+/// 首次回退后继续使用当前权威目录，直到它也无法写入。
 fn select_config_dir(candidates: &[PathBuf]) -> io::Result<PathBuf> {
-    let mut failures = Vec::new();
-    for (index, root) in candidates.iter().enumerate() {
-        match writable_directory(root) {
-            Ok(()) => {
-                for prior in &candidates[..index] {
-                    migrate_readable_config(prior, root)?;
+    let authority = candidates
+        .iter()
+        .filter_map(
+            |root| match read_json::<ConfigAuthority>(&root.join(CONFIG_AUTHORITY)) {
+                Ok(Some(authority)) => Some((root, authority)),
+                Ok(None) => None,
+                Err(error) => {
+                    if !matches!(
+                        error.kind(),
+                        io::ErrorKind::NotADirectory | io::ErrorKind::PermissionDenied
+                    ) {
+                        crate::diagnostic!("无法读取配置目录标记 {}：{error}", root.display());
+                    }
+                    None
                 }
-                return Ok(root.clone());
+            },
+        )
+        .max_by_key(|(_, authority)| authority.generation);
+    let mut failures = Vec::new();
+    let sources = if let Some((root, authority)) = authority.as_ref() {
+        let data = authority.data_dir(root);
+        // 权威数据目录应已存在，缺失时不探测创建空目录。
+        if data.is_dir() {
+            match writable_config(&data) {
+                Ok(()) => return Ok(data),
+                Err(error) => failures.push(format!("{}：{error}", data.display())),
             }
+        }
+        vec![data]
+    } else {
+        legacy_config_dirs(candidates)?
+    };
+
+    let generation = authority.as_ref().map_or_else(unique_id, |(_, old)| {
+        unique_id().max(old.generation.saturating_add(1))
+    });
+    for root in candidates {
+        if let Err(error) = writable_directory(root) {
+            failures.push(format!("{}：{error}", root.display()));
+            continue;
+        }
+        let migrated = match sources.as_slice() {
+            [] => false,
+            [source] => source != root,
+            _ => true,
+        };
+        if !migrated && let Err(error) = writable_config_files(root) {
+            failures.push(format!("{}：{error}", root.display()));
+            continue;
+        }
+        let active = ConfigAuthority {
+            generation,
+            migrated,
+        };
+        let data = active.data_dir(root);
+        let result = if migrated {
+            migrate_config(&sources, &data, root, &active)
+        } else {
+            write_json_atomic(&root.join(CONFIG_AUTHORITY), &active)
+        };
+        match result {
+            Ok(()) => return Ok(data),
             Err(error) => failures.push(format!("{}：{error}", root.display())),
         }
     }
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
-        format!("没有可写的配置目录（{}）", failures.join("；")),
+        format!("无法启用配置目录（{}）", failures.join("；")),
     ))
 }
 
@@ -761,36 +848,155 @@ fn writable_directory(root: &Path) -> io::Result<()> {
     fs::remove_file(probe)
 }
 
-fn migrate_readable_config(from: &Path, to: &Path) -> io::Result<()> {
-    for name in [
-        "settings.json",
-        "managed-photos.json",
-        "session.json",
-        "recovery.json",
-    ] {
-        let target = to.join(name);
-        if target.exists() {
-            continue;
-        }
-        let bytes = match fs::read(from.join(name)) {
-            Ok(bytes) => bytes,
-            Err(error)
-                if matches!(
+fn writable_config(root: &Path) -> io::Result<()> {
+    writable_directory(root)?;
+    writable_config_files(root)
+}
+
+fn writable_config_files(root: &Path) -> io::Result<()> {
+    for name in CONFIG_FILES {
+        let path = root.join(name);
+        match OpenOptions::new().write(true).open(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(io::Error::new(
                     error.kind(),
-                    io::ErrorKind::NotFound
-                        | io::ErrorKind::PermissionDenied
-                        | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                continue;
+                    format!("检查 {} 的写权限：{error}", path.display()),
+                ));
             }
+        }
+    }
+    Ok(())
+}
+
+fn legacy_config_dirs(candidates: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+    let mut sources = Vec::new();
+    for root in candidates {
+        for name in CONFIG_FILES {
+            if config_modified(&root.join(name))?.is_some() {
+                sources.push(root.clone());
+                break;
+            }
+        }
+    }
+    Ok(sources)
+}
+
+fn config_modified(path: &Path) -> io::Result<Option<SystemTime>> {
+    match fs::metadata(path) {
+        Ok(meta) => meta.modified().map(Some),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::NotADirectory
+                    | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn newest_config_root<'a>(sources: &'a [PathBuf], names: &[&str]) -> io::Result<Option<&'a Path>> {
+    let mut newest = None;
+    for root in sources {
+        for name in names {
+            if let Some(modified) = config_modified(&root.join(name))?
+                && newest.is_none_or(|(time, _)| modified > time)
+            {
+                newest = Some((modified, root.as_path()));
+            }
+        }
+    }
+    Ok(newest.map(|(_, root)| root))
+}
+
+fn migrate_config(
+    sources: &[PathBuf],
+    data: &Path,
+    root: &Path,
+    active: &ConfigAuthority,
+) -> io::Result<()> {
+    if let [source] = sources
+        && !source.is_dir()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("当前配置目录不可读取：{}", source.display()),
+        ));
+    }
+    // 先在独立子目录准备完整数据，最后原子发布标记。中断或写入失败时继续识别旧目录。
+    fs::create_dir(data)?;
+    let result = (|| {
+        // 旧版若已分裂，设置和登记分别取最新副本。恢复快照须与同目录的会话标记一起取用。
+        for names in [
+            &["settings.json"][..],
+            &["managed-photos.json"],
+            &["session.json", "recovery.json"],
+            &["gpu-upload.json"],
+        ] {
+            if let Some(source) = newest_config_root(sources, names)? {
+                for name in names {
+                    let input = source.join(name);
+                    let mut input = match File::open(&input) {
+                        Ok(file) => file,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(error),
+                    };
+                    let mut output = File::create(data.join(name))?;
+                    io::copy(&mut input, &mut output)?;
+                    output.sync_all()?;
+                }
+            }
+        }
+        if sources.len() > 1
+            && let Some(primary) = newest_config_root(sources, &["managed-photos.json"])?
+            && let Ok(Some(mut registry)) = read_json::<Registry>(&data.join("managed-photos.json"))
+        {
+            merge_legacy_photos(sources, primary, &mut registry)?;
+            persist_registry(data, &registry)?;
+        }
+        write_json_atomic(&root.join(CONFIG_AUTHORITY), active)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(data);
+    }
+    result
+}
+
+fn merge_legacy_photos(
+    sources: &[PathBuf],
+    primary: &Path,
+    registry: &mut Registry,
+) -> io::Result<()> {
+    let mut ids: HashSet<_> = registry.photos.iter().map(|photo| photo.id).collect();
+    let mut paths: HashSet<_> = registry
+        .photos
+        .iter()
+        .map(|photo| photo.photo_root.join(&photo.relative_path))
+        .collect();
+    for source in sources.iter().filter(|source| source.as_path() != primary) {
+        let old = match read_json::<Registry>(&source.join("managed-photos.json")) {
+            Ok(Some(old)) => old,
+            Ok(None) => continue,
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
             Err(error) => return Err(error),
         };
-        let temp = temp_path(&target);
-        fs::write(&temp, bytes)?;
-        if let Err(error) = rename_new(&temp, &target) {
-            let _ = fs::remove_file(temp);
-            return Err(error);
+        // 只补回仍能确认在盘的照片。旧登记中的已删除项和离线项不从副本恢复。
+        for photo in old.photos {
+            if !ids.contains(&photo.id)
+                && matches!(
+                    validated_managed_path(&photo.photo_root, &photo.relative_path),
+                    Ok(Managed::File(_))
+                )
+                && paths.insert(photo.photo_root.join(&photo.relative_path))
+            {
+                ids.insert(photo.id);
+                registry.photos.push(photo);
+            }
         }
     }
     Ok(())
@@ -919,7 +1125,7 @@ fn scan_photos(photo_root: &Path) -> io::Result<Vec<ManagedPhoto>> {
             }
             let dimensions = if video {
                 // Not decoded here: the page size, which is what it shows.
-                Some(crate::video::PAGE)
+                Some(VIDEO_PAGE)
             } else {
                 image::ImageReader::open(&path)
                     .and_then(|r| r.with_guessed_format())
@@ -1074,8 +1280,8 @@ fn photo_temp(name: &str) -> bool {
             || VIDEO_EXTENSIONS.contains(&extension))
 }
 
-/// 系统日期向后拨或跨多天向前跳时，保护此前尚未过期的照片。
-fn observe_clock(registry: &mut Registry, retention: Option<u32>, today: NaiveDate) -> bool {
+/// 日期回拨时暂停清理，保留原来的起算日和最近观测日期。
+fn observe_cleanup_date(registry: &mut Registry, today: NaiveDate) -> bool {
     let previous_day = registry
         .last_observed_day
         .as_deref()
@@ -1094,28 +1300,10 @@ fn observe_clock(registry: &mut Registry, retention: Option<u32>, today: NaiveDa
                 )
                 .max()
         });
+    if previous_day.is_some_and(|previous| today < previous) {
+        return false;
+    }
     registry.last_observed_day = Some(today.to_string());
-    let Some(previous_day) = previous_day else {
-        return false;
-    };
-    let elapsed = today.signed_duration_since(previous_day).num_days();
-    let tolerated_gap = retention.map_or(MAX_CLOCK_GAP_DAYS, |days| {
-        MAX_CLOCK_GAP_DAYS.min(i64::from(days).max(1))
-    });
-    if (0..=tolerated_gap).contains(&elapsed) {
-        return false;
-    }
-    // 以跳变前的日期判断哪些照片仍在保留期，给这些照片重新计时。
-    let days = retention.unwrap_or(u32::MAX) as i64;
-    for photo in registry.photos.iter_mut().filter(|photo| !photo.inferred) {
-        let age = previous_day
-            .signed_duration_since(photo.retention_start())
-            .num_days();
-        if age <= days {
-            photo.retention_start = Some(today.to_string());
-        }
-    }
-    registry.last_cleanup_day = Some(today.format("%Y-%m-%d").to_string());
     true
 }
 
@@ -1483,8 +1671,9 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[cfg(windows)]
     #[test]
-    fn config_fallback_preserves_photos_and_existing_destination_settings() {
+    fn config_fallback_stays_active_after_the_primary_recovers() {
         let (old, root) = temp_store();
         let source = root.join("original.png");
         RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]))
@@ -1492,18 +1681,137 @@ mod tests {
             .unwrap();
         let photo = old.import_photo(&source).unwrap();
         old.save_settings(old.settings()).unwrap();
-        old.finish_session().unwrap();
+        old.save_recovery(&1).unwrap();
+        let primary = old.data_dir().to_owned();
         let fallback = root.join("fallback-config");
-        fs::create_dir_all(&fallback).unwrap();
-        migrate_readable_config(&root.join("config"), &fallback).unwrap();
-        let reopened = Store::at(&fallback, startup_settings(&fallback).unwrap()).unwrap();
+        let candidates = [primary.clone(), fallback.clone()];
+        assert_eq!(select_config_dir(&candidates).unwrap(), primary);
+
+        let original_settings = primary.join("settings.json");
+        let permissions = fs::metadata(&original_settings).unwrap().permissions();
+        let mut read_only = permissions.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&original_settings, read_only).unwrap();
+        let active = select_config_dir(&candidates).unwrap();
+        assert!(active.starts_with(&fallback));
+        let reopened = Store::at(&active, startup_settings(&active).unwrap()).unwrap();
         assert_eq!(reopened.list_photos(), vec![photo]);
+        assert_eq!(reopened.load_recovery::<u8>().unwrap(), Some(1));
         let mut settings = reopened.settings();
         settings.retention_days = None;
         reopened.save_settings(settings).unwrap();
-        migrate_readable_config(&root.join("config"), &fallback).unwrap();
-        assert_eq!(startup_settings(&fallback).unwrap().retention_days, None);
-        assert!(root.join("config/settings.json").is_file());
+        reopened.finish_session().unwrap();
+
+        fs::set_permissions(&original_settings, permissions).unwrap();
+        assert_eq!(select_config_dir(&candidates).unwrap(), active);
+        let settings = startup_settings(&active).unwrap();
+        assert_eq!(settings.retention_days, None);
+        let back = Store::at(&active, settings).unwrap();
+        assert_eq!(back.load_recovery::<u8>().unwrap(), None);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_config_migration_does_not_publish_empty_state() {
+        let (store, root) = temp_store();
+        store.save_settings(store.settings()).unwrap();
+        let primary = store.data_dir().to_owned();
+        let fallback = root.join("fallback-config");
+        let candidates = [primary.clone(), fallback.clone()];
+        assert_eq!(select_config_dir(&candidates).unwrap(), primary);
+        let blocked = primary.join("recovery.json");
+        fs::create_dir(&blocked).unwrap();
+
+        assert!(select_config_dir(&candidates).is_err());
+        assert!(!fallback.join(CONFIG_AUTHORITY).exists());
+        assert_eq!(fs::read_dir(&fallback).unwrap().count(), 0);
+
+        fs::remove_dir(&blocked).unwrap();
+        assert_eq!(select_config_dir(&candidates).unwrap(), primary);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn legacy_split_keeps_live_photos_and_the_newest_session() {
+        use std::fs::FileTimes;
+
+        let (first, root) = temp_store();
+        let primary = first.data_dir().to_owned();
+        let fallback = root.join("fallback-config");
+        let second = Store::at(&fallback, first.settings()).unwrap();
+        let pixels = Pixels {
+            data: vec![0; 4],
+            width: 1,
+            height: 1,
+        };
+        let old_photo = first.save_photo(pixels.clone(), 0, false).unwrap();
+        let deleted = first.save_photo(pixels.clone(), 0, false).unwrap();
+        fs::remove_file(deleted.path).unwrap();
+        let new_photo = second.save_photo(pixels, 0, false).unwrap();
+        first.save_settings(first.settings()).unwrap();
+        let mut settings = second.settings();
+        settings.retention_days = None;
+        second.save_settings(settings).unwrap();
+        first.save_recovery(&1).unwrap();
+        second.finish_session().unwrap();
+        for name in [
+            "settings.json",
+            "managed-photos.json",
+            "session.json",
+            "recovery.json",
+        ] {
+            File::options()
+                .write(true)
+                .open(primary.join(name))
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(SystemTime::now() - STALE_TEMP_AGE))
+                .unwrap();
+        }
+
+        let active = select_config_dir(&[primary, fallback]).unwrap();
+        let store = Store::at(&active, startup_settings(&active).unwrap()).unwrap();
+        assert_eq!(store.settings().retention_days, None);
+        assert_eq!(store.list_photos(), [old_photo, new_photo]);
+        assert_eq!(store.load_recovery::<u8>().unwrap(), None);
+        assert_eq!(store.state.lock().unwrap().registry.photos.len(), 2);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn delete_succeeds_when_registry_write_must_be_retried() {
+        let (store, root) = temp_store();
+        let photo = store
+            .save_photo(
+                Pixels {
+                    data: vec![0; 4],
+                    width: 1,
+                    height: 1,
+                },
+                0,
+                false,
+            )
+            .unwrap();
+        store.finish_session().unwrap();
+        let registry = store.data_dir().join("managed-photos.json");
+        let backup = root.join("registry-backup.json");
+        fs::rename(&registry, &backup).unwrap();
+        fs::create_dir(&registry).unwrap();
+
+        assert!(store.delete_photo(photo.id).unwrap());
+        assert!(!photo.path.exists());
+        assert!(store.list_photos().is_empty());
+        assert!(store.state.lock().unwrap().registry_needs_save);
+
+        fs::remove_dir(&registry).unwrap();
+        fs::rename(backup, &registry).unwrap();
+        store.finish_session().unwrap();
+        assert!(
+            read_json::<Registry>(&registry)
+                .unwrap()
+                .unwrap()
+                .photos
+                .is_empty()
+        );
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1888,12 +2196,12 @@ mod tests {
     }
 
     #[test]
-    fn retention_restarts_for_recent_photos_after_large_clock_changes() {
+    fn retention_uses_the_original_date_after_normal_inactivity() {
         let (store, root) = temp_store();
         let photo_root = store.settings().photo_dir;
         let now = Local::now();
         let days = chrono::TimeDelta::days;
-        let created = now - days(400);
+        let created = now - days(20);
         let relative_path = PathBuf::from(created.format("%Y-%m-%d").to_string()).join("1.jpg");
         let path = photo_root.join(&relative_path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1913,24 +2221,15 @@ mod tests {
             last_cleanup_day: Some(now.format("%Y-%m-%d").to_string()),
             ..Registry::default()
         };
-        let before_reset = now.date_naive();
-        let reset = created.date_naive();
-        let corrected = before_reset + days(1);
-        assert!(observe_clock(&mut registry, Some(180), reset));
-        assert!(observe_clock(&mut registry, Some(180), corrected));
-        assert_eq!(registry.photos[0].retention_start(), corrected);
-        assert_eq!(registry.photos[0].created, created);
-        let tomorrow = corrected + days(1);
-        assert!(!observe_clock(&mut registry, Some(180), tomorrow));
-        cleanup_expired(&mut registry, Some(180), tomorrow).unwrap();
-        assert!(path.exists());
-        assert!(observe_clock(
+        assert!(!observe_cleanup_date(
             &mut registry,
-            Some(180),
-            tomorrow + days(365)
+            now.date_naive() - days(1)
         ));
-        cleanup_expired(&mut registry, Some(180), tomorrow + days(366)).unwrap();
-        assert!(path.exists());
+        let after_inactivity = now.date_naive() + days(161);
+        assert!(observe_cleanup_date(&mut registry, after_inactivity));
+        assert_eq!(registry.photos[0].retention_start(), created.date_naive());
+        cleanup_expired(&mut registry, Some(180), after_inactivity).unwrap();
+        assert!(!path.exists());
         let _ = fs::remove_dir_all(root);
     }
 }
