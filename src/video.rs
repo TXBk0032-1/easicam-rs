@@ -19,9 +19,11 @@
 use crate::storage::Pixels;
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(any(not(target_vendor = "win7"), test))]
+use std::sync::mpsc::Receiver;
 #[cfg(not(target_vendor = "win7"))]
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;

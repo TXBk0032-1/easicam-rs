@@ -7,7 +7,7 @@ use crate::storage::Pixels;
 use std::io;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
 
@@ -207,6 +207,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::mpsc::channel;
     use std::thread;
+    use std::time::Duration;
 
     #[test]
     fn legacy_backend_probes_seeks_and_rewinds() {
