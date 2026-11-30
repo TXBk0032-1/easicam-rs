@@ -1073,7 +1073,7 @@ fn bgra_to_rgba(pixels: &Pixels) -> io::Result<RgbaImage> {
 }
 
 fn oriented_dimensions(width: u32, height: u32, quarter_turns: u8) -> (u32, u32) {
-    if quarter_turns % 2 == 0 {
+    if quarter_turns.is_multiple_of(2) {
         (width, height)
     } else {
         (height, width)
@@ -2115,7 +2115,9 @@ mod tests {
             width: 2,
             height: 3,
             data: source_rgba
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .flat_map(|rgba| [rgba[2], rgba[1], rgba[0], rgba[3]])
                 .collect(),
         };
@@ -2134,7 +2136,9 @@ mod tests {
                 };
                 let expected_bgra: Vec<_> = expected
                     .as_raw()
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .flat_map(|rgba| [rgba[2], rgba[1], rgba[0], rgba[3]])
                     .collect();
                 let (expected_width, expected_height) = expected.dimensions();
