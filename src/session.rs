@@ -61,6 +61,74 @@ pub struct Stroke {
     pub id: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StrokeBounds {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+}
+
+impl StrokeBounds {
+    fn point(point: Point) -> Option<Self> {
+        (point.x.is_finite() && point.y.is_finite()).then_some(Self {
+            left: point.x as f64,
+            top: point.y as f64,
+            right: point.x as f64,
+            bottom: point.y as f64,
+        })
+    }
+
+    fn from_points(points: &[Point]) -> Option<Self> {
+        let (&first, rest) = points.split_first()?;
+        let mut bounds = Self::point(first)?;
+        for &point in rest {
+            if !bounds.include(point) {
+                return None;
+            }
+        }
+        Some(bounds)
+    }
+
+    fn include(&mut self, point: Point) -> bool {
+        if !(point.x.is_finite() && point.y.is_finite()) {
+            return false;
+        }
+        let (x, y) = (point.x as f64, point.y as f64);
+        self.left = self.left.min(x);
+        self.top = self.top.min(y);
+        self.right = self.right.max(x);
+        self.bottom = self.bottom.max(y);
+        true
+    }
+
+    fn intersects(self, other: Self, margin: f32) -> bool {
+        if !margin.is_finite() {
+            return true;
+        }
+        let margin = margin as f64;
+        self.right + margin >= other.left
+            && self.left - margin <= other.right
+            && self.bottom + margin >= other.top
+            && self.top - margin <= other.bottom
+    }
+}
+
+impl Stroke {
+    fn bounds(&self) -> Option<StrokeBounds> {
+        StrokeBounds::from_points(&self.points)
+    }
+
+    fn may_intersect(&self, ground: &Swept, tolerance: f32) -> bool {
+        let (Some(stroke), Some(ground)) = (self.bounds(), ground.bounds) else {
+            // 几何数据无效或为空时，交给精确算法处理。
+            return true;
+        };
+        let max_radius = (self.width.max(0.0) * 0.5 * 1.75).max(tolerance * (0.1 / INK_TOLERANCE));
+        stroke.intersects(ground, max_radius)
+    }
+}
+
 fn is_zero(value: &f32) -> bool {
     *value == 0.0
 }
@@ -345,17 +413,15 @@ impl Instance {
         pressure: Option<f32>,
     ) {
         self.cancel_stroke(pointer);
-        self.pending.push((
-            pointer,
-            Stroke {
-                points: vec![point],
-                pressure: pressure.into_iter().collect(),
-                color,
-                width: width.max(0.1),
-                start_distance: 0.0,
-                id: stroke_id(),
-            },
-        ));
+        let stroke = Stroke {
+            points: vec![point],
+            pressure: pressure.into_iter().collect(),
+            color,
+            width: width.max(0.1),
+            start_distance: 0.0,
+            id: stroke_id(),
+        };
+        self.pending.push((pointer, stroke));
     }
     /// A pressure-less sample of a stroke with pressure keeps the last one.
     pub fn pen_append(&mut self, pointer: u32, point: Point, pressure: Option<f32>) {
@@ -465,7 +531,12 @@ impl Instance {
             .strokes
             .iter()
             .enumerate()
-            .filter_map(|(at, s)| Some((at, cut(s, &ground, tolerance)?)))
+            .filter_map(|(at, s)| {
+                s.may_intersect(&ground, tolerance)
+                    .then(|| cut(s, &ground, tolerance))
+                    .flatten()
+                    .map(|pieces| (at, pieces))
+            })
             .collect();
         if cuts.is_empty() {
             return 0;
@@ -547,6 +618,7 @@ impl Instance {
 struct Swept {
     planes: [(f64, f64, f64); 6],
     count: usize,
+    bounds: Option<StrokeBounds>,
 }
 
 impl Swept {
@@ -572,7 +644,23 @@ impl Swept {
         } else {
             4
         };
-        Self { planes, count }
+        let bounds = (fx.is_finite()
+            && fy.is_finite()
+            && tx.is_finite()
+            && ty.is_finite()
+            && hx.is_finite()
+            && hy.is_finite())
+        .then_some(StrokeBounds {
+            left: fx.min(tx) - hx,
+            top: fy.min(ty) - hy,
+            right: fx.max(tx) + hx,
+            bottom: fy.max(ty) + hy,
+        });
+        Self {
+            planes,
+            count,
+            bounds,
+        }
     }
 
     /// The part of the segment from `a` to `b` that comes within `ra` (at `a`)
@@ -1413,6 +1501,110 @@ mod tests {
             .iter()
             .map(|s| (x(&s.points[0]), x(s.points.last().unwrap())))
             .collect()
+    }
+
+    #[test]
+    fn eraser_prefilter_skips_distant_strokes_and_keeps_pressure_edges() {
+        let mut i = Instance::new(1, Source::Live);
+        for k in 0..128 {
+            let x = 1_000.0 + k as f32 * 20.0;
+            i.pen_begin(0, at(x, 1_000.0), 0xff00ff00, 2.0, None);
+            for n in 1..64 {
+                i.pen_append(0, at(x + n as f32, 1_000.0), None);
+            }
+            i.pen_end(0);
+        }
+        i.pen_begin(0, at(0.0, 0.0), 0xffff0000, 12.0, Some(1.0));
+        i.pen_append(0, at(100.0, 0.0), Some(1.0));
+        i.pen_end(0);
+
+        let original = i.strokes.clone();
+        let ground = Swept::new(at(50.0, 8.0), at(50.0, 8.0), (0.1, 0.1));
+        let candidates = i
+            .strokes
+            .iter()
+            .filter(|stroke| stroke.may_intersect(&ground, INK_TOLERANCE))
+            .count();
+        assert_eq!(candidates, 1);
+        let exact_hits = i
+            .strokes
+            .iter()
+            .filter(|stroke| cut(stroke, &ground, INK_TOLERANCE).is_some())
+            .count();
+        assert_eq!(exact_hits, candidates);
+        let total_segments: usize = i.strokes.iter().map(|stroke| stroke.points.len() - 1).sum();
+        let candidate_segments: usize = i
+            .strokes
+            .iter()
+            .filter(|stroke| stroke.may_intersect(&ground, INK_TOLERANCE))
+            .map(|stroke| stroke.points.len() - 1)
+            .sum();
+        assert_eq!(total_segments - candidate_segments, 128 * 63);
+
+        assert_eq!(erase_at(&mut i, 50.0, 8.0, 0.1, false), 1);
+        assert!(i.strokes.len() > original.len());
+        assert!(i.undo());
+        assert_eq!(i.strokes, original);
+    }
+
+    #[test]
+    fn eraser_prefilter_covers_width_pressure_taper_and_tolerance_extremes() {
+        let widths = [0.1, 2.0, 64.0];
+        let pressures = [None, Some(0.0), Some(1.0)];
+        let tolerances = [0.01, INK_TOLERANCE, 4.0];
+        let sweeps = [
+            Swept::new(at(0.0, 0.0), at(0.0, 0.0), (0.0, 0.0)),
+            Swept::new(at(5.0, -2.0), at(5.0, 2.0), (0.1, 0.1)),
+            Swept::new(at(0.0, 4.0), at(10.0, 4.0), (0.0, 0.0)),
+            Swept::new(at(0.0, 30.0), at(10.0, 30.0), (1.0, 1.0)),
+        ];
+        for width in widths {
+            for pressure in pressures {
+                let mut i = Instance::new(1, Source::Live);
+                i.pen_begin(0, at(0.0, 0.0), 0xff00ff00, width, pressure);
+                i.pen_append(0, at(10.0, 0.0), pressure.map(|p| 1.0 - p));
+                i.pen_end(0);
+                for tolerance in tolerances {
+                    for (ground_index, ground) in sweeps.iter().enumerate() {
+                        if cut(&i.strokes[0], ground, tolerance).is_some() {
+                            assert!(
+                                i.strokes[0].may_intersect(ground, tolerance),
+                                "width={width}, pressure={pressure:?}, tolerance={tolerance}, ground_index={ground_index}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn eraser_prefilter_remains_conservative_after_public_point_mutation() {
+        let mut i = Instance::new(1, Source::Live);
+        i.pen_begin(0, at(1_000.0, 1_000.0), 0xff00ff00, 2.0, None);
+        i.pen_end(0);
+
+        let ground = Swept::new(at(0.0, 0.0), at(0.0, 0.0), (0.1, 0.1));
+        assert!(!i.strokes[0].may_intersect(&ground, INK_TOLERANCE));
+        // 直接改公开坐标后，粗筛仍需基于当前点集计算。
+        i.strokes[0].points[0] = at(0.0, 0.0);
+        assert!(i.strokes[0].may_intersect(&ground, INK_TOLERANCE));
+
+        assert_eq!(erase_at(&mut i, 0.0, 0.0, 0.1, false), 1);
+        assert!(i.strokes.is_empty());
+    }
+
+    #[test]
+    fn deserialized_strokes_use_current_points_for_eraser_bounds() {
+        let saved = r#"{"id":1,"source":"Live","transform":{"zoom":1.0,"pan_x":0.0,
+            "pan_y":0.0,"quarter_turns":0,"mirror":false},"strokes":[{"points":[[0.0,0.0]],
+            "color":4278190080,"width":12.0,"pressure":[1.0]}],"history":[]}"#;
+        let mut i: Instance = serde_json::from_str(saved).unwrap();
+        let original = i.strokes.clone();
+        assert_eq!(erase_at(&mut i, 0.0, 8.8, 0.1, false), 1);
+        assert!(i.strokes.is_empty());
+        assert!(i.undo());
+        assert_eq!(i.strokes, original);
     }
 
     #[test]

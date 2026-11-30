@@ -1344,9 +1344,11 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                         }
                         // While a button is down, replay the moves Windows merged.
                         _ if ui.pressed(0) => {
-                            for (p, ms) in mouse_trail(hwnd, lp, true) {
-                                ui.pointer_move(hwnd, 0, sample(p, ms));
-                            }
+                            let samples: Vec<_> = mouse_trail(hwnd, lp, true)
+                                .into_iter()
+                                .map(|(p, ms)| sample(p, ms))
+                                .collect();
+                            ui.pointer_moves(hwnd, 0, &samples);
                         }
                         _ => ui.pointer_move(hwnd, 0, sample(p, now)),
                     });
@@ -1369,11 +1371,7 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                         // A contact the digitizer gives up on may say so on
                         // an update rather than on lifting.
                         _ if canceled => ui.pointer_up(hwnd, id, last, true),
-                        _ => {
-                            for s in samples {
-                                ui.pointer_move(hwnd, id, s);
-                            }
-                        }
+                        _ => ui.pointer_moves(hwnd, id, &samples),
                     });
                 }
                 LRESULT(0)
@@ -2863,6 +2861,24 @@ impl Ui {
         self.sync_touch_regions();
         let settings = self.touch_settings();
         self.touches.moved(&mut self.session, &settings, id, s);
+        self.invalidate(hwnd);
+    }
+    /// 按顺序处理一批 Windows 历史样本；触控状态逐样本更新，布局同步和重绘只做一次。
+    fn pointer_moves(&mut self, hwnd: HWND, id: u32, samples: &[Sample]) {
+        if samples.is_empty() {
+            return;
+        }
+        if !self.touches.contains(id) {
+            for &sample in samples {
+                self.pointer_move(hwnd, id, sample);
+            }
+            return;
+        }
+        self.sync_touch_regions();
+        let settings = self.touch_settings();
+        for &sample in samples {
+            self.touches.moved(&mut self.session, &settings, id, sample);
+        }
         self.invalidate(hwnd);
     }
     /// Pointer `id` lifted; `canceled` when the system took it away, which
