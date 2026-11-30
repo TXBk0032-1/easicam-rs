@@ -304,19 +304,37 @@ impl Store {
         quarter_turns: u8,
         mirror: bool,
     ) -> io::Result<SavedPhoto> {
-        let mut image = bgra_to_rgba(&pixels)?;
-        if mirror {
-            image = image::imageops::flip_horizontal(&image);
-        }
-        image = match quarter_turns % 4 {
-            1 => image::imageops::rotate90(&image),
-            2 => image::imageops::rotate180(&image),
-            3 => image::imageops::rotate270(&image),
-            _ => image,
+        self.save_photo_inner(pixels, quarter_turns, mirror, false)
+            .map(|(photo, _)| photo)
+    }
+
+    /// Save a captured frame and return its display-ready pixels without
+    /// decoding the JPEG that was just written.
+    pub fn save_photo_with_preview(
+        &self,
+        pixels: Pixels,
+        quarter_turns: u8,
+        mirror: bool,
+    ) -> io::Result<(SavedPhoto, Pixels)> {
+        let (photo, preview) = self.save_photo_inner(pixels, quarter_turns, mirror, true)?;
+        Ok((photo, preview.expect("preview requested")))
+    }
+
+    fn save_photo_inner(
+        &self,
+        pixels: Pixels,
+        quarter_turns: u8,
+        mirror: bool,
+        retain_preview: bool,
+    ) -> io::Result<(SavedPhoto, Option<Pixels>)> {
+        let (width, height) = oriented_dimensions(pixels.width, pixels.height, quarter_turns);
+        let (image, preview) = if retain_preview {
+            let preview = orient_bgra(pixels, quarter_turns, mirror)?;
+            (rgb_from_bgra(&preview)?, Some(preview))
+        } else {
+            (oriented_rgb(&pixels, quarter_turns, mirror)?, None)
         };
-        let width = image.width();
-        let height = image.height();
-        let dyn_image = DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(image).to_rgb8());
+        let dyn_image = DynamicImage::ImageRgb8(image);
         let (id, photo_root, path, created) = self.new_photo_path("jpg")?;
         let temp = temp_path(&path);
         let result = (|| {
@@ -345,7 +363,7 @@ impl Store {
         if result.is_err() {
             let _ = fs::remove_file(&temp);
         }
-        result
+        result.map(|photo| (photo, preview))
     }
 
     /// Copies a supported image into the managed photo tree after validating
@@ -1029,24 +1047,111 @@ fn startup_settings(root: &Path) -> io::Result<Settings> {
     Ok(settings)
 }
 
+fn valid_pixel_count(pixels: &Pixels) -> io::Result<usize> {
+    let count = (pixels.width as usize)
+        .checked_mul(pixels.height as usize)
+        .filter(|&count| {
+            pixels.width != 0
+                && pixels.height != 0
+                && count as u64 <= MAX_IMAGE_PIXELS
+                && count.checked_mul(4) == Some(pixels.data.len())
+        })
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid BGRA frame dimensions")
+        })?;
+    Ok(count)
+}
+
 fn bgra_to_rgba(pixels: &Pixels) -> io::Result<RgbaImage> {
-    let expected = pixels.width as usize * pixels.height as usize * 4;
-    if pixels.width == 0
-        || pixels.height == 0
-        || expected != pixels.data.len()
-        || pixels.width as u64 * pixels.height as u64 > MAX_IMAGE_PIXELS
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid BGRA frame dimensions",
-        ));
-    }
-    let mut rgba = Vec::with_capacity(expected);
-    for px in pixels.data.as_chunks::<4>().0 {
-        rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    let count = valid_pixel_count(pixels)?;
+    let mut rgba = Vec::with_capacity(count * 4);
+    for pixel in pixels.data.as_chunks::<4>().0 {
+        rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
     }
     RgbaImage::from_raw(pixels.width, pixels.height, rgba)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid BGRA frame"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid RGBA frame"))
+}
+
+fn oriented_dimensions(width: u32, height: u32, quarter_turns: u8) -> (u32, u32) {
+    if quarter_turns % 2 == 0 {
+        (width, height)
+    } else {
+        (height, width)
+    }
+}
+
+fn oriented_position(
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    quarter_turns: u8,
+    mirror: bool,
+) -> (usize, usize) {
+    let x = if mirror { width - 1 - x } else { x };
+    match quarter_turns % 4 {
+        1 => (height - 1 - y, x),
+        2 => (width - 1 - x, height - 1 - y),
+        3 => (y, width - 1 - x),
+        _ => (x, y),
+    }
+}
+
+fn orient_bgra(pixels: Pixels, quarter_turns: u8, mirror: bool) -> io::Result<Pixels> {
+    let count = valid_pixel_count(&pixels)?;
+    let (width, height) = oriented_dimensions(pixels.width, pixels.height, quarter_turns);
+    let mut data = vec![0; count * 4];
+    let source_width = pixels.width as usize;
+    let source_height = pixels.height as usize;
+    let target_width = width as usize;
+    for y in 0..source_height {
+        for x in 0..source_width {
+            let (target_x, target_y) =
+                oriented_position(x, y, source_width, source_height, quarter_turns, mirror);
+            let source = (y * source_width + x) * 4;
+            let target = (target_y * target_width + target_x) * 4;
+            data[target..target + 4].copy_from_slice(&pixels.data[source..source + 4]);
+        }
+    }
+    Ok(Pixels {
+        data,
+        width,
+        height,
+    })
+}
+
+fn oriented_rgb(pixels: &Pixels, quarter_turns: u8, mirror: bool) -> io::Result<image::RgbImage> {
+    let count = valid_pixel_count(pixels)?;
+    let (width, height) = oriented_dimensions(pixels.width, pixels.height, quarter_turns);
+    let mut rgb = vec![0; count * 3];
+    let source_width = pixels.width as usize;
+    let source_height = pixels.height as usize;
+    let target_width = width as usize;
+    for y in 0..source_height {
+        for x in 0..source_width {
+            let (target_x, target_y) =
+                oriented_position(x, y, source_width, source_height, quarter_turns, mirror);
+            let source = (y * source_width + x) * 4;
+            let target = (target_y * target_width + target_x) * 3;
+            rgb[target..target + 3].copy_from_slice(&[
+                pixels.data[source + 2],
+                pixels.data[source + 1],
+                pixels.data[source],
+            ]);
+        }
+    }
+    image::RgbImage::from_raw(width, height, rgb)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid RGB frame"))
+}
+
+fn rgb_from_bgra(pixels: &Pixels) -> io::Result<image::RgbImage> {
+    let count = valid_pixel_count(pixels)?;
+    let mut rgb = Vec::with_capacity(count * 3);
+    for pixel in pixels.data.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+    }
+    image::RgbImage::from_raw(pixels.width, pixels.height, rgb)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid RGB frame"))
 }
 
 fn image_to_pixels(image: DynamicImage) -> Pixels {
@@ -1980,7 +2085,10 @@ mod tests {
             height: 1,
             data: vec![0, 0, 255, 255, 0, 255, 0, 255],
         };
-        let photo = store.save_photo(frame, 1, true).unwrap();
+        let (photo, preview) = store.save_photo_with_preview(frame, 1, true).unwrap();
+        assert_eq!((preview.width, preview.height), (1, 2));
+        assert_eq!(&preview.data[..4], &[0, 255, 0, 255]);
+        assert_eq!(&preview.data[4..8], &[0, 0, 255, 255]);
         let pixels = Store::load_pixels(&photo.path).unwrap();
         assert_eq!((pixels.width, pixels.height), (1, 2));
         let top = &pixels.data[..4];
@@ -1993,6 +2101,70 @@ mod tests {
             bottom[2] > 200 && bottom[1] < 40,
             "bottom pixel should be red: {bottom:?}"
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn save_photo_preview_matches_oriented_bgra_for_each_turn_and_mirror() {
+        let (store, root) = temp_store();
+        let source_rgba = vec![
+            255, 0, 0, 255, 0, 255, 0, 127, 0, 0, 255, 64, 255, 255, 0, 0, 255, 0, 255, 200, 0,
+            255, 255, 255,
+        ];
+        let frame = Pixels {
+            width: 2,
+            height: 3,
+            data: source_rgba
+                .chunks_exact(4)
+                .flat_map(|rgba| [rgba[2], rgba[1], rgba[0], rgba[3]])
+                .collect(),
+        };
+
+        for quarter_turns in 0..4 {
+            for mirror in [false, true] {
+                let mut expected = RgbaImage::from_raw(2, 3, source_rgba.clone()).unwrap();
+                if mirror {
+                    expected = image::imageops::flip_horizontal(&expected);
+                }
+                expected = match quarter_turns {
+                    1 => image::imageops::rotate90(&expected),
+                    2 => image::imageops::rotate180(&expected),
+                    3 => image::imageops::rotate270(&expected),
+                    _ => expected,
+                };
+                let expected_bgra: Vec<_> = expected
+                    .as_raw()
+                    .chunks_exact(4)
+                    .flat_map(|rgba| [rgba[2], rgba[1], rgba[0], rgba[3]])
+                    .collect();
+                let (expected_width, expected_height) = expected.dimensions();
+
+                let (saved, preview) = store
+                    .save_photo_with_preview(frame.clone(), quarter_turns, mirror)
+                    .unwrap();
+                assert_eq!(
+                    (preview.width, preview.height),
+                    (expected_width, expected_height)
+                );
+                assert_eq!(preview.data, expected_bgra);
+                let decoded = Store::load_pixels(&saved.path).unwrap();
+                assert_eq!(
+                    (decoded.width, decoded.height),
+                    (preview.width, preview.height)
+                );
+                assert_eq!((saved.width, saved.height), (preview.width, preview.height));
+
+                // The original API still saves the same oriented JPEG dimensions.
+                let original_api = store
+                    .save_photo(frame.clone(), quarter_turns, mirror)
+                    .unwrap();
+                assert_eq!(
+                    (original_api.width, original_api.height),
+                    (preview.width, preview.height)
+                );
+            }
+        }
+
         let _ = fs::remove_dir_all(root);
     }
 

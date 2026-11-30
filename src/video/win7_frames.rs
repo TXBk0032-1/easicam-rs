@@ -17,13 +17,14 @@ const TICKS_PER_SECOND: u64 = 10_000_000;
 pub(super) struct VideoReader {
     reader: IMFSourceReader,
     layout: FrameLayout,
+    page: (u32, u32),
     duration: Duration,
     seek_target: Option<i64>,
     eof: bool,
 }
 
 impl VideoReader {
-    pub(super) fn open(path: &Path) -> io::Result<Self> {
+    pub(super) fn open(path: &Path, page: (u32, u32)) -> io::Result<Self> {
         let url: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let reader = unsafe {
             let mut attributes = None;
@@ -58,7 +59,7 @@ impl VideoReader {
             }
             reader
         };
-        let layout = FrameLayout::read(&reader)?;
+        let layout = FrameLayout::read(&reader, page)?;
         let duration = unsafe {
             reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
         }
@@ -74,6 +75,7 @@ impl VideoReader {
         Ok(Self {
             reader,
             layout,
+            page,
             duration,
             seek_target: None,
             eof: false,
@@ -132,7 +134,7 @@ impl VideoReader {
                     | MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0) as u32
                 != 0
             {
-                self.layout = FrameLayout::read(&self.reader)?;
+                self.layout = FrameLayout::read(&self.reader, self.page)?;
             }
             let Some(sample) = sample else {
                 continue;
@@ -159,10 +161,11 @@ struct FrameLayout {
     bytes_per_pixel: usize,
     stride: i32,
     dest: RECT,
+    page: (u32, u32),
 }
 
 impl FrameLayout {
-    fn read(reader: &IMFSourceReader) -> io::Result<Self> {
+    fn read(reader: &IMFSourceReader, page: (u32, u32)) -> io::Result<Self> {
         let (width, height, bytes_per_pixel, stride, par) = unsafe {
             let media = reader.GetCurrentMediaType(STREAM).map_err(failed)?;
             let subtype = media.GetGUID(&MF_MT_SUBTYPE).map_err(failed)?;
@@ -203,8 +206,8 @@ impl FrameLayout {
         let dest = fit(
             (display_width / divisor).max(1) as u32,
             (display_height / divisor).max(1) as u32,
-            PAGE.0,
-            PAGE.1,
+            page.0,
+            page.1,
         );
         Ok(Self {
             width: width as usize,
@@ -212,6 +215,7 @@ impl FrameLayout {
             bytes_per_pixel: bytes_per_pixel as usize,
             stride,
             dest,
+            page,
         })
     }
 
@@ -232,7 +236,7 @@ impl FrameLayout {
         {
             return Err(failed("视频画面缓冲区不完整"));
         }
-        let (page_width, page_height) = (PAGE.0 as usize, PAGE.1 as usize);
+        let (page_width, page_height) = (self.page.0 as usize, self.page.1 as usize);
         let (left, top) = (self.dest.left as usize, self.dest.top as usize);
         let (width, height) = (
             self.dest.right as usize - left,
@@ -267,8 +271,8 @@ impl FrameLayout {
         }
         Ok(Pixels {
             data,
-            width: PAGE.0,
-            height: PAGE.1,
+            width: self.page.0,
+            height: self.page.1,
         })
     }
 }
@@ -319,6 +323,7 @@ mod tests {
             bytes_per_pixel: 3,
             stride: -4,
             dest: fit(1, 2, PAGE.0, PAGE.1),
+            page: PAGE,
         };
         let source = [10, 20, 30, 0, 40, 50, 60];
         let frame = layout.render(&source).unwrap();
@@ -331,5 +336,40 @@ mod tests {
             [10, 20, 30, 255]
         );
         assert!(layout.render(&source[..6]).is_err());
+    }
+
+    #[test]
+    fn thumbnail_page_scales_the_picture_and_keeps_the_aspect_bars() {
+        let layout = FrameLayout {
+            width: 4,
+            height: 3,
+            bytes_per_pixel: 4,
+            stride: 16,
+            dest: fit(
+                4,
+                3,
+                super::super::THUMBNAIL_PAGE.0,
+                super::super::THUMBNAIL_PAGE.1,
+            ),
+            page: super::super::THUMBNAIL_PAGE,
+        };
+        let mut source = Vec::new();
+        for y in 0..3u8 {
+            for x in 0..4u8 {
+                source.extend_from_slice(&[10 + x, 20 + y, 30, 255]);
+            }
+        }
+
+        let frame = layout.render(&source).unwrap();
+        assert_eq!((frame.width, frame.height), super::super::THUMBNAIL_PAGE);
+        let pixel = |x: usize, y: usize| {
+            let at = (y * frame.width as usize + x) * 4;
+            &frame.data[at..at + 4]
+        };
+        assert_eq!(pixel(0, 45), [0, 0, 0, 255]);
+        assert_eq!(pixel(20, 45), [10, 21, 30, 255]);
+        assert_eq!(pixel(80, 45), [12, 21, 30, 255]);
+        assert_eq!(pixel(139, 45), [13, 21, 30, 255]);
+        assert_eq!(pixel(159, 45), [0, 0, 0, 255]);
     }
 }

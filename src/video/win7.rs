@@ -15,8 +15,8 @@ fn ticks(seconds: f64) -> i64 {
     (seconds * TICKS_PER_SECOND).round() as i64
 }
 
-pub(super) fn probe(path: &Path) -> io::Result<(Info, Pixels)> {
-    let mut reader = VideoReader::open(path)?;
+pub(super) fn probe(path: &Path, page: (u32, u32)) -> io::Result<(Info, Pixels)> {
+    let mut reader = VideoReader::open(path, page)?;
     let info = reader.info();
     let seconds = info.duration.as_secs_f64();
     if seconds > 0.0 {
@@ -70,7 +70,7 @@ pub(super) fn play(
     slots: &Slots,
     wake: &(impl Fn() + ?Sized),
 ) -> io::Result<()> {
-    let mut reader = VideoReader::open(path)?;
+    let mut reader = VideoReader::open(path, super::PAGE)?;
     let mut pending = reader.next_frame()?;
     if pending.is_none() {
         return Err(failed("没有视频画面"));
@@ -216,7 +216,7 @@ mod tests {
         let path = root.join("短片.avi");
         fixture::write_avi(&path, 64, 48, 10, 40);
         let mf = crate::mf::MfThread::init().unwrap();
-        let (info, poster) = probe(&path).unwrap();
+        let (info, poster) = probe(&path, crate::video::PAGE).unwrap();
         assert_eq!((poster.width, poster.height), crate::video::PAGE);
         assert!(info.duration > Duration::from_secs(2));
         assert!(
@@ -227,6 +227,18 @@ mod tests {
                 .iter()
                 .any(|pixel| pixel[0..3] != [0; 3])
         );
+        let (thumbnail_info, thumbnail) = probe(&path, crate::video::THUMBNAIL_PAGE).unwrap();
+        assert_eq!(thumbnail_info, info);
+        assert_eq!(
+            (thumbnail.width, thumbnail.height),
+            crate::video::THUMBNAIL_PAGE
+        );
+        let pixel = |x: usize, y: usize| {
+            let at = (y * thumbnail.width as usize + x) * 4;
+            &thumbnail.data[at..at + 4]
+        };
+        assert_eq!(pixel(2, 45), [0, 0, 0, 255]);
+        assert!(pixel(80, 45)[..3] != [0, 0, 0]);
         drop(mf);
 
         let (tx, rx) = channel();

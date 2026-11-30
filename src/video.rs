@@ -54,6 +54,9 @@ pub use crate::storage::{
     VIDEO_EXTENSIONS as EXTENSIONS, VIDEO_PAGE as PAGE, is_video_path as is_video,
 };
 
+/// A 16:9 poster page sized for the 160 px video-thumbnail bound.
+pub const THUMBNAIL_PAGE: (u32, u32) = (160, 90);
+
 /// 4419's `AudioFilter`: listed under 全部 but never imported.
 pub const AUDIO_EXTENSIONS: [&str; 5] = ["mp3", "wav", "wma", "ogg", "aac"];
 /// How long a file may take to open or to seek before it counts as broken.
@@ -111,6 +114,7 @@ struct Engine {
     width: u32,
     height: u32,
     duration: f64,
+    page: (u32, u32),
 }
 
 fn failed(e: impl std::fmt::Display) -> io::Error {
@@ -131,7 +135,7 @@ fn media_duration(engine: &IMFMediaEngine) -> f64 {
 impl Engine {
     /// Open `path` and wait for its size and length. The caller's thread has
     /// COM and Media Foundation started.
-    fn open(path: &Path) -> io::Result<Self> {
+    fn open(path: &Path, page: (u32, u32)) -> io::Result<Self> {
         let (tx, events) = channel();
         let notify: IMFMediaEngineNotify = Notify {
             events: Mutex::new(tx),
@@ -201,8 +205,8 @@ impl Engine {
                     .map_err(failed)
                     .map_err(shut)?;
             wic.CreateBitmap(
-                PAGE.0,
-                PAGE.1,
+                page.0,
+                page.1,
                 &GUID_WICPixelFormat32bppBGRA,
                 WICBitmapCacheOnLoad,
             )
@@ -216,6 +220,7 @@ impl Engine {
             width: w,
             height: h,
             duration,
+            page,
         })
     }
 
@@ -242,7 +247,7 @@ impl Engine {
 
     /// The current picture fitted into the page on black.
     fn frame(&self) -> io::Result<Pixels> {
-        let (pw, ph) = PAGE;
+        let (pw, ph) = self.page;
         let dest = fit(self.width, self.height, pw, ph);
         let black = MFARGB {
             rgbBlue: 0,
@@ -364,7 +369,19 @@ fn fit(w: u32, h: u32, pw: u32, ph: u32) -> RECT {
 /// Foundation started (`mf::MfThread`).
 #[cfg(not(target_vendor = "win7"))]
 pub fn probe(path: &Path) -> io::Result<(Info, Pixels)> {
-    let engine = Engine::open(path)?;
+    probe_page(path, PAGE)
+}
+
+/// Probe only the thumbnail-sized poster; ordinary import and playback keep
+/// using the full page returned by [`probe`].
+#[cfg(not(target_vendor = "win7"))]
+pub fn probe_thumbnail(path: &Path) -> io::Result<(Info, Pixels)> {
+    probe_page(path, THUMBNAIL_PAGE)
+}
+
+#[cfg(not(target_vendor = "win7"))]
+fn probe_page(path: &Path, page: (u32, u32)) -> io::Result<(Info, Pixels)> {
+    let engine = Engine::open(path, page)?;
     let seconds = (engine.duration > 0.0).then(|| {
         // 片尾的时间戳可能落在最后一个可解码画面之后。
         let before_end = engine.duration - (engine.duration * 0.10).min(0.05);
@@ -376,7 +393,17 @@ pub fn probe(path: &Path) -> io::Result<(Info, Pixels)> {
 
 #[cfg(target_vendor = "win7")]
 pub fn probe(path: &Path) -> io::Result<(Info, Pixels)> {
-    win7::probe(path)
+    probe_page(path, PAGE)
+}
+
+#[cfg(target_vendor = "win7")]
+pub fn probe_thumbnail(path: &Path) -> io::Result<(Info, Pixels)> {
+    probe_page(path, THUMBNAIL_PAGE)
+}
+
+#[cfg(target_vendor = "win7")]
+fn probe_page(path: &Path, page: (u32, u32)) -> io::Result<(Info, Pixels)> {
+    win7::probe(path, page)
 }
 
 /// What a player has reached, for the window to show.
@@ -502,7 +529,7 @@ fn play_file(
     slots: &Slots,
     wake: &(impl Fn() + ?Sized),
 ) -> io::Result<()> {
-    let engine = Engine::open(path)?;
+    let engine = Engine::open(path, PAGE)?;
     let e = &engine.engine;
     unsafe {
         let _ = e.SetVolume(volume.clamp(0.0, 1.0));
@@ -742,6 +769,8 @@ mod tests {
     fn pictures_fit_the_page_centred() {
         let r = fit(640, 480, 1280, 720);
         assert_eq!((r.left, r.top, r.right, r.bottom), (160, 0, 1120, 720));
+        let r = fit(640, 480, THUMBNAIL_PAGE.0, THUMBNAIL_PAGE.1);
+        assert_eq!((r.left, r.top, r.right, r.bottom), (20, 0, 140, 90));
         let r = fit(1920, 1080, 1280, 720);
         assert_eq!((r.left, r.top, r.right, r.bottom), (0, 0, 1280, 720));
         let r = fit(100, 400, 1280, 720);
@@ -769,6 +798,24 @@ mod tests {
             "{:?}",
             pixel(&poster, 640, 360)
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn thumbnail_probe_uses_a_bounded_page_and_regular_probe_stays_full_size() {
+        let _mf = MfThread::init().unwrap();
+        let dir = temp_dir("thumbnail-probe");
+        let path = dir.join("课堂.avi");
+        fixture::write_avi(&path, 64, 48, 10, 40);
+
+        let (info, full) = probe(&path).unwrap();
+        let (thumbnail_info, thumbnail) = probe_thumbnail(&path).unwrap();
+        assert_eq!((full.width, full.height), PAGE);
+        assert_eq!((thumbnail.width, thumbnail.height), THUMBNAIL_PAGE);
+        assert_eq!(thumbnail_info, info);
+        assert!(near(pixel(&thumbnail, 2, 45), (0, 0, 0)));
+        assert!(near(pixel(&thumbnail, 80, 45), fixture::color(20, 10)));
+
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -524,8 +524,8 @@ impl Worker {
                 let result = match job {
                     Job::Save(generation, origin, pixels, turns, mirror, send) => {
                         let photo = store
-                            .save_photo(pixels, turns, mirror)
-                            .map(photo_with_preview);
+                            .save_photo_with_preview(pixels, turns, mirror)
+                            .map(|(photo, preview)| (photo, Some(frame_of(preview))));
                         if send && let Ok((saved, _)) = &photo {
                             let path = saved.path.clone();
                             let _ = out.send(WorkResult::Photo(generation, origin, photo));
@@ -597,8 +597,7 @@ impl Worker {
                         generation,
                         photo.id,
                         if photo.is_video() {
-                            crate::video::probe(&photo.path)
-                                .and_then(|(_, poster)| Store::thumbnail_of(&poster, 160, 160))
+                            crate::video::probe_thumbnail(&photo.path).map(|(_, poster)| poster)
                         } else {
                             Store::load_thumbnail(&photo.path, 160, 160)
                         }
@@ -5032,6 +5031,49 @@ mod import_tests {
     }
 
     #[test]
+    fn save_job_returns_the_oriented_preview_with_the_saved_photo() {
+        let root = std::env::temp_dir().join(format!(
+            "easicam-save-preview-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Store::at(
+            root.join("config"),
+            crate::storage::Settings {
+                photo_dir: root.join("photos"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let worker = Worker::spawn(store.clone(), ViewHandle(0));
+        let pixels = Pixels {
+            width: 2,
+            height: 1,
+            data: vec![0, 0, 255, 255, 0, 255, 0, 255],
+        };
+        assert!(worker.submit(Job::Save(7, PhotoOrigin::Capture, pixels, 1, true, false,)));
+
+        let WorkResult::Photo(7, PhotoOrigin::Capture, Ok((photo, Some(preview)))) = next(&worker)
+        else {
+            panic!("the saved photo and its preview");
+        };
+        assert_eq!((photo.width, photo.height), (1, 2));
+        assert_eq!((preview.width, preview.height), (1, 2));
+        assert_eq!(&preview.data[..4], &[0, 255, 0, 255]);
+        assert_eq!(&preview.data[4..8], &[0, 0, 255, 255]);
+        assert_eq!(
+            Store::load_pixels(&photo.path).unwrap().height,
+            preview.height
+        );
+
+        drop(worker);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_video_of_unknown_length_shows_no_length() {
         let at = chrono::Local::now();
         let photo = |id: u64, name: &str, duration_ms| SavedPhoto {
@@ -5106,11 +5148,15 @@ mod import_tests {
             panic!("a thumbnail of the video");
         };
         assert_eq!(id, saved.id);
-        assert_eq!((thumbnail.width, thumbnail.height), (160, 90));
+        assert_eq!(
+            (thumbnail.width, thumbnail.height),
+            crate::video::THUMBNAIL_PAGE
+        );
         assert!(worker.submit(Job::Load(1, saved.clone())));
         let WorkResult::Loaded(1, _, Ok(page)) = next(&worker) else {
             panic!("the video's page");
         };
+        assert_eq!((page.width, page.height), crate::video::PAGE);
         assert_eq!(page.data, poster.data);
         drop(worker);
         let _ = std::fs::remove_dir_all(root);
