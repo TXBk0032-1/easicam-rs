@@ -1,5 +1,6 @@
 //! Native drawing adapters used by the toolbar and image-coordinate ink layers.
 use crate::canvas::{Align, Canvas, Color, Rect};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use windows::Win32::Foundation::{COLORREF, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::{Common::*, *};
@@ -23,12 +24,17 @@ pub struct D2dCanvas<'a> {
     pub ctx: &'a ID2D1DeviceContext,
     pub write: &'a IDWriteFactory,
     pub formats: &'a mut TextFormats,
+    pub(crate) brushes: RefCell<HashMap<u32, ID2D1SolidColorBrush>>,
 }
 
 impl D2dCanvas<'_> {
     fn brush(&self, c: Color) -> Option<ID2D1SolidColorBrush> {
+        if let Some(brush) = self.brushes.borrow().get(&c.0) {
+            return Some(brush.clone());
+        }
         unsafe {
-            self.ctx
+            let brush = self
+                .ctx
                 .CreateSolidColorBrush(
                     &D2D1_COLOR_F {
                         r: c.r() as f32 / 255.0,
@@ -38,7 +44,9 @@ impl D2dCanvas<'_> {
                     },
                     None,
                 )
-                .ok()
+                .ok()?;
+            self.brushes.borrow_mut().insert(c.0, brush.clone());
+            Some(brush)
         }
     }
 }

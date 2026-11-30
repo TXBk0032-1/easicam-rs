@@ -3663,6 +3663,7 @@ impl D2d {
                 ctx: &self.ctx,
                 write: &self.write,
                 formats: &mut self.formats,
+                brushes: Default::default(),
             };
             for (i, r) in &cells {
                 if countdown.is_some() || inkless == Some(i.id) {
@@ -3719,6 +3720,7 @@ impl D2d {
                             ctx: &self.ctx,
                             write: &self.write,
                             formats: &mut self.formats,
+                            brushes: Default::default(),
                         };
                         let v = InkView::new(i, r, w as f32, h as f32);
                         for (pointer, s) in i.pending() {
@@ -3730,6 +3732,7 @@ impl D2d {
                         ctx: &self.ctx,
                         write: &self.write,
                         formats: &mut self.formats,
+                        brushes: Default::default(),
                     };
                     if i.source == Source::Live {
                         model.draw_live_placeholder(&mut c, r);
@@ -3748,6 +3751,7 @@ impl D2d {
                 ctx: &self.ctx,
                 write: &self.write,
                 formats: &mut self.formats,
+                brushes: Default::default(),
             };
             if let Some(countdown) = countdown {
                 draw_countdown(&mut canvas, vr, countdown);
@@ -4387,6 +4391,38 @@ fn union(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
         (None, b) => b,
     }
 }
+
+/// 计算离屏笔迹层在窗口中的区域。静止时只保留可见笔迹加抗锯齿边距，
+/// 拖动时扩大到手势预留区，让连续平移不必每帧重建。
+fn ink_layer_area(
+    region: Rect,
+    transform: &Matrix3x2,
+    ink: Option<Rect>,
+    moving: bool,
+    max_bitmap_size: f32,
+) -> Rect {
+    let Some(ink) = ink else {
+        return Rect::new(region.x, region.y, 1.0, 1.0);
+    };
+    let bounds = map_rect(transform, ink).inflate(2.0);
+    let area = if moving {
+        let near = Rect::new(
+            region.x - region.w * MOVING_MARGIN,
+            region.y - region.h * MOVING_MARGIN,
+            region.w * (1.0 + 2.0 * MOVING_MARGIN),
+            region.h * (1.0 + 2.0 * MOVING_MARGIN),
+        );
+        overlap(bounds, near)
+    } else {
+        overlap(bounds, region)
+    };
+    match area {
+        None => Rect::new(region.x, region.y, 1.0, 1.0),
+        Some(area) if area.w < max_bitmap_size && area.h < max_bitmap_size => area,
+        Some(_) => region,
+    }
+}
+
 impl InkLayer {
     fn area(&self) -> Rect {
         Rect::new(
@@ -4447,7 +4483,8 @@ impl InkLayers {
     ) -> Result<()> {
         let view = (i.transform, r, image);
         let old = self.0.get(&i.id);
-        if old.is_none() && i.strokes.is_empty() {
+        if i.strokes.is_empty() {
+            self.0.remove(&i.id);
             return Ok(());
         }
         let now = transform_matrix(i, r, image.0, image.1);
@@ -4460,46 +4497,40 @@ impl InkLayers {
             }
             return Ok(());
         }
-        // Strokes added since go onto it while it covers the whole region.
+        // 只有新增笔画仍落在原位图内时才追加，否则从全部笔画重建。
         let ids = i.strokes.iter().map(|s| s.id);
-        let kept = old
+        let prefix = old
             .filter(|l| {
                 l.view == view
                     && l.moved.is_none()
-                    && holds(l.area(), r)
                     && ids.take(l.drawn.len()).eq(l.drawn.iter().copied())
             })
             .map(|l| l.drawn.len());
-        if kept == Some(i.strokes.len()) {
+        if prefix == Some(i.strokes.len()) {
             return Ok(());
         }
-        let ink = match (old, kept) {
+        let ink = match (old, prefix) {
             (Some(l), Some(n)) => union(l.ink, ink_box(&i.strokes[n..])),
             _ => ink_box(&i.strokes),
         };
-        // Moving, it holds the ink near the region too, so that the next
-        // frames need not draw it again.
-        let mut area = r;
-        if moving && let Some(b) = ink {
-            let near = Rect::new(
-                r.x - r.w * MOVING_MARGIN,
-                r.y - r.h * MOVING_MARGIN,
-                r.w * (1.0 + 2.0 * MOVING_MARGIN),
-                r.h * (1.0 + 2.0 * MOVING_MARGIN),
-            );
-            let max = unsafe { c.ctx.GetMaximumBitmapSize() } as f32 - 2.0;
-            if let Some(a) = overlap(map_rect(&now, b).inflate(2.0), near)
-                && a.w < max
-                && a.h < max
-            {
-                area = a;
-            }
-        }
+        let max = unsafe { c.ctx.GetMaximumBitmapSize() } as f32 - 2.0;
+        let area = ink_layer_area(r, &now, ink, moving, max);
         let origin = (area.x.floor(), area.y.floor());
         let size = (
             (area.right().ceil() - origin.0).max(1.0) as u32,
             (area.bottom().ceil() - origin.1).max(1.0) as u32,
         );
+        let kept = prefix.filter(|&n| {
+            let Some(l) = old else {
+                return false;
+            };
+            let Some(new_ink) = ink_box(&i.strokes[n..]) else {
+                return false;
+            };
+            l.origin == origin
+                && l.size == size
+                && holds(l.area(), map_rect(&now, new_ink).inflate(2.0))
+        });
         unsafe {
             let bitmap = match old {
                 Some(l) if l.size == size => l.bitmap.clone(),
@@ -5378,6 +5409,18 @@ mod d2d_tests {
     use super::*;
     use crate::theme::Metrics;
 
+    #[test]
+    fn ink_layers_use_visible_ink_bounds_when_static() {
+        let region = Rect::new(0.0, 0.0, 1200.0, 800.0);
+        let ink = Some(Rect::new(500.0, 300.0, 12.0, 20.0));
+        let area = ink_layer_area(region, &identity(), ink, false, 16_384.0);
+        assert!(area.w < 32.0 && area.h < 40.0, "{area:?}");
+        assert!(area.x >= 498.0 && area.y >= 298.0, "{area:?}");
+        let empty = ink_layer_area(region, &identity(), None, false, 16_384.0);
+        assert_eq!(empty.w, 1.0);
+        assert_eq!(empty.h, 1.0);
+    }
+
     struct Offscreen {
         ctx: ID2D1DeviceContext,
         target: ID2D1Bitmap1,
@@ -5398,6 +5441,7 @@ mod d2d_tests {
                 ctx: &o.ctx,
                 write: &o.write,
                 formats: &mut o.formats,
+                brushes: Default::default(),
             };
             for (i, align) in [Align::Left, Align::Center, Align::Right]
                 .into_iter()
@@ -5580,6 +5624,7 @@ mod d2d_tests {
                 ctx: &o.ctx,
                 write: &o.write,
                 formats: &mut o.formats,
+                brushes: Default::default(),
             };
             if let Some(l) = layers.as_deref_mut() {
                 l.update(&mut c, Some(&o.target), i, r, IMAGE, moving)
@@ -5625,6 +5670,7 @@ mod d2d_tests {
                 ctx: &o.ctx,
                 write: &o.write,
                 formats: &mut o.formats,
+                brushes: Default::default(),
             };
             // 1152 像素宽屏上是 48×72，按它 30×45 的 1.6 倍画。
             let size = eraser_px(1152.0);
@@ -5966,6 +6012,7 @@ mod d2d_tests {
                         ctx: &o.ctx,
                         write: &o.write,
                         formats: &mut o.formats,
+                        brushes: Default::default(),
                     };
                     for p in sets.iter() {
                         c.stroke_path(p, Color(0xFFFF1000), 4.0);
@@ -6006,6 +6053,7 @@ mod d2d_tests {
                             ctx: &o.ctx,
                             write: &o.write,
                             formats: &mut o.formats,
+                            brushes: Default::default(),
                         };
                         let moving = ink == Ink::Gesture;
                         layers
@@ -6035,6 +6083,7 @@ mod d2d_tests {
                         ctx: &o.ctx,
                         write: &o.write,
                         formats: &mut o.formats,
+                        brushes: Default::default(),
                     };
                     match ink {
                         Ink::Direct => draw_ink(&mut c, shown, rect, 1920.0, 1080.0, &[]),
@@ -6108,6 +6157,7 @@ mod d2d_tests {
                 ctx: &o.ctx,
                 write: &o.write,
                 formats: &mut o.formats,
+                brushes: Default::default(),
             };
             let ink = Color(0xFF2B2B2B);
             let soft = Color(0xFF7A7A7A);
@@ -6311,6 +6361,7 @@ mod d2d_tests {
                     ctx: &o.ctx,
                     write: &o.write,
                     formats: &mut o.formats,
+                    brushes: Default::default(),
                 };
                 draw_ink(&mut c, i, r, dw, dh, &[]);
                 o.ctx.PopAxisAlignedClip();
@@ -6319,6 +6370,7 @@ mod d2d_tests {
                 ctx: &o.ctx,
                 write: &o.write,
                 formats: &mut o.formats,
+                brushes: Default::default(),
             };
             model.draw_base(&mut c);
             for (id, r) in model.thumbnail_rects() {
