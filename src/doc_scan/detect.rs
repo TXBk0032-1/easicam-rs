@@ -34,6 +34,14 @@ const MIN_SIDE: f32 = 0.08;
 /// average over the four sides, at least the second.
 const MIN_SIDE_SUPPORT: f32 = 0.45;
 const MIN_MEAN_SUPPORT: f32 = 0.6;
+/// The weakest edge retained by the adaptive Canny threshold.  SC06's white
+/// base and paper can differ by only a few brightness levels.
+const MIN_EDGE_HIGH: f32 = 10.0;
+/// Distance from the picture edge at which a candidate receives full score.
+const FULL_FRAME_CLEARANCE: f32 = 0.10;
+/// Large candidates touching the frame are usually the presenter base, not
+/// the sheet being scanned.
+const LARGE_CANDIDATE_AREA: f32 = 0.55;
 
 /// The corners of the sheet in `picture`, clockwise from the top-left, in
 /// picture pixels; none when no sheet is in sight as a whole.
@@ -44,9 +52,21 @@ pub fn detect(picture: &Pixels) -> Option<Quad> {
     }
     let full = luma(packed_bgra(picture)?);
     let small = blur(&shrink(&full, w, h));
-    let edges = Edges::find(&small);
-    let lines = hough(&edges);
-    let quad = assemble(&lines, &edges)?;
+    // Keep the original threshold for normal scenes.  Only retry with a
+    // weaker edge floor when no complete sheet can be assembled.  This keeps
+    // sensor noise from becoming lines while allowing the low-contrast white
+    // paper/base boundary seen on SC06.
+    let quad = {
+        let edges = Edges::find(&small, 25.0);
+        let lines = hough(&edges);
+        if let Some(quad) = assemble(&lines, &edges) {
+            quad
+        } else {
+            let edges = Edges::find(&small, MIN_EDGE_HIGH);
+            let lines = hough(&edges);
+            assemble(&lines, &edges)?
+        }
+    };
     let (sx, sy) = (w as f32 / small.w as f32, h as f32 / small.h as f32);
     let quad = Quad(quad.0.map(|(x, y)| (x * sx, y * sy)));
     Some(refine(&full, w, h, quad, sx.max(sy)).ordered())
@@ -134,7 +154,7 @@ struct Edges {
 }
 
 impl Edges {
-    fn find(p: &Plane) -> Self {
+    fn find(p: &Plane, min_high: f32) -> Self {
         let (w, h) = (p.w, p.h);
         let mut gx = vec![0f32; w * h];
         let mut gy = vec![0f32; w * h];
@@ -190,7 +210,7 @@ impl Edges {
         }
         let k = (ridge.len() * 85 / 100).min(ridge.len() - 1);
         let (_, &mut high, _) = ridge.select_nth_unstable_by(k, f32::total_cmp);
-        let high = high.clamp(25.0, 120.0);
+        let high = high.clamp(min_high, 120.0);
         let low = high * 0.5;
         // Hysteresis: strong edges, and weaker ones joined to them.
         let mut stack: Vec<usize> = (0..w * h).filter(|&i| thin[i] >= high).collect();
@@ -440,9 +460,28 @@ fn judge(c: &[(f32, f32); 4], e: &Edges) -> Option<f32> {
             return None;
         }
         mean += s / 4.0;
-        score += s * (b.0 - a.0).hypot(b.1 - a.1);
+        // Partial support often means a line borrowed one side of the base
+        // and one side of the paper. Squaring the support makes a coherent
+        // four-sided boundary win over that mixed candidate.
+        score += s * s * (b.0 - a.0).hypot(b.1 - a.1);
     }
-    (mean >= MIN_MEAN_SUPPORT).then_some(score)
+    if mean < MIN_MEAN_SUPPORT {
+        return None;
+    }
+    // A camera mount or the white SC06 base can contribute a larger outer
+    // rectangle than the paper. Prefer a rectangle with room around all four
+    // corners, while still accepting a sheet close to the frame when it is
+    // the only supported candidate.
+    let area_share = area.abs() * 0.5 / (w * h);
+    if area_share <= LARGE_CANDIDATE_AREA {
+        return Some(score);
+    }
+    let clearance = c
+        .iter()
+        .map(|&(x, y)| x.min(y).min(w - x).min(h - y).max(0.0))
+        .fold(f32::INFINITY, f32::min);
+    let interior = (clearance / (FULL_FRAME_CLEARANCE * w.min(h))).clamp(0.0, 1.0);
+    Some(score * (0.20 + 0.80 * interior))
 }
 
 /// The share of points along `a`-`b`, its ends left out, that are on an
@@ -524,7 +563,7 @@ fn fit_side(
     let d = ((b.0 - a.0) / len, (b.1 - a.1) / len);
     let n = (-d.1, d.0);
     let at = |x: f32, y: f32| brightness(full, w, h, x, y);
-    let mut found: Vec<((f32, f32), f32)> = Vec::with_capacity(SAMPLES);
+    let mut found: Vec<((f32, f32), f32, f32)> = Vec::with_capacity(SAMPLES);
     let mut profile = Vec::with_capacity(2 * reach as usize + 1);
     for k in 0..SAMPLES {
         let t = 0.08 + 0.84 * k as f32 / (SAMPLES - 1) as f32;
@@ -559,16 +598,37 @@ fn fit_side(
             0.0
         };
         let s = (i as i32 - reach) as f32 + off;
-        found.push(((p.0 + n.0 * s, p.1 + n.1 * s), g));
+        found.push(((p.0 + n.0 * s, p.1 + n.1 * s), g, s));
     }
     let rising: f32 = found.iter().map(|f| f.1.max(0.0)).sum();
     let falling: f32 = found.iter().map(|f| (-f.1).max(0.0)).sum();
     let sign = if rising >= falling { 1.0 } else { -1.0 };
-    let mut points: Vec<(f32, f32)> = found
+    // Nearby white surfaces can produce two parallel brightness steps. Keep
+    // one coherent offset from the Hough side so different samples cannot
+    // mix the paper edge with the base edge into a false diagonal.
+    let mut offsets: Vec<f32> = found
         .iter()
         .filter(|f| f.1 * sign > 0.0)
+        .map(|f| f.2)
+        .collect();
+    if offsets.len() < 12 {
+        return None;
+    }
+    offsets.sort_by(f32::total_cmp);
+    let target = offsets[offsets.len() / 2];
+    let band = (reach as f32 * 0.45).max(2.0);
+    let mut points: Vec<(f32, f32)> = found
+        .iter()
+        .filter(|f| f.1 * sign > 0.0 && (f.2 - target).abs() <= band)
         .map(|f| f.0)
         .collect();
+    if points.len() < 12 {
+        points = found
+            .iter()
+            .filter(|f| f.1 * sign > 0.0)
+            .map(|f| f.0)
+            .collect();
+    }
     let first = fit(&points)?;
     // Once more without the points far off the first fit.
     let off =
@@ -637,6 +697,77 @@ mod tests {
             corners,
             content: Content::Text,
             light,
+        }
+    }
+
+    fn white_base_picture(w: u32, h: u32, corners: [(f32, f32); 4]) -> Pixels {
+        let mut data = vec![0; w as usize * h as usize * 4];
+        let map = super::super::warp::Homography::between(
+            corners.map(|(x, y)| (x as f64, y as f64)),
+            [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+        )
+        .unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let (u, v) = map.apply(x as f64 + 0.5, y as f64 + 0.5);
+                let base = if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
+                    244
+                } else {
+                    234
+                };
+                let noise = ((x.wrapping_mul(17) + y.wrapping_mul(31)) % 5) as i32 - 2;
+                let value = (base + noise).clamp(0, 255) as u8;
+                let i = ((y * w + x) * 4) as usize;
+                data[i..i + 4].copy_from_slice(&[value, value, value, 255]);
+            }
+        }
+        Pixels {
+            data,
+            width: w,
+            height: h,
+        }
+    }
+
+    fn nested_white_base_picture(
+        w: u32,
+        h: u32,
+        base: [(f32, f32); 4],
+        paper: [(f32, f32); 4],
+    ) -> Pixels {
+        let mut data = vec![0; w as usize * h as usize * 4];
+        let unit = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        let base_map =
+            super::super::warp::Homography::between(base.map(|(x, y)| (x as f64, y as f64)), unit)
+                .unwrap();
+        let paper_map =
+            super::super::warp::Homography::between(paper.map(|(x, y)| (x as f64, y as f64)), unit)
+                .unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let point = (x as f64 + 0.5, y as f64 + 0.5);
+                let in_base = base_map.apply(point.0, point.1);
+                let in_paper = paper_map.apply(point.0, point.1);
+                let base_inside =
+                    (0.0..1.0).contains(&in_base.0) && (0.0..1.0).contains(&in_base.1);
+                let paper_inside =
+                    (0.0..1.0).contains(&in_paper.0) && (0.0..1.0).contains(&in_paper.1);
+                let base_value = if paper_inside {
+                    246
+                } else if base_inside {
+                    236
+                } else {
+                    80
+                };
+                let noise = ((x.wrapping_mul(17) + y.wrapping_mul(31)) % 5) as i32 - 2;
+                let value = (base_value + noise).clamp(0, 255) as u8;
+                let i = ((y * w + x) * 4) as usize;
+                data[i..i + 4].copy_from_slice(&[value, value, value, 255]);
+            }
+        }
+        Pixels {
+            data,
+            width: w,
+            height: h,
         }
     }
 
@@ -746,6 +877,31 @@ mod tests {
         };
         let found = detect(&synth::picture(800, 600, &s, 5)).expect("a sheet");
         assert!(error(&found, &s.corners) < 2.0, "{found:?}");
+    }
+
+    #[test]
+    fn a_white_sheet_on_a_white_base_prefers_the_inner_boundary() {
+        let corners = [
+            (130.0, 90.0),
+            (600.0, 105.0),
+            (585.0, 450.0),
+            (120.0, 430.0),
+        ];
+        let found = detect(&white_base_picture(720, 540, corners)).expect("a sheet");
+        assert!(error(&found, &corners) < 4.0, "{found:?}");
+    }
+
+    #[test]
+    fn a_white_paper_is_not_replaced_by_the_outer_white_base() {
+        let base = [(15.0, 15.0), (705.0, 18.0), (700.0, 525.0), (18.0, 520.0)];
+        let paper = [
+            (130.0, 90.0),
+            (600.0, 105.0),
+            (585.0, 450.0),
+            (120.0, 430.0),
+        ];
+        let found = detect(&nested_white_base_picture(720, 540, base, paper)).expect("a sheet");
+        assert!(error(&found, &paper) < 5.0, "{found:?}");
     }
 
     #[test]
