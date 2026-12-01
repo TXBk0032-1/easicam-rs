@@ -4,11 +4,11 @@
 //! move its synchronous file operations to their own background executor.
 
 use chrono::{DateTime, Local, NaiveDate};
-use image::{DynamicImage, ImageFormat, RgbaImage};
+use image::{DynamicImage, GrayImage, ImageFormat, RgbImage, RgbaImage};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -520,6 +520,20 @@ impl Store {
                 io::ErrorKind::InvalidInput,
                 "empty thumbnail bounds",
             ));
+        }
+        let format = image::ImageReader::open(path)
+            .map_err(image_error)?
+            .with_guessed_format()
+            .map_err(image_error)?
+            .format();
+        let thumbnail = match format {
+            Some(ImageFormat::Jpeg) => decode_jpeg_thumbnail(path, max_width, max_height)?,
+            Some(ImageFormat::Png) => decode_png_thumbnail(path, max_width, max_height)?,
+            Some(ImageFormat::Bmp) => decode_bmp_thumbnail(path, max_width, max_height)?,
+            _ => None,
+        };
+        if let Some(thumbnail) = thumbnail {
+            return Ok(thumbnail);
         }
         let image = decode_image(path)?.thumbnail(max_width, max_height);
         Ok(image_to_pixels(image))
@@ -1183,14 +1197,295 @@ fn decode_image_as(path: &Path) -> io::Result<(DynamicImage, ImageFormat)> {
         .format()
         .ok_or_else(|| image_error("unsupported image format"))?;
     let (width, height) = reader.into_dimensions().map_err(image_error)?;
-    if width == 0 || height == 0 || width as u64 * height as u64 > MAX_IMAGE_PIXELS {
+    validate_image_dimensions(width, height)?;
+    let image = open()?.decode().map_err(image_error)?;
+    Ok((image, format))
+}
+
+fn decode_jpeg_thumbnail(
+    path: &Path,
+    max_width: u32,
+    max_height: u32,
+) -> io::Result<Option<Pixels>> {
+    let mut decoder = jpeg_decoder::Decoder::new(BufReader::new(File::open(path)?));
+    if decoder.read_info().is_err() {
+        return Ok(None);
+    }
+    let Some(info) = decoder.info() else {
+        return Ok(None);
+    };
+    let (width, height) = (u32::from(info.width), u32::from(info.height));
+    validate_image_dimensions(width, height)?;
+    let (thumbnail_width, thumbnail_height) =
+        thumbnail_dimensions(width, height, max_width, max_height);
+    if thumbnail_width > width || thumbnail_height > height {
+        return Ok(None);
+    }
+
+    let scaled_size = decoder.scale(
+        max_width.min(width).min(u16::MAX as u32) as u16,
+        max_height.min(height).min(u16::MAX as u32) as u16,
+    );
+    let Ok((scaled_width, scaled_height)) = scaled_size else {
+        return Ok(None);
+    };
+    let Some(info) = decoder.info() else {
+        return Ok(None);
+    };
+    if matches!(
+        info.pixel_format,
+        jpeg_decoder::PixelFormat::L16 | jpeg_decoder::PixelFormat::CMYK32
+    ) {
+        return Ok(None);
+    }
+    let Ok(decoded) = decoder.decode() else {
+        return Ok(None);
+    };
+    let scaled_width = u32::from(scaled_width);
+    let scaled_height = u32::from(scaled_height);
+    let image = match info.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => {
+            let Some(image) = RgbImage::from_raw(scaled_width, scaled_height, decoded) else {
+                return Ok(None);
+            };
+            DynamicImage::ImageRgb8(image)
+        }
+        jpeg_decoder::PixelFormat::L8 => {
+            let Some(image) = GrayImage::from_raw(scaled_width, scaled_height, decoded) else {
+                return Ok(None);
+            };
+            DynamicImage::ImageLuma8(image)
+        }
+        jpeg_decoder::PixelFormat::L16 | jpeg_decoder::PixelFormat::CMYK32 => return Ok(None),
+    };
+    Ok(Some(image_to_pixels(
+        image.thumbnail(max_width, max_height),
+    )))
+}
+
+fn decode_png_thumbnail(
+    path: &Path,
+    max_width: u32,
+    max_height: u32,
+) -> io::Result<Option<Pixels>> {
+    let file = File::open(path)?;
+    let mut decoder = png::Decoder::new(BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    decoder.set_ignore_text_chunk(true);
+    let Ok(mut reader) = decoder.read_info() else {
+        return Ok(None);
+    };
+    let info = reader.info();
+    let (width, height) = (info.width, info.height);
+    validate_image_dimensions(width, height)?;
+    if info.interlaced {
+        return Ok(None);
+    }
+    let (thumbnail_width, thumbnail_height) =
+        thumbnail_dimensions(width, height, max_width, max_height);
+    if thumbnail_width > width || thumbnail_height > height {
+        return Ok(None);
+    }
+    let (color_type, bit_depth) = reader.output_color_type();
+    let channels = match (color_type, bit_depth) {
+        (png::ColorType::Grayscale, png::BitDepth::Eight) => 1,
+        (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => 2,
+        (png::ColorType::Rgb, png::BitDepth::Eight) => 3,
+        (png::ColorType::Rgba, png::BitDepth::Eight) => 4,
+        _ => return Ok(None),
+    };
+
+    let x_ranges = thumbnail_ranges(width, thumbnail_width);
+    let y_ranges = thumbnail_ranges(height, thumbnail_height);
+    let mut data = Vec::with_capacity(thumbnail_width as usize * thumbnail_height as usize * 4);
+    let mut sums = vec![[0_u64; 4]; thumbnail_width as usize];
+    for (start, end) in y_ranges {
+        for _ in start..end {
+            let Ok(Some(row)) = reader.next_row() else {
+                return Ok(None);
+            };
+            let row = row.data();
+            if row.len() != width as usize * channels {
+                return Ok(None);
+            }
+            for (x, &(left, right)) in x_ranges.iter().enumerate() {
+                for pixel in
+                    row[left as usize * channels..right as usize * channels].chunks_exact(channels)
+                {
+                    let rgba = match channels {
+                        1 => [pixel[0], pixel[0], pixel[0], 255],
+                        2 => [pixel[0], pixel[0], pixel[0], pixel[1]],
+                        3 => [pixel[0], pixel[1], pixel[2], 255],
+                        4 => [pixel[0], pixel[1], pixel[2], pixel[3]],
+                        _ => unreachable!(),
+                    };
+                    for (sum, channel) in sums[x].iter_mut().zip(rgba) {
+                        *sum += u64::from(channel);
+                    }
+                }
+            }
+        }
+        let rows = end - start;
+        for (sum, &(left, right)) in sums.iter().zip(&x_ranges) {
+            let count = u64::from(right - left) * u64::from(rows);
+            let average = (*sum).map(|value| ((value + count / 2) / count) as u8);
+            data.extend_from_slice(&[average[2], average[1], average[0], average[3]]);
+        }
+        sums.fill([0; 4]);
+    }
+    Ok(Some(Pixels {
+        data,
+        width: thumbnail_width,
+        height: thumbnail_height,
+    }))
+}
+
+fn decode_bmp_thumbnail(
+    path: &Path,
+    max_width: u32,
+    max_height: u32,
+) -> io::Result<Option<Pixels>> {
+    const FILE_HEADER_SIZE: u64 = 14;
+    const INFO_HEADER_SIZE: usize = 40;
+    const READ_PIXELS: usize = 64 * 1024 / 3;
+
+    let mut file = File::open(path)?;
+    let file_length = file.metadata()?.len();
+    let mut file_header = [0; FILE_HEADER_SIZE as usize];
+    if file.read_exact(&mut file_header).is_err() || &file_header[..2] != b"BM" {
+        return Ok(None);
+    }
+    let pixel_offset = u64::from(u32::from_le_bytes(file_header[10..14].try_into().unwrap()));
+    let mut dib_header = [0; INFO_HEADER_SIZE];
+    if file.read_exact(&mut dib_header).is_err() {
+        return Ok(None);
+    }
+    let dib_size = u64::from(u32::from_le_bytes(dib_header[0..4].try_into().unwrap()));
+    if dib_size < INFO_HEADER_SIZE as u64
+        || pixel_offset < FILE_HEADER_SIZE.saturating_add(dib_size)
+    {
+        return Ok(None);
+    }
+
+    let signed_width = i32::from_le_bytes(dib_header[4..8].try_into().unwrap());
+    let signed_height = i32::from_le_bytes(dib_header[8..12].try_into().unwrap());
+    let planes = u16::from_le_bytes(dib_header[12..14].try_into().unwrap());
+    let bits_per_pixel = u16::from_le_bytes(dib_header[14..16].try_into().unwrap());
+    let compression = u32::from_le_bytes(dib_header[16..20].try_into().unwrap());
+    if signed_width <= 0
+        || signed_height == 0
+        || planes != 1
+        || bits_per_pixel != 24
+        || compression != 0
+    {
+        return Ok(None);
+    }
+    let Some(height) = signed_height.checked_abs().map(|height| height as u32) else {
+        return Ok(None);
+    };
+    let width = signed_width as u32;
+    validate_image_dimensions(width, height)?;
+    let (thumbnail_width, thumbnail_height) =
+        thumbnail_dimensions(width, height, max_width, max_height);
+    if thumbnail_width > width || thumbnail_height > height {
+        return Ok(None);
+    }
+
+    let row_bytes = u64::from(width) * 3;
+    let row_stride = row_bytes.checked_add(3).map(|bytes| bytes & !3).unwrap();
+    let Some(pixel_end) = row_stride
+        .checked_mul(u64::from(height))
+        .and_then(|bytes| pixel_offset.checked_add(bytes))
+    else {
+        return Ok(None);
+    };
+    if pixel_end > file_length {
+        return Ok(None);
+    }
+
+    let x_ranges = thumbnail_ranges(width, thumbnail_width);
+    let y_ranges = thumbnail_ranges(height, thumbnail_height);
+    let pixel_count = (thumbnail_width as usize)
+        .checked_mul(thumbnail_height as usize)
+        .and_then(|count| count.checked_mul(4))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "thumbnail is too large"))?;
+    let mut data = Vec::with_capacity(pixel_count);
+    let mut read_buffer = vec![0; READ_PIXELS * 3];
+    let mut sums = vec![[0_u64; 4]; thumbnail_width as usize];
+
+    for (start, end) in y_ranges {
+        for logical_y in start..end {
+            let file_y = if signed_height < 0 {
+                logical_y
+            } else {
+                height - logical_y - 1
+            };
+            let row_offset = pixel_offset + row_stride * u64::from(file_y);
+            file.seek(SeekFrom::Start(row_offset))?;
+            let mut source_x = 0_u32;
+            let mut thumbnail_x = 0_usize;
+            while source_x < width {
+                let pixels = (width - source_x).min(READ_PIXELS as u32) as usize;
+                let bytes = pixels * 3;
+                file.read_exact(&mut read_buffer[..bytes])?;
+                for pixel in read_buffer[..bytes].as_chunks::<3>().0 {
+                    while source_x >= x_ranges[thumbnail_x].1 {
+                        thumbnail_x += 1;
+                    }
+                    sums[thumbnail_x][0] += u64::from(pixel[0]);
+                    sums[thumbnail_x][1] += u64::from(pixel[1]);
+                    sums[thumbnail_x][2] += u64::from(pixel[2]);
+                    sums[thumbnail_x][3] += 255;
+                    source_x += 1;
+                }
+            }
+        }
+        let rows = u64::from(end - start);
+        for (sum, &(left, right)) in sums.iter().zip(&x_ranges) {
+            let count = u64::from(right - left) * rows;
+            let average = (*sum).map(|value| ((value + count / 2) / count) as u8);
+            data.extend_from_slice(&[average[0], average[1], average[2], average[3]]);
+        }
+        sums.fill([0; 4]);
+    }
+
+    Ok(Some(Pixels {
+        data,
+        width: thumbnail_width,
+        height: thumbnail_height,
+    }))
+}
+
+fn validate_image_dimensions(width: u32, height: u32) -> io::Result<()> {
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "image dimensions exceed storage limit",
         ));
     }
-    let image = open()?.decode().map_err(image_error)?;
-    Ok((image, format))
+    Ok(())
+}
+
+fn thumbnail_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
+    let ratio = f64::min(
+        f64::from(max_width) / f64::from(width),
+        f64::from(max_height) / f64::from(height),
+    );
+    (
+        (f64::from(width) * ratio).round().max(1.0) as u32,
+        (f64::from(height) * ratio).round().max(1.0) as u32,
+    )
+}
+
+fn thumbnail_ranges(source_size: u32, thumbnail_size: u32) -> Vec<(u32, u32)> {
+    let ratio = source_size as f32 / thumbnail_size as f32;
+    (0..thumbnail_size)
+        .map(|index| {
+            let start = ((index as f32 * ratio).ceil() as u32).min(source_size - 1);
+            let end = (((index + 1) as f32 * ratio).ceil() as u32).clamp(start, source_size);
+            (start, end)
+        })
+        .collect()
 }
 
 /// 重建丢失的登记表时，找出符合日期和编号命名规则的候选文件。
@@ -2073,6 +2368,90 @@ mod tests {
         let thumb = Store::load_thumbnail(&source, 4, 4).unwrap();
         assert_eq!((thumb.width, thumb.height), (4, 2));
         assert_eq!(&thumb.data[..4], &[30, 20, 10, 255]);
+        drop(store);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn png_thumbnail_matches_the_existing_pixel_average() {
+        let (store, root) = temp_store();
+        let source = root.join("thumbnail-gradient.png");
+        let image = RgbaImage::from_fn(23, 13, |x, y| {
+            image::Rgba([
+                (x * 11) as u8,
+                (y * 17) as u8,
+                ((x + y) * 7) as u8,
+                ((x * 3 + y * 5) % 256) as u8,
+            ])
+        });
+        image.save(&source).unwrap();
+
+        let actual = Store::load_thumbnail(&source, 8, 8).unwrap();
+        let expected = image_to_pixels(decode_image(&source).unwrap().thumbnail(8, 8));
+        assert_eq!(actual, expected);
+
+        drop(store);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn jpeg_thumbnail_is_decoded_at_a_reduced_size() {
+        let (store, root) = temp_store();
+        let source = root.join("thumbnail.jpg");
+        RgbImage::from_pixel(1280, 720, image::Rgb([220, 40, 70]))
+            .save(&source)
+            .unwrap();
+
+        let thumb = Store::load_thumbnail(&source, 160, 160).unwrap();
+        assert_eq!((thumb.width, thumb.height), (160, 90));
+        assert!(thumb.data[2] > 180, "red channel should be retained");
+        assert!(thumb.data[1] < 90, "green channel should be retained");
+
+        drop(store);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bmp_thumbnail_matches_the_existing_pixel_average() {
+        let (store, root) = temp_store();
+        let source = root.join("thumbnail.bmp");
+        let image = RgbaImage::from_fn(23, 13, |x, y| {
+            image::Rgba([(x * 11) as u8, (y * 17) as u8, ((x + y) * 7) as u8, 255])
+        });
+        image.save_with_format(&source, ImageFormat::Bmp).unwrap();
+
+        let actual = Store::load_thumbnail(&source, 8, 8).unwrap();
+        let expected = image_to_pixels(decode_image(&source).unwrap().thumbnail(8, 8));
+        assert_eq!(actual, expected);
+
+        drop(store);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn top_down_bmp_thumbnail_preserves_row_order() {
+        let (store, root) = temp_store();
+        let source = root.join("top-down.bmp");
+        let image = RgbaImage::from_fn(4, 4, |_, y| image::Rgba([0, (y * 60) as u8, 0, 255]));
+        image.save_with_format(&source, ImageFormat::Bmp).unwrap();
+        let mut bytes = fs::read(&source).unwrap();
+        let height = i32::from_le_bytes(bytes[22..26].try_into().unwrap());
+        bytes[22..26].copy_from_slice(&(-height).to_le_bytes());
+        let row_stride = (4 * 3 + 3) & !3;
+        let pixel_offset = u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as usize;
+        for row in 0..2 {
+            let top = pixel_offset + row * row_stride;
+            let bottom = pixel_offset + (3 - row) * row_stride;
+            for column in 0..row_stride {
+                bytes.swap(top + column, bottom + column);
+            }
+        }
+        fs::write(&source, bytes).unwrap();
+
+        let thumbnail = Store::load_thumbnail(&source, 2, 2).unwrap();
+        assert_eq!((thumbnail.width, thumbnail.height), (2, 2));
+        assert!(thumbnail.data[1] < thumbnail.data[5]);
+
         drop(store);
         let _ = fs::remove_dir_all(root);
     }

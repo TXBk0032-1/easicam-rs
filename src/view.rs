@@ -2150,7 +2150,16 @@ impl Ui {
         ids.dedup();
         self.images.retain(|id, _| ids.contains(id));
         for id in ids {
+            let cached_static_photo = self
+                .photos
+                .iter()
+                .find(|photo| photo.id == id)
+                .is_some_and(|photo| {
+                    !photo.is_video()
+                        && matches!(&self.renderer, Renderer::D2d(renderer) if renderer.photos.get(&id).is_some_and(|(bitmap, _, _)| bitmap.is_some()))
+                });
             if !self.images.contains_key(&id)
+                && !cached_static_photo
                 && !self.loading.contains(&id)
                 && !self.failed_images.contains(&id)
                 && let Some(p) = self.photos.iter().find(|p| p.id == id)
@@ -2198,6 +2207,7 @@ impl Ui {
                 } else {
                     self.renderer = Renderer::retrying();
                 }
+                self.ensure_images();
             }
         }
         // Modal Win32 dialogs can consume a posted completion while Ui is borrowed.
@@ -2962,6 +2972,7 @@ impl Ui {
         {
             crate::diagnostic!("render resize failed: {e}");
             self.renderer = Renderer::retrying();
+            self.ensure_images();
         }
         self.invalidate(hwnd);
     }
@@ -3022,9 +3033,22 @@ impl Ui {
         } {
             crate::diagnostic!("render failed: {e}");
             self.renderer = Renderer::retrying();
+            self.ensure_images();
         } else {
             self.guessing = !tips.is_empty();
             self.fresh.clear();
+            let uploaded_static: BTreeSet<_> = self
+                .photos
+                .iter()
+                .filter(|photo| {
+                    !photo.is_video()
+                        && r.photos
+                            .get(&photo.id)
+                            .is_some_and(|(bitmap, _, _)| bitmap.is_some())
+                })
+                .map(|photo| photo.id)
+                .collect();
+            self.images.retain(|id, _| !uploaded_static.contains(id));
             if let Some(started) = started {
                 self.perf.add("upload", r.upload_time);
                 self.perf.add("draw with the new frame", started.elapsed());
@@ -3623,7 +3647,6 @@ impl D2d {
             if let Some(uploading) = uploading {
                 self.upload_time = uploading.elapsed();
             }
-            self.photos.retain(|id, _| images.contains_key(id));
             for (id, f) in images {
                 let mut previous = None;
                 if let Some((bitmap, w, h)) = self.photos.get(id) {
@@ -3651,6 +3674,15 @@ impl D2d {
             let vr = model.video_rect();
             let preview = countdown.map(|_| countdown_preview(session));
             let session = preview.as_ref().unwrap_or(session);
+            let active_photos: BTreeSet<_> = session
+                .cells()
+                .iter()
+                .filter_map(|cell| match cell.instance.source {
+                    Source::Photo(id) => Some(id),
+                    Source::Live => None,
+                })
+                .collect();
+            self.photos.retain(|id, _| active_photos.contains(id));
             let cells = regions(session, vr);
             let texture = |source| match source {
                 Source::Live => self.bitmap.as_ref().map(|(bmp, w, h)| (bmp, *w, *h)),
