@@ -56,20 +56,48 @@ pub fn detect(picture: &Pixels) -> Option<Quad> {
     // weaker edge floor when no complete sheet can be assembled.  This keeps
     // sensor noise from becoming lines while allowing the low-contrast white
     // paper/base boundary seen on SC06.
-    let quad = {
+    let (_, quad) = {
         let edges = Edges::find(&small, 25.0);
         let lines = hough(&edges);
-        if let Some(quad) = assemble(&lines, &edges) {
-            quad
-        } else {
+        let normal = assemble(&lines, &edges);
+        if normal.is_none()
+            || normal
+                .as_ref()
+                .is_some_and(|(_, quad)| candidate_needs_low_contrast(quad, small.w, small.h))
+        {
             let edges = Edges::find(&small, MIN_EDGE_HIGH);
             let lines = hough(&edges);
-            assemble(&lines, &edges)?
+            match (normal, assemble(&lines, &edges)) {
+                (Some(normal), Some(low)) if normal.0 >= low.0 => normal,
+                (_, Some(low)) => low,
+                (Some(normal), None) => normal,
+                (None, None) => return None,
+            }
+        } else {
+            normal?
         }
     };
     let (sx, sy) = (w as f32 / small.w as f32, h as f32 / small.h as f32);
     let quad = Quad(quad.0.map(|(x, y)| (x * sx, y * sy)));
     Some(refine(&full, w, h, quad, sx.max(sy)).ordered())
+}
+
+fn candidate_needs_low_contrast(quad: &Quad, width: usize, height: usize) -> bool {
+    let area_share = quad.area() / (width * height) as f32;
+    if area_share <= LARGE_CANDIDATE_AREA {
+        return false;
+    }
+    let clearance = quad
+        .0
+        .iter()
+        .map(|&(x, y)| {
+            x.min(y)
+                .min(width as f32 - x)
+                .min(height as f32 - y)
+                .max(0.0)
+        })
+        .fold(f32::INFINITY, f32::min);
+    clearance < FULL_FRAME_CLEARANCE * width.min(height) as f32
 }
 
 /// Brightness, one byte a pixel.
@@ -373,7 +401,7 @@ fn hough(e: &Edges) -> Vec<Line> {
 }
 
 /// The best sheet four of `lines` make.
-fn assemble(lines: &[Line], e: &Edges) -> Option<Quad> {
+fn assemble(lines: &[Line], e: &Edges) -> Option<(f32, Quad)> {
     let (w, h) = (e.w as f32, e.h as f32);
     let centre = (w * 0.5, h * 0.5);
     let mut pairs = Vec::new();
@@ -418,7 +446,7 @@ fn assemble(lines: &[Line], e: &Edges) -> Option<Quad> {
             }
         }
     }
-    best.map(|(_, q)| q)
+    best
 }
 
 /// How well `c`, in order around, makes a sheet in the picture of `e`: the
@@ -711,7 +739,7 @@ mod tests {
             for x in 0..w {
                 let (u, v) = map.apply(x as f64 + 0.5, y as f64 + 0.5);
                 let base = if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
-                    244
+                    240
                 } else {
                     234
                 };
@@ -752,7 +780,7 @@ mod tests {
                 let paper_inside =
                     (0.0..1.0).contains(&in_paper.0) && (0.0..1.0).contains(&in_paper.1);
                 let base_value = if paper_inside {
-                    246
+                    242
                 } else if base_inside {
                     236
                 } else {
