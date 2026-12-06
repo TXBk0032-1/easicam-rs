@@ -2242,15 +2242,15 @@ impl Ui {
             }
             self.invalidate(hwnd);
         }
-        // Holding a cell still in the move mode picks it up to drag elsewhere.
-        if let Some((id, cell, start, at, point)) = self.touches.only()
-            && self.overlay.is_none()
+        // 移动模式下单指按住对比画面，随后可拖动换位。
+        if self.overlay.is_none()
             && self.drag.is_none()
             && self.model.mode == Mode::Move
             && self.session.comparison_active
             && self.session.fullscreen_cell_id().is_none()
-            && at.elapsed() >= Duration::from_millis(550)
-            && dist(start, point) < 12.0
+            && let Some((id, cell, point)) = self
+                .touches
+                .held_gesture(Duration::from_millis(550), 12.0 * self.touch_settings().dip)
         {
             if let Some(c) = self.session.cells().iter().find(|c| c.id() == cell) {
                 self.drag = Some((cell, c.area, false));
@@ -3206,9 +3206,6 @@ impl Ui {
             ));
         }
     }
-}
-fn dist(a: Point, b: Point) -> f32 {
-    ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
 }
 enum Renderer {
     /// Direct2D 的状态比 GDI 大得多，放在堆上。
