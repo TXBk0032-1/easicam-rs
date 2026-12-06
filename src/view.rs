@@ -303,7 +303,7 @@ impl Job {
     }
 }
 enum WorkResult {
-    Photo(u64, PhotoOrigin, io::Result<(SavedPhoto, Option<Frame>)>),
+    Photo(u64, PhotoOrigin, io::Result<SavedPhoto>),
     Loaded(u64, u64, io::Result<Frame>),
     Thumbnail(u64, u64, io::Result<Frame>),
     Deleted(u64, u64, io::Result<bool>),
@@ -389,15 +389,6 @@ fn frame_of(p: Pixels) -> Frame {
     }
 }
 
-fn photo_with_preview(photo: SavedPhoto) -> (SavedPhoto, Option<Frame>) {
-    // 写盘和生成预览分别处理。预览读取失败时仍保留已保存的照片。
-    let frame = Store::load_pixels(&photo.path)
-        .map(frame_of)
-        .inspect_err(|e| crate::diagnostic!("photo preview: {e}"))
-        .ok();
-    (photo, frame)
-}
-
 /// The length each video shows on its thumbnail. A video whose length is not
 /// known (a registry rebuilt from its folder keeps none) shows none, rather
 /// than a length of 0.
@@ -421,12 +412,12 @@ fn video_failed(path: &std::path::Path) -> String {
     format!("文件 {name} 已损坏，导入失败")
 }
 
-/// 先探测视频和封面，再保存到相册，分别报告两步的错误。
+/// 用缩略图尺寸验证视频可解码，再保存到相册。
 fn import_video(
     store: &Store,
     source: &std::path::Path,
-) -> std::result::Result<(SavedPhoto, Frame), String> {
-    let (info, poster) = crate::video::probe(source).map_err(|error| {
+) -> std::result::Result<SavedPhoto, String> {
+    let (info, _) = crate::video::probe_thumbnail(source).map_err(|error| {
         crate::diagnostic!("video probe {}: {error}", source.display());
         if error.kind() == io::ErrorKind::Unsupported {
             error.to_string()
@@ -434,7 +425,7 @@ fn import_video(
             video_failed(source)
         }
     })?;
-    let video = store
+    store
         .import_video(source, info.width, info.height, info.duration)
         .map_err(|e| {
             let name = source
@@ -442,8 +433,7 @@ fn import_video(
                 .unwrap_or(source.as_os_str())
                 .to_string_lossy();
             format!("无法保存视频 {name}：{e}")
-        })?;
-    Ok((video, frame_of(poster)))
+        })
 }
 
 struct Worker {
@@ -523,10 +513,8 @@ impl Worker {
                 }
                 let result = match job {
                     Job::Save(generation, origin, pixels, turns, mirror, send) => {
-                        let photo = store
-                            .save_photo_with_preview(pixels, turns, mirror)
-                            .map(|(photo, preview)| (photo, Some(frame_of(preview))));
-                        if send && let Ok((saved, _)) = &photo {
+                        let photo = store.save_photo(pixels, turns, mirror);
+                        if send && let Ok(saved) = &photo {
                             let path = saved.path.clone();
                             let _ = out.send(WorkResult::Photo(generation, origin, photo));
                             view.post(WM_APP_WORK);
@@ -554,11 +542,11 @@ impl Worker {
                             }
                             if crate::video::is_video(source) {
                                 match import_video(&store, source) {
-                                    Ok((video, frame)) => {
+                                    Ok(video) => {
                                         let _ = out.send(WorkResult::Photo(
                                             generation,
                                             PhotoOrigin::Import,
-                                            Ok((video, Some(frame))),
+                                            Ok(video),
                                         ));
                                     }
                                     Err(text) => {
@@ -568,7 +556,7 @@ impl Worker {
                                 view.post(WM_APP_WORK);
                                 continue;
                             }
-                            let result = store.import_photo(source).map(photo_with_preview);
+                            let result = store.import_photo(source);
                             match result {
                                 Ok(photo) => {
                                     imported += 1;
@@ -634,7 +622,9 @@ impl Worker {
                     }
                     Job::Quit => break,
                 };
-                if let Some(class) = class {
+                if let Some(class) = class
+                    && !matches!(class, WorkClass::Load)
+                {
                     p[class as usize].fetch_sub(1, Ordering::Relaxed);
                 }
                 if let Some(r) = result {
@@ -699,6 +689,14 @@ impl Worker {
             return false;
         }
         true
+    }
+
+    fn receive(&self, result: WorkResult) -> WorkResult {
+        // 加载名额一直占用到界面取走结果，避免待绘制的大图堆积。
+        if matches!(result, WorkResult::Loaded(..) | WorkResult::Thumbnail(..)) {
+            self.pending[WorkClass::Load as usize].fetch_sub(1, Ordering::Relaxed);
+        }
+        result
     }
 }
 impl Drop for Worker {
@@ -2015,7 +2013,12 @@ impl Ui {
     }
     fn work_results(&mut self, hwnd: HWND) {
         let mut received = false;
-        while let Ok(r) = self.worker.rx.try_recv() {
+        while let Ok(r) = self
+            .worker
+            .rx
+            .try_recv()
+            .map(|result| self.worker.receive(result))
+        {
             if let WorkResult::SnapshotWritten(generation, revision, written) = r {
                 if generation == self.generation {
                     self.snapshot.completed(revision, written);
@@ -2031,12 +2034,9 @@ impl Ui {
                         self.scan_save_finished(hwnd, ticket, result.is_ok());
                     }
                     match result {
-                        Ok((photo, frame)) => {
+                        Ok(photo) => {
                             let id = photo.id;
                             let video = photo.is_video();
-                            if let Some(frame) = frame {
-                                self.images.insert(id, frame);
-                            }
                             self.photos.push(photo);
                             self.sync_model();
                             match origin {
@@ -5106,13 +5106,14 @@ mod import_tests {
         worker
             .rx
             .recv_timeout(Duration::from_secs(30))
+            .map(|result| worker.receive(result))
             .expect("a work result")
     }
 
     #[test]
-    fn save_job_returns_the_oriented_preview_with_the_saved_photo() {
+    fn save_job_returns_the_saved_photo_with_oriented_dimensions() {
         let root = std::env::temp_dir().join(format!(
-            "easicam-save-preview-{}-{}",
+            "easicam-save-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -5135,18 +5136,12 @@ mod import_tests {
         };
         assert!(worker.submit(Job::Save(7, PhotoOrigin::Capture, pixels, 1, true, false,)));
 
-        let WorkResult::Photo(7, PhotoOrigin::Capture, Ok((photo, Some(preview)))) = next(&worker)
-        else {
-            panic!("the saved photo and its preview");
+        let WorkResult::Photo(7, PhotoOrigin::Capture, Ok(photo)) = next(&worker) else {
+            panic!("未收到保存的照片");
         };
         assert_eq!((photo.width, photo.height), (1, 2));
-        assert_eq!((preview.width, preview.height), (1, 2));
-        assert_eq!(&preview.data[..4], &[0, 255, 0, 255]);
-        assert_eq!(&preview.data[4..8], &[0, 0, 255, 255]);
-        assert_eq!(
-            Store::load_pixels(&photo.path).unwrap().height,
-            preview.height
-        );
+        let decoded = Store::load_pixels(&photo.path).unwrap();
+        assert_eq!((decoded.width, decoded.height), (1, 2));
 
         drop(worker);
         std::fs::remove_dir_all(root).unwrap();
@@ -5201,25 +5196,22 @@ mod import_tests {
         // Posting to no window lands in the worker's own queue.
         let worker = Worker::spawn(store.clone(), ViewHandle(0));
         assert!(worker.submit(Job::Import(1, vec![video.clone(), broken, sound, picture])));
-        let WorkResult::Photo(1, PhotoOrigin::Import, Ok((saved, Some(poster)))) = next(&worker)
-        else {
+        let WorkResult::Photo(1, PhotoOrigin::Import, Ok(saved)) = next(&worker) else {
             panic!("the video first");
         };
         assert!(saved.is_video());
         assert_eq!((saved.width, saved.height), (64, 48));
         let length = saved.duration_ms.unwrap();
         assert!((2_900..=3_100).contains(&length), "{length}");
-        assert_eq!((poster.width, poster.height), crate::video::PAGE);
         let WorkResult::Notice(1, text) = next(&worker) else {
             panic!("then the broken one");
         };
         assert_eq!(text, "文件 坏.mp4 已损坏，导入失败");
-        let WorkResult::Photo(1, PhotoOrigin::Import, Ok((photo, Some(frame)))) = next(&worker)
-        else {
+        let WorkResult::Photo(1, PhotoOrigin::Import, Ok(photo)) = next(&worker) else {
             panic!("then the picture");
         };
         assert!(!photo.is_video());
-        assert_eq!((frame.width, frame.height), (4, 2));
+        assert_eq!((photo.width, photo.height), (4, 2));
         assert_eq!(store.list_photos(), [saved.clone(), photo]);
 
         assert!(worker.submit(Job::Thumbnail(1, saved.clone())));
@@ -5232,11 +5224,14 @@ mod import_tests {
             crate::video::THUMBNAIL_PAGE
         );
         assert!(worker.submit(Job::Load(1, saved.clone())));
-        let WorkResult::Loaded(1, _, Ok(page)) = next(&worker) else {
+        let result = worker.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(!worker.submit(Job::Load(1, saved.clone())));
+        let WorkResult::Loaded(1, id, Ok(page)) = worker.receive(result) else {
             panic!("the video's page");
         };
+        assert_eq!(id, saved.id);
         assert_eq!((page.width, page.height), crate::video::PAGE);
-        assert_eq!(page.data, poster.data);
+        assert!(worker.submit(Job::Load(1, saved)));
         drop(worker);
         let _ = std::fs::remove_dir_all(root);
     }

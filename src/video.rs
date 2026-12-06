@@ -372,8 +372,7 @@ pub fn probe(path: &Path) -> io::Result<(Info, Pixels)> {
     probe_page(path, PAGE)
 }
 
-/// Probe only the thumbnail-sized poster; ordinary import and playback keep
-/// using the full page returned by [`probe`].
+/// 生成缩略图尺寸的封面，也供导入时验证视频可解码。
 #[cfg(not(target_vendor = "win7"))]
 pub fn probe_thumbnail(path: &Path) -> io::Result<(Info, Pixels)> {
     probe_page(path, THUMBNAIL_PAGE)
