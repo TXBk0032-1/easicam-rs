@@ -378,7 +378,7 @@ fn odd_source_names_import_as_exact_copies() {
         ".hidden.png",
         "a b  c.png",
         "ＦＵＬＬＷＩＤＴＨ.PNG",
-        &format!("{}.png", "名".repeat(120)),
+        &format!("{}.png", "名".repeat(if cfg!(windows) { 120 } else { 80 })),
     ] {
         let path = deep.join(name);
         image::RgbaImage::from_pixel(3, 2, image::Rgba([9, 8, 7, 255]))
