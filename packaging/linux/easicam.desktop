@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=EasiCam 展台（实验版）
+Exec=easicam show
+Terminal=false
+Categories=Education;Video;

@@ -1,0 +1,51 @@
+name: Experimental Linux packages
+on:
+  pull_request:
+  push:
+    branches: [main, linux-experimental]
+  workflow_dispatch:
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools xvfb xauth
+          rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo build --locked --release --bin easicam --target ${{ matrix.target }}
+      - name: 安装本架构测试包
+        run: |
+          sh packaging/linux/build-deb.sh ${{ matrix.arch }} target/${{ matrix.target }}/release/easicam dist
+          sudo apt-get install -y ./dist/*.deb
+      - name: 检查依赖并用模拟摄像头拍照
+        run: |
+          easicam diagnose
+          out=$(mktemp -d)
+          xvfb-run -a easicam demo --smoke-photo "$out"
+          /usr/bin/python3 - "$out" <<'PY'
+          import sys
+          from pathlib import Path
+          from gi.repository import GdkPixbuf
+          photo, = Path(sys.argv[1]).glob("*.jpg")
+          frame = GdkPixbuf.Pixbuf.new_from_file(str(photo))
+          assert frame.get_width() > 0 and frame.get_height() > 0
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: easicam-linux-${{ matrix.arch }}
+          path: dist/*.deb
+          if-no-files-found: error

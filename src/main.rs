@@ -9,13 +9,31 @@
 //!
 //! The resident process drives the real presenter window and Media Foundation capture
 //! ([`easicam::platform::LivePlatform`]).
-//! The binary is Windows-only; on other platforms `main` only prints a message.
+//! Linux 实验版使用桌面系统提供的 GTK 和 GStreamer。
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
-    eprintln!("easicam runs on Windows only");
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, ExitCode};
+
+    let ids = easicam::camera::PRESENTER_PIDS
+        .iter()
+        .map(|(pid, _)| format!("{:04x}:{pid:04x}", easicam::camera::SEEWO_VID))
+        .collect::<Vec<_>>()
+        .join(",");
+    let error = Command::new("/usr/bin/python3")
+        .args(["-I", "-c", include_str!("linux_preview.py"), &ids])
+        .args(std::env::args_os().skip(1))
+        .exec();
+    eprintln!("无法启动 Linux 展台，请检查系统 Python 3：{error}");
+    ExitCode::FAILURE
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn main() -> std::process::ExitCode {
+    eprintln!("当前系统暂不支持 EasiCam");
     std::process::ExitCode::FAILURE
 }
 
