@@ -1570,7 +1570,8 @@ fn scan_photos(photo_root: &Path) -> io::Result<Vec<ManagedPhoto>> {
             });
         }
     }
-    photos.sort_by_key(|p| p.created);
+    // 时间戳相同时用编号稳定排序，避免依赖文件系统的遍历顺序。
+    photos.sort_by_key(|p| (p.created, p.id));
     Ok(photos)
 }
 
