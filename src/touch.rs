@@ -118,6 +118,8 @@ struct Contact {
     last: Sample,
     /// How far it has moved, in window pixels.
     travel: f32,
+    /// 单指按住期间离落点最远的距离；参与多指操作后不能再触发长按。
+    hold_offset: Option<f32>,
     sweep: Option<EraseSweep>,
     /// 手掌和笔的橡皮头不随工具切换。
     independent_eraser: bool,
@@ -212,14 +214,25 @@ impl Touches {
             })
             .collect()
     }
+    fn single_contact(&self) -> Option<(u32, &Contact)> {
+        let (&id, c) = self.contacts.first_key_value()?;
+        (self.contacts.len() == 1).then_some((id, c))
+    }
+
     /// The only contact, when there is just one: its pointer, its picture,
     /// where and when it landed, and where it is.
     pub fn only(&self) -> Option<(u32, u64, Point, Instant, Point)> {
-        let mut all = self.contacts.iter();
-        match (all.next(), all.next()) {
-            (Some((id, c)), None) => Some((*id, c.region.id, c.down.point, c.at, c.last.point)),
-            _ => None,
-        }
+        self.single_contact()
+            .map(|(id, c)| (id, c.region.id, c.down.point, c.at, c.last.point))
+    }
+
+    /// 持续单指按住、且触点一直在容差内时，返回可拖动的画面和触点。
+    pub(crate) fn held_gesture(&self, hold: Duration, tolerance: f32) -> Option<(u32, u64, Point)> {
+        let (id, c) = self.single_contact()?;
+        (c.role == Role::Gesture
+            && c.at.elapsed() >= hold
+            && c.hold_offset.is_some_and(|offset| offset < tolerance))
+        .then_some((id, c.region.id, c.last.point))
     }
 
     /// 工具换了就让按旧工具在写、在擦的触点停下（见模块说明）；没换什么也不做。
@@ -360,6 +373,10 @@ impl Touches {
                 self.rebase(picture);
             }
         }
+        let hold_offset = (role == Role::Gesture && self.contacts.is_empty()).then_some(0.0);
+        if let Some(c) = self.contacts.values_mut().next() {
+            c.hold_offset = None;
+        }
         let now = Instant::now();
         self.contacts.insert(
             id,
@@ -370,6 +387,7 @@ impl Touches {
                 down: s,
                 last: s,
                 travel: 0.0,
+                hold_offset,
                 sweep: matches!(role, Role::Erase(_)).then(EraseSweep::new),
                 independent_eraser,
                 at: now,
@@ -392,6 +410,9 @@ impl Touches {
         };
         let from = c.last.point;
         c.travel += dist(from, s.point);
+        if let Some(offset) = &mut c.hold_offset {
+            *offset = offset.max(dist(c.down.point, s.point));
+        }
         c.last = s;
         let picture = c.region.id;
         // 触点刚落下就铺开，说明是手掌。
@@ -458,7 +479,10 @@ impl Touches {
                     );
                 }
             }
-            Role::Gesture => self.apply(session, picture),
+            Role::Gesture => {
+                let rect = c.region.rect;
+                self.apply(session, picture, rect);
+            }
             Role::Resting => {}
         }
     }
@@ -568,17 +592,9 @@ impl Touches {
         }
     }
 
-    fn apply(&mut self, session: &mut Session, picture: u64) {
+    fn apply(&mut self, session: &mut Session, picture: u64, rect: Rect) {
         let (Some(&(was, was_spread)), Some((centre, spread, n))) =
             (self.gestures.get(&picture), self.spread(picture))
-        else {
-            return;
-        };
-        let Some(rect) = self
-            .contacts
-            .values()
-            .find(|c| c.region.id == picture)
-            .map(|c| c.region.rect)
         else {
             return;
         };
@@ -675,6 +691,108 @@ mod tests {
         ));
         t.finish(&mut s, &PEN, 2, up);
         assert_eq!(s.current().strokes[0].points, [down.point]);
+    }
+
+    #[test]
+    fn pinch_uses_the_new_picture_bounds_while_an_old_finger_rests() {
+        let (mut s, original) = board();
+        let mut t = Touches::default();
+        let settings = Settings {
+            tool: Tool::Move,
+            ..PEN
+        };
+        let region = Region {
+            rect: Rect::new(500.0, 0.0, 500.0, 500.0),
+            ..original
+        };
+        let middle = at(750.0, 200.0, 0.0).point;
+        t.down(
+            &mut s,
+            &settings,
+            original,
+            1,
+            Device::Touch,
+            at(600.0, 250.0, 0.0),
+        );
+        assert!(t.settle_changed_regions(&mut s, &[region]));
+        assert_eq!(t.role(1), Some(Role::Resting));
+
+        let under = image_under(&s, &region, middle);
+        t.down(
+            &mut s,
+            &settings,
+            region,
+            2,
+            Device::Touch,
+            at(650.0, 200.0, 10.0),
+        );
+        t.down(
+            &mut s,
+            &settings,
+            region,
+            3,
+            Device::Touch,
+            at(850.0, 200.0, 10.0),
+        );
+        t.moved(&mut s, &settings, 2, at(600.0, 200.0, 20.0));
+        t.moved(&mut s, &settings, 3, at(900.0, 200.0, 20.0));
+
+        assert!((s.current().transform.zoom - 1.5).abs() < 1e-3);
+        assert!(dist(image_under(&s, &region, middle), under) < 1e-2);
+    }
+
+    #[test]
+    fn compare_drag_requires_a_continuous_stationary_single_contact() {
+        let (mut s, r) = board();
+        let mut t = Touches::default();
+        let settings = Settings {
+            tool: Tool::Move,
+            ..PEN
+        };
+        let hold = Duration::from_millis(550);
+        let down = at(100.0, 100.0, 0.0);
+        let small_move = at(103.0, 102.0, 10.0);
+        t.down(&mut s, &settings, r, 1, Device::Touch, down);
+        t.contacts.get_mut(&1).unwrap().at = Instant::now() - hold;
+        t.moved(&mut s, &settings, 1, small_move);
+        assert_eq!(
+            t.held_gesture(hold, 12.0),
+            Some((1, r.id, small_move.point))
+        );
+
+        t.moved(&mut s, &settings, 1, at(145.0, 100.0, 20.0));
+        t.moved(&mut s, &settings, 1, at(100.0, 100.0, 30.0));
+        assert_eq!(t.held_gesture(hold, 12.0), None);
+        t.up(&mut s, 1, false);
+
+        t.down(&mut s, &settings, r, 1, Device::Touch, down);
+        t.contacts.get_mut(&1).unwrap().at = Instant::now() - hold;
+        t.down(
+            &mut s,
+            &settings,
+            r,
+            2,
+            Device::Touch,
+            at(300.0, 100.0, 10.0),
+        );
+        assert_eq!(t.held_gesture(hold, 12.0), None);
+        t.up(&mut s, 2, false);
+        assert_eq!(t.held_gesture(hold, 12.0), None);
+        t.up(&mut s, 1, false);
+
+        let palm = Sample {
+            contact: Some((80.0, 100.0)),
+            ..down
+        };
+        t.down(&mut s, &settings, r, 1, Device::Touch, palm);
+        t.contacts.get_mut(&1).unwrap().at = Instant::now() - hold;
+        assert_eq!(t.held_gesture(hold, 12.0), None);
+        t.up(&mut s, 1, false);
+
+        t.down(&mut s, &settings, r, 1, Device::Touch, down);
+        t.contacts.get_mut(&1).unwrap().at = Instant::now() - hold;
+        assert!(t.settle_changed_regions(&mut s, &[]));
+        assert_eq!(t.held_gesture(hold, 12.0), None);
     }
 
     #[test]

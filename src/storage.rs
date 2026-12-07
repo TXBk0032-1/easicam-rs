@@ -332,7 +332,9 @@ impl Store {
             let preview = orient_bgra(pixels, quarter_turns, mirror)?;
             (rgb_from_bgra(&preview)?, Some(preview))
         } else {
-            (oriented_rgb(&pixels, quarter_turns, mirror)?, None)
+            let image = oriented_rgb(&pixels, quarter_turns, mirror)?;
+            drop(pixels);
+            (image, None)
         };
         let dyn_image = DynamicImage::ImageRgb8(image);
         let (id, photo_root, path, created) = self.new_photo_path("jpg")?;
@@ -370,6 +372,8 @@ impl Store {
     /// that it can be decoded. The user's source file is never registered.
     pub fn import_photo(&self, source: &Path) -> io::Result<SavedPhoto> {
         let (decoded, format) = decode_image_as(source)?;
+        let dimensions = (decoded.width(), decoded.height());
+        drop(decoded);
         // Named for what it holds: a JPEG saved as .jfif, .jpe or with no
         // extension stays a picture to Explorer and EasiNote.
         let extension = match format {
@@ -377,7 +381,7 @@ impl Store {
             ImageFormat::Bmp => "bmp",
             _ => "jpg",
         };
-        self.copy_managed(source, extension, (decoded.width(), decoded.height()), None)
+        self.copy_managed(source, extension, dimensions, None)
     }
 
     /// Copies a video into the managed photo tree: the same dated folders,
@@ -1169,15 +1173,16 @@ fn rgb_from_bgra(pixels: &Pixels) -> io::Result<image::RgbImage> {
 }
 
 fn image_to_pixels(image: DynamicImage) -> Pixels {
-    let rgba = image.to_rgba8();
-    let mut data = Vec::with_capacity(rgba.as_raw().len());
-    for px in rgba.as_raw().as_chunks::<4>().0 {
-        data.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    let rgba = image.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    let mut data = rgba.into_raw();
+    for pixel in data.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
     }
     Pixels {
         data,
-        width: rgba.width(),
-        height: rgba.height(),
+        width,
+        height,
     }
 }
 fn decode_image(path: &Path) -> io::Result<DynamicImage> {
@@ -2356,6 +2361,15 @@ mod tests {
         store.finish_session().unwrap();
         assert!(!day.join("1.jpg").exists());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rgba_decode_reuses_the_buffer_and_preserves_alpha() {
+        let image = RgbaImage::from_raw(2, 1, vec![10, 20, 30, 40, 50, 60, 70, 80]).unwrap();
+        let buffer = image.as_raw().as_ptr();
+        let pixels = image_to_pixels(DynamicImage::ImageRgba8(image));
+        assert_eq!(pixels.data.as_ptr(), buffer);
+        assert_eq!(pixels.data, [30, 20, 10, 40, 70, 60, 50, 80]);
     }
 
     #[test]
