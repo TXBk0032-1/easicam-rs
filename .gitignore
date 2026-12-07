@@ -12,3 +12,6 @@
 
 # Release installers (scripts/release.ps1)
 /dist/
+
+# Linux 图形模块的 Python 字节码
+__pycache__/

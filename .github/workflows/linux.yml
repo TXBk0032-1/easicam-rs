@@ -2,11 +2,12 @@ name: Experimental Linux packages
 on:
   pull_request:
   push:
-    branches: [main, linux-experimental]
+    branches: [main]
   workflow_dispatch:
 
 jobs:
   package:
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -45,6 +46,13 @@ jobs:
           frame = GdkPixbuf.Pixbuf.new_from_file(str(photo))
           assert frame.get_width() > 0 and frame.get_height() > 0
           PY
+      - name: 验证批注、媒体、扫描、常驻与设备协议
+        run: |
+          xvfb-run -a /usr/bin/python3 -B -m unittest discover -s tests -p 'test_linux_*.py' -v
+          xvfb-run -a /usr/bin/python3 -B tests/linux_media_smoke.py
+          /usr/bin/python3 -B tests/linux_scan_smoke.py /usr/bin/easicam
+          xvfb-run -a sh tests/linux_resident_smoke.sh
+          xvfb-run -a /usr/bin/python3 -B tests/linux_window_smoke.py /usr/bin/easicam
       - uses: actions/upload-artifact@v4
         with:
           name: easicam-linux-${{ matrix.arch }}

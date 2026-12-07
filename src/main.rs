@@ -14,18 +14,62 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(target_os = "linux")]
+mod linux_scan;
+
+#[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, ExitCode};
 
+    let mut args = std::env::args_os().skip(1);
+    let command = args.next();
+    let result = match command.as_deref().and_then(|s| s.to_str()) {
+        Some("--linux-scan-worker") => Some(linux_scan::run()),
+        Some("whiteboard-check") => Some(easicam::whiteboard::check_available()),
+        Some("whiteboard-send") => {
+            let paths = args
+                .by_ref()
+                .map(std::path::PathBuf::from)
+                .collect::<Vec<_>>();
+            Some(easicam::whiteboard::send(&paths))
+        }
+        _ => None,
+    };
+    if let Some(result) = result {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            eprintln!("无法定位展台程序：{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // 安装版只从系统目录加载界面；源码树里的构建使用同一份模块。
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let modules = if exe.starts_with(source.join("target")) {
+        source.join("src")
+    } else {
+        std::path::PathBuf::from("/usr/lib/easicam")
+    };
     let ids = easicam::camera::PRESENTER_PIDS
         .iter()
         .map(|(pid, _)| format!("{:04x}:{pid:04x}", easicam::camera::SEEWO_VID))
         .collect::<Vec<_>>()
         .join(",");
     let error = Command::new("/usr/bin/python3")
-        .args(["-I", "-c", include_str!("linux_preview.py"), &ids])
-        .args(std::env::args_os().skip(1))
+        .arg("-I")
+        .arg(modules.join("linux_preview.py"))
+        .arg(ids)
+        .arg(exe)
+        .args(command)
+        .args(args)
         .exec();
     eprintln!("无法启动 Linux 展台，请检查系统 Python 3：{error}");
     ExitCode::FAILURE
