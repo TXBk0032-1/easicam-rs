@@ -1,11 +1,13 @@
-# Everyday checks: format, lint, test, release build. No installer; that is
-# made only when releasing (release.yml).
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   check:
@@ -17,4 +19,14 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
-      - run: cargo build --release --locked
+      - name: 安装 Inno Setup
+        run: choco install innosetup --no-progress -y
+      - name: 构建 Windows x64 安装包
+        shell: pwsh
+        run: ./scripts/release.ps1 -SkipChecks
+      - name: 上传 Windows x64 安装包
+        uses: actions/upload-artifact@v4
+        with:
+          name: easicam-windows-x64
+          path: dist/EasiCam-Setup-*.exe
+          if-no-files-found: error
