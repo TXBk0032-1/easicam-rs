@@ -79,7 +79,8 @@ pub fn detect(picture: &Pixels) -> Option<Quad> {
     };
     let (sx, sy) = (w as f32 / small.w as f32, h as f32 / small.h as f32);
     let quad = Quad(quad.0.map(|(x, y)| (x * sx, y * sy)));
-    Some(refine(&full, w, h, quad, sx.max(sy)).ordered())
+    let quad = refine(&full, w, h, quad, sx.max(sy)).ordered();
+    Some(extend_clipped_side(&full, w, h, quad, sx.max(sy)))
 }
 
 fn candidate_needs_low_contrast(quad: &Quad, width: usize, height: usize) -> bool {
@@ -559,6 +560,75 @@ fn refine(full: &[u8], w: usize, h: usize, q: Quad, scale: f32) -> Quad {
     Quad(out)
 }
 
+/// 纸张延伸到画面外时，表格线有时会和底座的三条边拼成矩形。
+/// 只在可疑边两侧颜色相近、相邻两条外边又一直延续到同一画幅边界时扩框。
+fn extend_clipped_side(full: &[u8], w: usize, h: usize, quad: Quad, scale: f32) -> Quad {
+    type Point = (f32, f32);
+    let offset = (scale * 1.5).max(3.0);
+    // 跨过表格线比较两侧纸面，计数时保留亮度变化方向，排除杂乱背景。
+    let step_support = |a: Point, b: Point| {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = dx.hypot(dy);
+        let (nx, ny) = (-dy * offset / len, dx * offset / len);
+        let mut bright = 0;
+        let mut dark = 0;
+        for i in 0..32 {
+            let t = (i as f32 + 0.5) / 32.0;
+            let (x, y) = (a.0 + t * dx, a.1 + t * dy);
+            let diff =
+                brightness(full, w, h, x + nx, y + ny) - brightness(full, w, h, x - nx, y - ny);
+            bright += i32::from(diff >= 4.0);
+            dark += i32::from(diff <= -4.0);
+        }
+        (bright, dark)
+    };
+    let to_border = |from: Point, through: Point| {
+        let (dx, dy) = (through.0 - from.0, through.1 - from.1);
+        let tx = if dx == 0.0 {
+            f32::INFINITY
+        } else {
+            ((if dx > 0.0 { w as f32 } else { 0.0 }) - through.0) / dx
+        };
+        let ty = if dy == 0.0 {
+            f32::INFINITY
+        } else {
+            ((if dy > 0.0 { h as f32 } else { 0.0 }) - through.1) / dy
+        };
+        let t = tx.min(ty);
+        let border = if tx < ty {
+            (0, dx > 0.0)
+        } else {
+            (1, dy > 0.0)
+        };
+        let end = (through.0 + t * dx, through.1 + t * dy);
+        (end, border, t * dx.hypot(dy))
+    };
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        let (a, b) = (quad.0[i], quad.0[j]);
+        let (bright, dark) = step_support(a, b);
+        if bright + dark > 8 {
+            continue;
+        }
+        let (p, side, distance) = to_border(quad.0[(i + 3) % 4], a);
+        let (q, other, other_distance) = to_border(quad.0[(j + 1) % 4], b);
+        if side != other || distance.min(other_distance) < 4.0 * offset {
+            continue;
+        }
+        let first = step_support(a, p);
+        let second = step_support(q, b);
+        if first.0.min(second.0) >= 24 || first.1.min(second.1) >= 24 {
+            let mut extended = quad;
+            extended.0[i] = p;
+            extended.0[j] = q;
+            if extended.is_convex() {
+                return extended.ordered();
+            }
+        }
+    }
+    quad
+}
+
 /// Brightness at `(x, y)` of the full picture, interpolated.
 fn brightness(full: &[u8], w: usize, h: usize, x: f32, y: f32) -> f32 {
     let fx = (x - 0.5).clamp(0.0, (w - 1) as f32);
@@ -930,6 +1000,61 @@ mod tests {
         ];
         let found = detect(&nested_white_base_picture(720, 540, base, paper)).expect("a sheet");
         assert!(error(&found, &paper) < 5.0, "{found:?}");
+    }
+
+    #[test]
+    fn a_table_rule_cannot_crop_a_title_off_a_clipped_sheet() {
+        let (w, h) = (720, 540);
+        let mut data = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let mut gray = if x < 610 && (60..490).contains(&y) {
+                    218
+                } else {
+                    65
+                };
+                if x < 550 && (72..478).contains(&y) {
+                    gray = 207;
+                }
+                for left in [96, 360] {
+                    if (left..=left + 135).contains(&x)
+                        && (133..=427).contains(&y)
+                        && ((x - left) % 27 <= 1 || (y - 133) % 98 <= 1)
+                    {
+                        gray = 43;
+                    }
+                }
+                if (32..38).contains(&x) && (222..284).contains(&y) {
+                    gray = 42;
+                }
+                data.extend_from_slice(&[gray, gray, gray, 255]);
+            }
+        }
+        let found = detect(&Pixels {
+            width: w as u32,
+            height: h as u32,
+            data,
+        })
+        .expect("找到可见纸面");
+        assert!(found.0[0].0 <= 32.0 && found.0[3].0 <= 32.0, "{found:?}");
+        assert!(found.0[1].0 >= 495.0 && found.0[2].0 >= 495.0, "{found:?}");
+        assert!(found.0[0].1 < 133.0 && found.0[2].1 > 427.0, "{found:?}");
+    }
+
+    #[test]
+    fn a_single_continued_edge_does_not_expand_the_crop() {
+        // 左上边界延伸到画外，左下角外侧却没有相应的亮度阶跃。
+        let (w, h) = (160, 100);
+        let mut full = vec![32; w * h];
+        for y in 20..h {
+            for x in 0..140 {
+                if y < 80 || x < 36 {
+                    full[y * w + x] = 220;
+                }
+            }
+        }
+        let quad = Quad([(40.0, 20.0), (140.0, 20.0), (140.0, 80.0), (40.0, 80.0)]);
+        assert_eq!(extend_clipped_side(&full, w, h, quad, 1.0), quad);
     }
 
     #[test]
