@@ -41,7 +41,7 @@ impl Page {
 
     fn height(self) -> i32 {
         match self {
-            Self::Camera => 470,
+            Self::Camera => 587,
             Self::Display => 140,
             Self::Files => 300,
         }
@@ -52,6 +52,8 @@ impl Page {
 pub(super) enum Action {
     Command(Command),
     Focus(FocusCommand),
+    SoftwareFocus(bool),
+    SaveCalibration,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -59,6 +61,8 @@ pub(super) struct FocusDisplay {
     pub state: Option<FocusState>,
     pub pending: bool,
     pub failed: bool,
+    pub experimental: bool,
+    pub saved_position: Option<i32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,6 +79,9 @@ enum Id {
     Value,
     Apply,
     Status,
+    SoftwareFocus,
+    SaveCalibration,
+    CalibrationStatus,
     Theme,
     Photos,
     Data,
@@ -94,6 +101,7 @@ enum Kind {
     Navigation,
     Combo,
     Radio,
+    CheckBox,
     Slider,
     Edit,
     Path,
@@ -111,6 +119,7 @@ impl Kind {
                 (CBS_DROPDOWNLIST as u32) | WS_VSCROLL.0 | tab,
             ),
             Self::Radio => (w!("BUTTON"), (BS_RADIOBUTTON as u32) | tab),
+            Self::CheckBox => (w!("BUTTON"), (BS_AUTOCHECKBOX as u32) | tab),
             Self::Slider => (TRACKBAR_CLASSW, TBS_NOTICKS | tab),
             Self::Edit => (w!("EDIT"), ES_AUTOHSCROLL as u32 | WS_BORDER.0 | tab),
             Self::Path => (
@@ -423,6 +432,27 @@ impl Window {
             (camera, Edit, Some(Id::Value), "", [-192, 381, 82, 28]),
             (camera, Button, Some(Id::Apply), "应用", [-98, 381, 74, 28]),
             (camera, Label, Some(Id::Status), "", [x, 423, 0, 43]),
+            (
+                camera,
+                CheckBox,
+                Some(Id::SoftwareFocus),
+                "软件对焦（实验性）",
+                [x, 470, 225, 28],
+            ),
+            (
+                camera,
+                Button,
+                Some(Id::SaveCalibration),
+                "保存桌面焦点",
+                [x, 507, 122, 31],
+            ),
+            (
+                camera,
+                Label,
+                Some(Id::CalibrationStatus),
+                "",
+                [x, 545, 0, 40],
+            ),
             (display, Label, None, "主题", [x, 79, 0, 24]),
             (display, Combo, Some(Id::Theme), "", [x, 104, 168, 120]),
             (files, Label, None, "照片位置", [x, 79, 0, 24]),
@@ -697,6 +727,13 @@ impl Window {
                 && range.is_none_or(|range| range.manual),
         );
         self.enable(Id::Refresh, self.camera_open && !focus.pending);
+        self.enable(
+            Id::SaveCalibration,
+            editable
+                && focus.experimental
+                && !focus.failed
+                && state.is_some_and(|state| state.matches_manual(state.value)),
+        );
         for id in [Id::Value, Id::Slider, Id::Apply] {
             self.enable(id, editable);
         }
@@ -704,6 +741,22 @@ impl Window {
             return;
         }
         self.focus = Some(focus);
+        self.send(
+            Id::SoftwareFocus,
+            BM_SETCHECK,
+            usize::from(focus.experimental),
+            0,
+        );
+        let calibration = if !focus.experimental {
+            "启用后可标定常用纸面高度。".into()
+        } else if let Some(value) = focus.saved_position {
+            format!("已保存焦点 {value}，摄像头打开时自动恢复。")
+        } else if self.camera_open {
+            "将有细字的纸平放，调清文字后切到手动，再保存。".into()
+        } else {
+            "连接摄像头并返回直播后可标定。".into()
+        };
+        self.text(Id::CalibrationStatus, &calibration);
         self.send(
             Id::Auto,
             BM_SETCHECK,
@@ -761,6 +814,10 @@ impl Window {
             id if id == Id::Auto as u16 => Action::Focus(FocusCommand::Auto),
             id if id == Id::Lock as u16 => Action::Focus(FocusCommand::Lock),
             id if id == Id::Refresh as u16 => Action::Focus(FocusCommand::Read),
+            id if id == Id::SoftwareFocus as u16 => {
+                Action::SoftwareFocus(self.send(Id::SoftwareFocus, BM_GETCHECK, 0, 0) != 0)
+            }
+            id if id == Id::SaveCalibration as u16 => Action::SaveCalibration,
             id if id == Id::Apply as u16 => {
                 let Ok(value) = read_text(self.child(Id::Value)).trim().parse::<i32>() else {
                     self.text(Id::Status, "请输入整数焦点值。");

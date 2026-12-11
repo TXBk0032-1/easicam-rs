@@ -22,6 +22,8 @@ pub mod photo_gallery;
 pub mod pool;
 pub mod resident;
 pub mod session;
+#[cfg(any(windows, test))]
+mod software_focus;
 pub mod state;
 pub mod storage;
 pub mod theme;

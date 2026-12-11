@@ -8,13 +8,15 @@
 //! A watcher thread checks that the UI thread still takes messages; a ping is
 //! answered only while it does ([`Platform::responsive`]).
 
-use crate::device_control::{FocusCommand, LightState, PictureMode};
+use crate::device_control::{FocusCommand, FocusState, LightState, PictureMode};
 use crate::device_keys::{KeyReceiver, LightAction};
 use crate::ipc::Command;
 use crate::mf::{self, Camera, MfThread, Read};
 use crate::pool::FramePool;
 use crate::resident::{Heartbeat, Msg, Platform};
+use crate::software_focus::{Decision, Search};
 use crate::state::{Effect, Event};
+use crate::storage::SoftwareFocusSettings;
 use crate::view::WM_APP_RAISE;
 use crate::view::{LiveFrame, OpenCamera, Shared, View, WM_APP_DEVICE, WM_APP_FRAME, WM_APP_HIDE};
 use crate::view::{SignalSource, WM_APP_FOCUS, WM_APP_KEYS};
@@ -24,7 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL};
 
@@ -76,6 +78,7 @@ pub enum DeviceCommand {
     DynamicMode,
     /// 只对提交请求时打开的那一台设备读写。
     Focus(FocusCommand, Arc<LightState>),
+    SoftwareFocus(SoftwareFocusSettings, Option<String>),
 }
 
 pub struct LivePlatform {
@@ -175,6 +178,10 @@ impl LivePlatform {
                     resolution: settings.resolution,
                     prefer_high_frame_rate: settings.prefer_high_frame_rate,
                     picture_mode: None,
+                    software_focus: settings.software_focus,
+                    focus_managed: false,
+                    focus_search: None,
+                    focus_restore: None,
                 }
                 .run(cmds)
             })?;
@@ -360,6 +367,10 @@ struct Capture {
     resolution: Option<(u32, u32)>,
     prefer_high_frame_rate: bool,
     picture_mode: Option<PictureMode>,
+    software_focus: SoftwareFocusSettings,
+    focus_managed: bool,
+    focus_search: Option<Search>,
+    focus_restore: Option<i32>,
 }
 
 #[derive(Default)]
@@ -445,6 +456,7 @@ impl Capture {
                     preview = PreviewDemand::default();
                 }
                 Some(Cmd::EndSession) => {
+                    self.cancel_focus_probe();
                     self.window_session = None;
                     preview = PreviewDemand::default();
                     self.selection.end_session();
@@ -477,6 +489,9 @@ impl Capture {
                             preview.requested = false;
                         }
                     }
+                }
+                Some(Cmd::Control(_, DeviceCommand::SoftwareFocus(settings, recalibrated))) => {
+                    self.configure_software_focus(settings, recalibrated.as_deref());
                 }
                 Some(Cmd::Control(session, DeviceCommand::PreviewMinimized(minimized))) => {
                     if self.window_session == Some(session) {
@@ -588,10 +603,16 @@ impl Capture {
             return false;
         };
         let light = Arc::new(crate::device_control::LightState::default());
+        let saved_focus = self.saved_focus(&dev.link);
         let opened = if is_dynamic(self.picture_mode) {
-            Camera::open_dynamic(&dev)
+            Camera::open_dynamic(&dev, saved_focus)
         } else {
-            Camera::open(&dev, self.resolution, self.prefer_high_frame_rate)
+            Camera::open_preview(
+                &dev,
+                self.resolution,
+                self.prefer_high_frame_rate,
+                saved_focus,
+            )
         };
         let cam = match opened.and_then(|cam| {
             // 打开后保持常驻，收到 StartStream 再出流。
@@ -629,12 +650,17 @@ impl Capture {
             "已连接 {}（{} × {}）",
             dev.name, cam.width, cam.height
         ));
+        let focus = cam.read_focus().ok();
+        self.focus_managed =
+            focus.is_some_and(|state| saved_focus.is_some_and(|value| state.matches_manual(value)));
+        // 部分驱动在开始出流时会重置模式。首帧后确认一次，再开始看画面。
+        self.focus_restore = saved_focus;
         *self.shared.link.lock().unwrap() = Some(OpenCamera {
             path: dev.link.clone(),
             epoch,
             light: light.clone(),
-            focus: cam.read_focus().ok(),
-            focus_error: false,
+            focus,
+            focus_error: saved_focus.is_some() && !self.focus_managed,
         });
         if let Some(keys) = &self.keys
             && dev.model.is_some()
@@ -652,6 +678,9 @@ impl Capture {
     }
 
     fn close(&mut self) {
+        self.cancel_focus_probe();
+        self.focus_managed = false;
+        self.focus_restore = None;
         *self.shared.link.lock().unwrap() = None;
         if let Some(keys) = &self.keys {
             keys.select(None);
@@ -725,6 +754,7 @@ impl Capture {
     }
 
     fn pause_preview(&mut self) -> bool {
+        self.cancel_focus_probe();
         self.clear_frames();
         if let Some(cam) = &self.cam
             && let Err(error) = cam.pause()
@@ -793,6 +823,9 @@ impl Capture {
                 .add("read", started.elapsed().saturating_sub(convert));
             self.perf.add("convert", convert);
         }
+        let focus = self.focus_search.as_mut().and_then(|search| {
+            search.observe(&frame.data, frame.width, frame.height, Instant::now())
+        });
         if self.shared.frame.lock().unwrap().replace(frame).is_some() {
             // The window had not taken the last frame yet.
             self.perf.count("replaced before shown");
@@ -807,6 +840,11 @@ impl Capture {
                 "{line}; frame pool {frames}/{POOL_FRAMES} buffers {} bytes",
                 frames * cam.frame_len()
             );
+        }
+        if let Some(value) = self.focus_restore.take() {
+            self.restore_software_focus(value);
+        } else if let Some(decision) = focus {
+            self.advance_focus(decision);
         }
         Read::Frame
     }
@@ -836,7 +874,9 @@ impl Capture {
                     self.send(Event::CameraSelected);
                 }
             }
-            DeviceCommand::RefreshDevices(_) | DeviceCommand::PreviewMinimized(_) => {
+            DeviceCommand::RefreshDevices(_)
+            | DeviceCommand::PreviewMinimized(_)
+            | DeviceCommand::SoftwareFocus(..) => {
                 unreachable!("设备与窗口生命周期独立处理")
             }
             DeviceCommand::Resolution(w, h) => {
@@ -869,13 +909,28 @@ impl Capture {
         }
     }
 
-    fn focus(&self, command: FocusCommand, camera: &Arc<LightState>) {
+    fn focus(&mut self, command: FocusCommand, camera: &Arc<LightState>) {
         let current = self.shared.link.lock().unwrap().clone();
-        if let Some(cam) = self.cam.as_ref()
-            && current
-                .as_ref()
-                .is_some_and(|link| Arc::ptr_eq(&link.light, camera))
+        if current
+            .as_ref()
+            .is_some_and(|link| Arc::ptr_eq(&link.light, camera))
         {
+            if command != FocusCommand::Read {
+                self.cancel_focus_probe();
+                self.focus_managed = false;
+                self.focus_restore = None;
+            }
+            // 试探中的临时位置不会作为手动标定值显示。
+            if command == FocusCommand::Read
+                && self
+                    .focus_search
+                    .as_ref()
+                    .is_some_and(|search| search.position != search.origin)
+            {
+                self.view.post(WM_APP_FOCUS);
+                return;
+            }
+            let Some(cam) = self.cam.as_ref() else { return };
             let result = if command == FocusCommand::Read {
                 Ok(())
             } else {
@@ -894,6 +949,136 @@ impl Capture {
             }
         }
         self.view.post(WM_APP_FOCUS);
+    }
+
+    fn saved_focus(&self, path: &str) -> Option<i32> {
+        if self.software_focus.enabled {
+            self.software_focus.saved_position(path)
+        } else {
+            None
+        }
+    }
+
+    fn start_focus_check(&mut self, saved: Option<i32>, focus: Option<FocusState>) {
+        let verified = focus.filter(|state| saved.is_some_and(|value| state.matches_manual(value)));
+        self.focus_managed = verified.is_some();
+        self.focus_search = verified.and_then(|state| {
+            let range = state.range?;
+            Search::new(
+                state.value,
+                range.min,
+                range.max,
+                range.step,
+                Instant::now(),
+            )
+        });
+    }
+
+    fn configure_software_focus(
+        &mut self,
+        settings: SoftwareFocusSettings,
+        recalibrated: Option<&str>,
+    ) {
+        let active = self.shared.link.lock().unwrap().clone();
+        let before = active
+            .as_ref()
+            .and_then(|active| self.saved_focus(&active.path));
+        self.software_focus = settings;
+        let after = active
+            .as_ref()
+            .and_then(|active| self.saved_focus(&active.path));
+        let refresh = recalibrated.is_some_and(|key| {
+            active
+                .as_ref()
+                .is_some_and(|camera| crate::layout::device_instance(&camera.path) == key)
+        });
+        if before == after && !refresh {
+            return;
+        }
+        self.cancel_focus_probe();
+        self.focus_restore = None;
+        if let Some(value) = after {
+            self.restore_software_focus(value);
+        } else if self.focus_managed {
+            self.focus_managed = false;
+            let (focus, failed) = self.write_focus(FocusCommand::Auto);
+            self.report_software_focus(focus, failed);
+        }
+    }
+
+    fn restore_software_focus(&mut self, value: i32) {
+        let current = self.cam.as_ref().and_then(|cam| cam.read_focus().ok());
+        let (focus, failed) = if current.is_some_and(|state| state.matches_manual(value)) {
+            (current, false)
+        } else {
+            self.write_focus(FocusCommand::Manual(value))
+        };
+        self.start_focus_check(Some(value), focus.filter(|_| !failed));
+        let mismatch = !self.focus_managed;
+        let focus = if mismatch {
+            self.write_focus(FocusCommand::Auto).0.or(focus)
+        } else {
+            focus
+        };
+        self.report_software_focus(focus, mismatch);
+    }
+
+    fn write_focus(&self, command: FocusCommand) -> (Option<FocusState>, bool) {
+        let Some(cam) = self.cam.as_ref() else {
+            return (None, true);
+        };
+        let result = cam.set_focus(command);
+        let state = cam.read_focus().ok();
+        let failed = result.is_err()
+            || state.is_none_or(|state| match command {
+                FocusCommand::Manual(value) => !state.matches_manual(value),
+                FocusCommand::Auto => state.mode != Some(crate::device_control::FocusMode::Auto),
+                _ => false,
+            });
+        if failed {
+            crate::diagnostic!("软件对焦写入或回读失败：{command:?}，{result:?}，{state:?}");
+        }
+        (state, failed)
+    }
+
+    fn report_software_focus(&self, focus: Option<FocusState>, failed: bool) {
+        if let Some(active) = &mut *self.shared.link.lock().unwrap() {
+            active.focus = focus;
+            active.focus_error = failed;
+        }
+        self.view.post(WM_APP_DEVICE);
+    }
+
+    fn cancel_focus_probe(&mut self) {
+        if let Some(search) = self.focus_search.take()
+            && search.position != search.origin
+        {
+            let (focus, failed) = self.write_focus(FocusCommand::Manual(search.origin));
+            self.report_software_focus(focus, failed);
+        }
+    }
+
+    fn advance_focus(&mut self, decision: Decision) {
+        match decision {
+            Decision::Probe(value) => {
+                if self.write_focus(FocusCommand::Manual(value)).1 {
+                    let origin = self.focus_search.take().unwrap().origin;
+                    let (state, _) = self.write_focus(FocusCommand::Manual(origin));
+                    self.report_software_focus(state, true);
+                }
+            }
+            Decision::Finish(value) => {
+                let search = self.focus_search.take().unwrap();
+                let (mut state, failed) = self.write_focus(FocusCommand::Manual(value));
+                if failed && value != search.origin {
+                    state = self
+                        .write_focus(FocusCommand::Manual(search.origin))
+                        .0
+                        .or(state);
+                }
+                self.report_software_focus(state, failed);
+            }
+        }
     }
 
     fn set_picture_mode(

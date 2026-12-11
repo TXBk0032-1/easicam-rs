@@ -333,6 +333,8 @@ enum SettingChange {
     Presenter(String),
     Resolution(u32, u32),
     HighFrameRate(bool),
+    SoftwareFocus(bool),
+    FocusCalibration(String, i32),
     Retention(Option<u32>),
     PhotoFolder(PathBuf),
 }
@@ -344,6 +346,13 @@ impl SettingChange {
             Self::Presenter(link) => settings.device_link = Some(link.clone()),
             Self::Resolution(w, h) => settings.resolution = Some((*w, *h)),
             Self::HighFrameRate(value) => settings.prefer_high_frame_rate = *value,
+            Self::SoftwareFocus(enabled) => settings.software_focus.enabled = *enabled,
+            Self::FocusCalibration(device, value) => {
+                settings
+                    .software_focus
+                    .positions
+                    .insert(device.clone(), *value);
+            }
             Self::Retention(days) => settings.retention_days = *days,
             Self::PhotoFolder(path) => settings.photo_dir = path.clone(),
         }
@@ -1324,6 +1333,13 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                         match action {
                             settings_window::Action::Command(command) => ui.command(hwnd, command),
                             settings_window::Action::Focus(command) => ui.change_focus(command),
+                            settings_window::Action::SoftwareFocus(enabled) => {
+                                ui.save_setting(hwnd, SettingChange::SoftwareFocus(enabled));
+                                ui.sync_settings_window();
+                            }
+                            settings_window::Action::SaveCalibration => {
+                                ui.save_focus_calibration(hwnd)
+                            }
                         }
                     });
                 }
@@ -1851,13 +1867,43 @@ impl Ui {
             return;
         }
         let camera = self.shared.link.lock().unwrap();
+        let settings = self.effective_settings().software_focus;
         let focus = settings_window::FocusDisplay {
             state: camera.as_ref().and_then(|camera| camera.focus),
             failed: camera.as_ref().is_some_and(|camera| camera.focus_error),
             pending: self.focus_pending,
+            experimental: settings.enabled,
+            saved_position: camera
+                .as_ref()
+                .and_then(|camera| settings.saved_position(&camera.path)),
         };
         drop(camera);
         settings_window::sync(&self.model, &self.store.data_dir().to_string_lossy(), focus);
+    }
+
+    fn save_focus_calibration(&mut self, hwnd: HWND) {
+        if self.focus_pending
+            || !self.model.is_live
+            || !self.effective_settings().software_focus.enabled
+        {
+            return;
+        }
+        let camera = self.shared.link.lock().unwrap().clone();
+        let Some(camera) = camera else { return };
+        let Some(focus) = camera
+            .focus
+            .filter(|focus| !camera.focus_error && focus.matches_manual(focus.value))
+        else {
+            return;
+        };
+        self.save_setting(
+            hwnd,
+            SettingChange::FocusCalibration(
+                crate::layout::device_instance(&camera.path),
+                focus.value,
+            ),
+        );
+        self.sync_settings_window();
     }
     fn change_focus(&mut self, command: crate::device_control::FocusCommand) {
         if self.focus_pending || !self.model.is_live {
@@ -2316,10 +2362,32 @@ impl Ui {
                 }
                 WorkResult::SettingsWritten(generation, written) => {
                     if let Some(change) = self.pending_settings.pop_front() {
+                        if written.is_ok()
+                            && matches!(
+                                change,
+                                SettingChange::SoftwareFocus(_)
+                                    | SettingChange::FocusCalibration(..)
+                            )
+                        {
+                            let settings = self.store.settings().software_focus;
+                            let recalibrated = match &change {
+                                SettingChange::FocusCalibration(device, _) => Some(device.clone()),
+                                _ => None,
+                            };
+                            if let Some(tx) = self.shared.controls.lock().unwrap().as_ref() {
+                                let _ = tx.send((
+                                    self.camera_session,
+                                    DeviceCommand::SoftwareFocus(settings, recalibrated),
+                                ));
+                            }
+                        }
                         if self.visible && generation == self.generation {
                             match written {
                                 Ok(()) if matches!(change, SettingChange::PhotoFolder(_)) => {
                                     self.toast(hwnd, "照片保存位置已更新");
+                                }
+                                Ok(()) if matches!(change, SettingChange::FocusCalibration(..)) => {
+                                    self.toast(hwnd, "已保存桌面焦点");
                                 }
                                 Err(error) => {
                                     self.toast(hwnd, format!("{}：{error}", change.failure()))

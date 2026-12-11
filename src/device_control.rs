@@ -94,6 +94,16 @@ pub struct FocusState {
     pub range: Option<FocusRange>,
 }
 
+impl FocusState {
+    pub(crate) fn matches_manual(self, value: i32) -> bool {
+        self.mode == Some(FocusMode::Manual)
+            && self.value == value
+            && self
+                .range
+                .is_some_and(|range| range.manual && range.align(value) == value)
+    }
+}
+
 fn focus_range(control: &IAMCameraControl) -> Result<FocusRange> {
     let (mut min, mut max, mut step, mut default, mut caps) = (0, 0, 0, 0, 0);
     unsafe {
@@ -187,21 +197,33 @@ pub fn auto_brightness(source: &IMFMediaSource) -> Result<()> {
 /// power line frequency): auto exposure and focus, picture settings at their
 /// defaults, 50 Hz anti-flicker. Each setting is tried on its own; the names of
 /// the ones the device refused come back.
-pub fn start_preview(source: &IMFMediaSource) -> Vec<&'static str> {
+pub fn start_preview(source: &IMFMediaSource, saved_focus: Option<i32>) -> Vec<&'static str> {
     let mut failed = Vec::new();
     unsafe {
         match source.cast::<IAMCameraControl>() {
             Ok(control) => {
-                for (property, name) in [
-                    (CameraControl_Exposure, "exposure"),
-                    (CameraControl_Focus, "focus"),
-                ] {
-                    if control
-                        .Set(property.0, 0, CameraControl_Flags_Auto.0)
-                        .is_err()
+                if control
+                    .Set(CameraControl_Exposure.0, 0, CameraControl_Flags_Auto.0)
+                    .is_err()
+                {
+                    failed.push("exposure");
+                }
+                let restored = saved_focus.is_some_and(|value| {
+                    if focus(source, FocusCommand::Manual(value)).is_ok()
+                        && read_focus(source).is_ok_and(|state| state.matches_manual(value))
                     {
-                        failed.push(name);
+                        true
+                    } else {
+                        failed.push("saved focus");
+                        false
                     }
+                });
+                if !restored
+                    && control
+                        .Set(CameraControl_Focus.0, 0, CameraControl_Flags_Auto.0)
+                        .is_err()
+                {
+                    failed.push("focus");
                 }
             }
             Err(_) => failed.push("camera control"),
