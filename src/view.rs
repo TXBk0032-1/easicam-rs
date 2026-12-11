@@ -242,14 +242,13 @@ struct SavedSession {
     photos: Vec<SavedPhoto>,
 }
 enum Job {
-    Save(u64, PhotoOrigin, Pixels, u8, bool, bool),
+    Save(u64, PhotoOrigin, Pixels, u8, bool),
     Import(u64, Vec<PathBuf>),
     Load(u64, SavedPhoto),
     Thumbnail(u64, SavedPhoto),
     Delete(u64, u64),
     Export(u64, PathBuf, PathBuf),
     Send(u64, Vec<PathBuf>),
-    CheckWhiteboard(u64),
     SaveSettings(u64, SettingChange),
     SaveUploadCache(CachedUpload),
     LogPerformance(String),
@@ -276,10 +275,11 @@ fn flush_snapshot(tx: &Sender<RecoveryJob>, saved: SavedSession, wait: Duration)
     .map_err(|_| io::Error::other("recovery worker stopped"))?;
     written.recv_timeout(wait).map_err(io::Error::other)?
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum PhotoOrigin {
     Import,
     Capture,
+    Whiteboard,
     Scan(u64),
 }
 #[derive(Clone, Copy)]
@@ -317,7 +317,7 @@ enum WorkResult {
     Thumbnail(u64, u64, io::Result<Frame>),
     Deleted(u64, u64, io::Result<bool>),
     Notice(u64, String),
-    WhiteboardReady(u64, io::Result<()>),
+    WhiteboardSent(u64, io::Result<()>),
     SettingsWritten(u64, io::Result<()>),
     SnapshotWritten(u64, u64, bool),
 }
@@ -553,20 +553,17 @@ impl Worker {
                     continue;
                 }
                 let result = match job {
-                    Job::Save(generation, origin, pixels, turns, mirror, send) => {
-                        let photo = store.save_photo(pixels, turns, mirror);
-                        if send && let Ok(saved) = &photo {
-                            let path = saved.path.clone();
-                            let _ = out.send(WorkResult::Photo(generation, origin, photo));
-                            view.post(WM_APP_WORK);
-                            let notice = match crate::whiteboard::send(&[path]) {
-                                Ok(()) => "已发送到希沃白板".into(),
-                                Err(e) => format!("照片已保存，发送失败：{e}"),
-                            };
-                            Some(WorkResult::Notice(generation, notice))
+                    Job::Save(generation, origin, pixels, turns, mirror) => {
+                        let photo = if origin == PhotoOrigin::Whiteboard {
+                            crate::whiteboard::check_available().and_then(|()| {
+                                store.save_photo_after_confirmation(pixels, turns, mirror, |path| {
+                                    crate::whiteboard::send(&[path.to_path_buf()])
+                                })
+                            })
                         } else {
-                            Some(WorkResult::Photo(generation, origin, photo))
-                        }
+                            store.save_photo(pixels, turns, mirror)
+                        };
+                        Some(WorkResult::Photo(generation, origin, photo))
                     }
                     Job::Import(generation, paths) => {
                         // Each picture or video joins the list as soon as it
@@ -644,16 +641,9 @@ impl Worker {
                             (Err(e), _) => format!("导出失败：{e}"),
                         },
                     )),
-                    Job::Send(generation, paths) => Some(WorkResult::Notice(
+                    Job::Send(generation, paths) => Some(WorkResult::WhiteboardSent(
                         generation,
-                        match crate::whiteboard::send(&paths) {
-                            Ok(()) => "已发送到希沃白板".into(),
-                            Err(e) => format!("发送失败：{e}"),
-                        },
-                    )),
-                    Job::CheckWhiteboard(generation) => Some(WorkResult::WhiteboardReady(
-                        generation,
-                        crate::whiteboard::check_available(),
+                        crate::whiteboard::send(&paths),
                     )),
                     Job::MaintainRegistry => {
                         if let Err(e) = store.maintain_registry() {
@@ -780,6 +770,7 @@ struct Ui {
     visible: bool,
     camera_session: usize,
     model: Model,
+    whiteboard_busy: bool,
     panel_timer_running: bool,
     session: Session,
     store: Store,
@@ -962,6 +953,7 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
             current: None,
             visible: false,
             model,
+            whiteboard_busy: false,
             panel_timer_running: false,
             session: Session::new(),
             store,
@@ -1753,6 +1745,7 @@ impl Ui {
         self.posters.clear();
         self.fresh.clear();
         self.media_pointer = None;
+        self.whiteboard_busy = false;
         self.session = Session::new();
         self.generation += 1;
         self.model = Model::new(self.model.metrics);
@@ -2146,6 +2139,9 @@ impl Ui {
                 WorkResult::Photo(generation, origin, result)
                     if generation == self.generation && self.visible =>
                 {
+                    if origin == PhotoOrigin::Whiteboard {
+                        self.whiteboard_busy = false;
+                    }
                     if let PhotoOrigin::Scan(ticket) = origin {
                         self.scan_save_finished(hwnd, ticket, result.is_ok());
                     }
@@ -2158,14 +2154,18 @@ impl Ui {
                             self.sync_model();
                             match origin {
                                 PhotoOrigin::Import => self.model.scroll_to_end(),
-                                PhotoOrigin::Capture | PhotoOrigin::Scan(_) => {
+                                PhotoOrigin::Capture
+                                | PhotoOrigin::Whiteboard
+                                | PhotoOrigin::Scan(_) => {
                                     self.model.photo_captured(id);
                                 }
                             }
                             self.animate(hwnd);
                             self.ensure_images();
                             self.snapshot.changed();
-                            if !video {
+                            if origin == PhotoOrigin::Whiteboard {
+                                self.toast(hwnd, "已发送到希沃白板");
+                            } else if !video {
                                 self.toast(hwnd, "照片已保存");
                             }
                         }
@@ -2173,6 +2173,7 @@ impl Ui {
                             let operation = match origin {
                                 PhotoOrigin::Import => "导入",
                                 PhotoOrigin::Capture => "拍照",
+                                PhotoOrigin::Whiteboard => "发送到希沃白板",
                                 PhotoOrigin::Scan(_) => "扫描结果保存",
                             };
                             self.toast(hwnd, format!("{operation}失败：{e}"));
@@ -2241,14 +2242,13 @@ impl Ui {
                 WorkResult::Notice(generation, s) if generation == self.generation => {
                     self.toast(hwnd, s)
                 }
-                WorkResult::WhiteboardReady(generation, result)
+                WorkResult::WhiteboardSent(generation, result)
                     if generation == self.generation && self.visible =>
                 {
+                    self.whiteboard_busy = false;
                     match result {
-                        Ok(()) => {
-                            self.capture(hwnd, true);
-                        }
-                        Err(e) => self.toast(hwnd, format!("请先打开希沃白板：{e}")),
+                        Ok(()) => self.toast(hwnd, "已发送到希沃白板"),
+                        Err(e) => self.toast(hwnd, format!("发送到希沃白板失败：{e}")),
                     }
                 }
                 WorkResult::SettingsWritten(generation, written) => {
@@ -2390,7 +2390,7 @@ impl Ui {
         if let Some((started, seconds)) = self.countdown {
             if started.elapsed() >= Duration::from_secs(seconds as u64) {
                 self.countdown = None;
-                self.capture(hwnd, false);
+                self.capture(hwnd, PhotoOrigin::Capture);
             }
             self.invalidate(hwnd);
         }
@@ -2483,7 +2483,7 @@ impl Ui {
         // One more frame after a flash ends clears its last state.
         self.invalidate(hwnd);
     }
-    fn capture(&mut self, hwnd: HWND, send: bool) {
+    fn capture(&mut self, hwnd: HWND, origin: PhotoOrigin) {
         if self.session.current().source != Source::Live {
             self.model.remind_return_to_live();
             self.animate(hwnd);
@@ -2503,13 +2503,14 @@ impl Ui {
         };
         if !self.worker.submit(Job::Save(
             self.generation,
-            PhotoOrigin::Capture,
+            origin,
             pixels,
             t.quarter_turns,
             t.mirror,
-            send,
         )) {
             self.toast(hwnd, "暂时无法拍照，请稍后重试");
+        } else if origin == PhotoOrigin::Whiteboard {
+            self.whiteboard_busy = true;
         }
     }
     fn command(&mut self, hwnd: HWND, cmd: Command) {
@@ -2529,7 +2530,7 @@ impl Ui {
                     reply,
                 }));
             }
-            TakePhoto => self.capture(hwnd, false),
+            TakePhoto => self.capture(hwnd, PhotoOrigin::Capture),
             Countdown(seconds) => {
                 if self.current.is_some() && self.session.current().source == Source::Live {
                     self.touches.cancel(&mut self.session);
@@ -2661,19 +2662,21 @@ impl Ui {
                 self.save_setting(hwnd, SettingChange::Appearance(appearance));
             }
             SendToWhiteboard => {
-                let job = match self.model.selected_photo {
-                    Some(id) => self
-                        .photos
-                        .iter()
-                        .find(|p| p.id == id)
-                        .map(|p| Job::Send(self.generation, vec![p.path.clone()])),
-                    None if self.model.is_live => Some(Job::CheckWhiteboard(self.generation)),
-                    None => None,
-                };
-                if let Some(job) = job
-                    && !self.worker.submit(job)
-                {
-                    self.toast(hwnd, "暂时无法发送到希沃白板，请稍后重试");
+                if self.whiteboard_busy {
+                    self.toast(hwnd, "正在发送到希沃白板");
+                } else if let Some(id) = self.model.selected_photo {
+                    if let Some(photo) = self.photos.iter().find(|p| p.id == id) {
+                        if self
+                            .worker
+                            .submit(Job::Send(self.generation, vec![photo.path.clone()]))
+                        {
+                            self.whiteboard_busy = true;
+                        } else {
+                            self.toast(hwnd, "暂时无法发送到希沃白板，请稍后重试");
+                        }
+                    }
+                } else if self.model.is_live {
+                    self.capture(hwnd, PhotoOrigin::Whiteboard);
                 }
             }
             SelectCamera(id) => {
@@ -5511,7 +5514,7 @@ mod import_tests {
             height: 1,
             data: vec![0, 0, 255, 255, 0, 255, 0, 255],
         };
-        assert!(worker.submit(Job::Save(7, PhotoOrigin::Capture, pixels, 1, true, false,)));
+        assert!(worker.submit(Job::Save(7, PhotoOrigin::Capture, pixels, 1, true)));
 
         let WorkResult::Photo(7, PhotoOrigin::Capture, Ok(photo)) = next(&worker) else {
             panic!("未收到保存的照片");
@@ -5714,7 +5717,6 @@ mod snapshot_tests {
             },
             0,
             false,
-            false,
         )));
         let receive = || worker.rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(receive(), WorkResult::SettingsWritten(1, Err(_))));
@@ -5804,7 +5806,6 @@ mod worker_queue_tests {
                     height: 1,
                 },
                 0,
-                false,
                 false,
             )
         };

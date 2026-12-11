@@ -304,7 +304,20 @@ impl Store {
         quarter_turns: u8,
         mirror: bool,
     ) -> io::Result<SavedPhoto> {
-        self.save_photo_inner(pixels, quarter_turns, mirror, false)
+        self.save_photo_inner(pixels, quarter_turns, mirror, false, |_| Ok(()))
+            .map(|(photo, _)| photo)
+    }
+
+    /// 写入接收端可读取的 JPEG，收到确认后才登记到相册。
+    #[cfg(any(windows, test))]
+    pub(crate) fn save_photo_after_confirmation(
+        &self,
+        pixels: Pixels,
+        quarter_turns: u8,
+        mirror: bool,
+        confirm: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<SavedPhoto> {
+        self.save_photo_inner(pixels, quarter_turns, mirror, false, confirm)
             .map(|(photo, _)| photo)
     }
 
@@ -316,7 +329,8 @@ impl Store {
         quarter_turns: u8,
         mirror: bool,
     ) -> io::Result<(SavedPhoto, Pixels)> {
-        let (photo, preview) = self.save_photo_inner(pixels, quarter_turns, mirror, true)?;
+        let (photo, preview) =
+            self.save_photo_inner(pixels, quarter_turns, mirror, true, |_| Ok(()))?;
         Ok((photo, preview.expect("preview requested")))
     }
 
@@ -326,6 +340,7 @@ impl Store {
         quarter_turns: u8,
         mirror: bool,
         retain_preview: bool,
+        confirm: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<(SavedPhoto, Option<Pixels>)> {
         let (width, height) = oriented_dimensions(pixels.width, pixels.height, quarter_turns);
         let (image, preview) = if retain_preview {
@@ -350,7 +365,19 @@ impl Store {
                 .map_err(image_error)?;
             writer.flush()?;
             drop(writer);
+            drop(dyn_image);
             rename_new(&temp, &path)?;
+            if let Err(error) = confirm(&path) {
+                if let Err(cleanup) = fs::remove_file(&path)
+                    && cleanup.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("{error}，同时无法清理本次拍摄的文件：{cleanup}"),
+                    ));
+                }
+                return Err(error);
+            }
             let photo = SavedPhoto {
                 id,
                 path: path.clone(),
@@ -2042,6 +2069,41 @@ mod tests {
         let store = Store::at(root.join("config"), settings)
             .unwrap_or_else(|e| panic!("create test store at {}: {e}", root.display()));
         (store, root)
+    }
+
+    #[test]
+    fn rejected_whiteboard_capture_leaves_the_album_and_existing_photos_intact() {
+        let (store, root) = temp_store();
+        let pixels = Pixels {
+            width: 3,
+            height: 2,
+            data: vec![255; 3 * 2 * 4],
+        };
+        let existing = store.save_photo(pixels.clone(), 0, false).unwrap();
+        let mut rejected = PathBuf::new();
+        let result = store.save_photo_after_confirmation(pixels.clone(), 1, false, |path| {
+            rejected = path.to_owned();
+            let image = Store::load_pixels(path)?;
+            assert_eq!((image.width, image.height), (2, 3));
+            assert_eq!(store.list_photos().len(), 1);
+            Err(io::Error::other("白板拒收"))
+        });
+        assert_eq!(result.unwrap_err().to_string(), "白板拒收");
+        assert!(!rejected.exists());
+        assert_eq!(store.list_photos()[0].id, existing.id);
+        assert!(existing.path.is_file());
+
+        let sent = store
+            .save_photo_after_confirmation(pixels, 1, false, |path| {
+                assert!(path.is_file());
+                Ok(())
+            })
+            .unwrap();
+        let photos = store.list_photos();
+        assert_eq!(photos.len(), 2);
+        assert!(photos.iter().any(|photo| photo.id == sent.id));
+        assert!(sent.path.is_file());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

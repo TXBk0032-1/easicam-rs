@@ -211,7 +211,6 @@ impl Ui {
                             result,
                             turns,
                             mirror,
-                            false,
                         ));
                         drop(active);
                         if !sent {
