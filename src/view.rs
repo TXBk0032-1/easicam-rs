@@ -2963,8 +2963,12 @@ impl Ui {
         };
         self.sync_touch_regions();
         let settings = self.touch_settings();
-        self.touches
-            .down(&mut self.session, &settings, region, id, device, s);
+        if self
+            .touches
+            .down(&mut self.session, &settings, region, id, device, s)
+        {
+            self.snapshot.changed();
+        }
         self.invalidate(hwnd);
     }
     fn pointer_move(&mut self, hwnd: HWND, id: u32, s: Sample) {

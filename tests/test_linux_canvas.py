@@ -141,6 +141,27 @@ class CanvasTests(unittest.TestCase):
         self.assertAlmostEqual(picture.pan_y, 0)
         self.assertFalse(picture.marks)
 
+    def test_pinch_ends_an_established_touch_stroke(self):
+        canvas = self.canvas
+        canvas._begin(1, (40, 60), is_touch=True)
+        canvas._move(1, (80, 60))
+        canvas._begin(2, (240, 100), is_touch=True)
+        canvas._begin(3, (320, 100), is_touch=True)
+        self.assertEqual(canvas.contacts[1].role, "rest")
+        canvas._move(2, (260, 100))
+        canvas._move(3, (340, 100))
+        picture = canvas.pictures["live"]
+        self.assertAlmostEqual(picture.pan_x, 20)
+        self.assertAlmostEqual(picture.zoom, 1)
+        canvas._move(1, (120, 60))
+        canvas._end(2)
+        canvas._end(3)
+        canvas._end(1, (160, 60))
+        self.assertEqual(len(picture.marks), 1)
+        self.assertEqual(picture.marks[0].points, [(40, 60), (80, 60)])
+        canvas._begin(1, (160, 60), is_touch=True)
+        self.assertEqual(canvas.contacts[1].role, "pen")
+
     def test_established_touch_strokes_and_pen_pressure(self):
         canvas = self.canvas
         canvas.width = 12

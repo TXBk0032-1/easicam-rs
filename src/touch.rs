@@ -13,7 +13,8 @@
 //! moves, cutting strokes rather than taking them whole.
 //!
 //! 在笔模式下，分开落下的手指各写一笔。手势启动时，近期落下且还没写出
-//! 明显笔画的手指可以加入。同一画面上电磁笔在写字时，手指视为搁在屏上。
+//! 明显笔画的手指可以加入。同一画面上其他正在书写的手指收笔，抬起前不再续写。
+//! 同一画面上电磁笔在写字时，手指视为搁在屏上。
 //!
 //! 写着字换了工具（比如另一根手指去点橡皮），按旧工具在写、在擦的手指马上
 //! 停下：写的那笔就此收笔留下，新工具立刻能擦掉它；手指改为搁着，抬起前不再
@@ -306,6 +307,7 @@ impl Touches {
         changed
     }
 
+    /// 开始处理触点；返回是否因手势接管而保存了正在书写的笔画。
     pub fn down(
         &mut self,
         session: &mut Session,
@@ -314,7 +316,7 @@ impl Touches {
         id: u32,
         device: Device,
         s: Sample,
-    ) {
+    ) -> bool {
         self.retool(session, settings);
         // A pointer id comes back only after its contact ended.
         self.forget(session, id);
@@ -417,10 +419,16 @@ impl Touches {
             },
         );
         if role == Role::Gesture {
+            // 参与手势的触点已改为 Gesture。其他正在写字的手指在原坐标下收笔。
+            let ended = self.still_contacts(session, |c| {
+                c.region.id == picture && c.device == Device::Touch && c.role == Role::Ink
+            });
             // Joining a gesture moves nothing until the contacts move.
             self.rebase(picture);
+            ended
         } else {
             self.act(session, settings, id, None);
+            false
         }
     }
 
@@ -1342,31 +1350,55 @@ mod tests {
     }
 
     #[test]
-    fn a_finger_landing_early_joins_the_hands_but_a_writing_one_does_not() {
+    fn a_gesture_ends_the_older_stroke_and_only_moves_with_its_own_fingers() {
         let (mut s, r) = board();
         let mut t = Touches::default();
         // Someone is writing.
-        t.down(&mut s, &PEN, r, 9, Device::Touch, at(100.0, 450.0, -400.0));
-        t.moved(&mut s, &PEN, 9, at(200.0, 450.0, 200.0));
+        let start = at(100.0, 450.0, 400.0);
+        let end = at(200.0, 450.0, 440.0);
+        t.down(&mut s, &PEN, r, 9, Device::Touch, start);
+        t.moved(&mut s, &PEN, 9, end);
         // One finger comes down 300 ms before the rest and stays put.
-        t.down(&mut s, &PEN, r, 1, Device::Touch, at(300.0, 250.0, 0.0));
-        t.moved(&mut s, &PEN, 1, at(302.0, 251.0, 100.0));
-        t.down(&mut s, &PEN, r, 2, Device::Touch, at(320.0, 300.0, 300.0));
+        t.down(&mut s, &PEN, r, 1, Device::Touch, at(300.0, 250.0, 500.0));
+        t.moved(&mut s, &PEN, 1, at(302.0, 251.0, 600.0));
+        t.down(&mut s, &PEN, r, 2, Device::Touch, at(320.0, 300.0, 800.0));
         assert_eq!(t.role(2), Some(Role::Ink), "nothing landed with it");
-        t.down(&mut s, &PEN, r, 3, Device::Touch, at(700.0, 250.0, 340.0));
+        assert!(t.down(&mut s, &PEN, r, 3, Device::Touch, at(700.0, 250.0, 840.0)));
         for id in 1..=3 {
             assert_eq!(t.role(id), Some(Role::Gesture), "finger {id}");
         }
+        assert_eq!(t.role(9), Some(Role::Resting));
+        assert_eq!(s.current().pending().count(), 0);
+        let points = [start.point, end.point];
+        assert_eq!(s.current().strokes[0].points, points);
+        assert_eq!(s.current().transform, ViewTransform::default());
+
+        t.moved(&mut s, &PEN, 3, at(740.0, 280.0, 860.0));
+        let moved = s.current().transform;
+        assert_ne!(moved, ViewTransform::default());
+        t.moved(&mut s, &PEN, 9, at(250.0, 450.0, 870.0));
+        assert_eq!(s.current().transform, moved);
+        for id in 1..=3 {
+            t.up(&mut s, id, false);
+        }
+        t.moved(&mut s, &PEN, 9, at(300.0, 450.0, 900.0));
+        t.finish(&mut s, &PEN, 9, at(350.0, 450.0, 910.0));
+        assert_eq!(s.current().pending().count(), 0);
+        assert_eq!(s.current().strokes.len(), 1);
+        assert_eq!(s.current().strokes[0].points, points);
+        t.down(&mut s, &PEN, r, 9, Device::Touch, at(350.0, 450.0, 920.0));
         assert_eq!(t.role(9), Some(Role::Ink));
-        let pending: Vec<u32> = s.current().pending().map(|(id, _)| id).collect();
-        assert_eq!(pending, [9]);
+    }
+
+    #[test]
+    fn a_finger_held_well_before_a_gesture_stays_out_of_it() {
         // A finger resting since long before stays out of it.
         let (mut s, r) = board();
         let mut t = Touches::default();
         t.down(&mut s, &PEN, r, 1, Device::Touch, at(300.0, 250.0, 0.0));
         t.down(&mut s, &PEN, r, 2, Device::Touch, at(320.0, 300.0, 900.0));
         t.down(&mut s, &PEN, r, 3, Device::Touch, at(700.0, 250.0, 950.0));
-        assert_eq!(t.role(1), Some(Role::Ink));
+        assert_eq!(t.role(1), Some(Role::Resting));
         assert_eq!(
             (t.role(2), t.role(3)),
             (Some(Role::Gesture), Some(Role::Gesture))

@@ -719,6 +719,13 @@ class Canvas:
                 for contact in joining:
                     contact.role = "pinch"
                     contact.stroke = None
+                # 同一画面上已经写出的笔画收笔，原触点抬起前不再续写。
+                for contact in others:
+                    if contact.role == "pen" and contact.stroke is not None:
+                        self.pictures[key].marks.append(contact.stroke)
+                        self.revision += 1
+                        contact.role = "rest"
+                        contact.stroke = None
                 mode = "pinch"
             tap_ready = mode == "pan" and len(self.keys) > 1 and not self.contacts
         elif device == "pen" and mode in ("pen", "erase"):
