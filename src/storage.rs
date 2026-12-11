@@ -39,6 +39,7 @@ pub struct Settings {
     pub device_link: Option<String>,
     pub appearance: crate::theme::Appearance,
     pub software_focus: SoftwareFocusSettings,
+    pub ink_pressure: u8,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +67,7 @@ impl Default for Settings {
             device_link: None,
             appearance: crate::theme::Appearance::default(),
             software_focus: SoftwareFocusSettings::default(),
+            ink_pressure: 100,
         }
     }
 }

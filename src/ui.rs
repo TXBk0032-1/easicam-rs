@@ -425,6 +425,7 @@ pub struct Model {
     pub pen_color: u32,
     /// Stroke width in DIP.
     pub pen_width: u8,
+    pub ink_pressure: u8,
     /// Top-left of a 色板 the teacher dragged; None places it above the pen.
     palette_pos: Option<(f32, f32)>,
     /// Pointer offset inside the 色板 while its title row is dragged.
@@ -503,6 +504,7 @@ impl Model {
             storage_path: String::new(),
             pen_color: palette::PEN_COLORS[0],
             pen_width: palette::PEN_WIDTHS[0],
+            ink_pressure: 100,
             palette_pos: None,
             palette_drag: None,
             overlay_opened: None,

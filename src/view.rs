@@ -333,6 +333,7 @@ enum SettingChange {
     Presenter(String),
     Resolution(u32, u32),
     HighFrameRate(bool),
+    InkPressure(u8),
     SoftwareFocus(bool),
     FocusCalibration(String, i32),
     Retention(Option<u32>),
@@ -346,6 +347,7 @@ impl SettingChange {
             Self::Presenter(link) => settings.device_link = Some(link.clone()),
             Self::Resolution(w, h) => settings.resolution = Some((*w, *h)),
             Self::HighFrameRate(value) => settings.prefer_high_frame_rate = *value,
+            Self::InkPressure(strength) => settings.ink_pressure = *strength,
             Self::SoftwareFocus(enabled) => settings.software_focus.enabled = *enabled,
             Self::FocusCalibration(device, value) => {
                 settings
@@ -1340,6 +1342,10 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                             settings_window::Action::SaveCalibration => {
                                 ui.save_focus_calibration(hwnd)
                             }
+                            settings_window::Action::InkPressure(strength) => {
+                                ui.save_setting(hwnd, SettingChange::InkPressure(strength));
+                                ui.sync_settings();
+                            }
                         }
                     });
                 }
@@ -1858,6 +1864,7 @@ impl Ui {
         self.model.retention_days =
             settings.retention_days.unwrap_or(180).min(u16::MAX as u32) as u16;
         self.model.prefer_high_frame_rate = settings.prefer_high_frame_rate;
+        self.model.ink_pressure = settings.ink_pressure.min(100);
         self.model.appearance = settings.appearance;
         self.model.storage_path = settings.photo_dir.display().to_string();
         self.sync_settings_window();
@@ -3040,6 +3047,7 @@ impl Ui {
             },
             color: self.model.pen_color,
             width: self.model.pen_stroke_px(),
+            ink_pressure: self.model.ink_pressure,
             eraser: eraser_px(self.screen_width),
             palm_boost: if self.screen_width < 2000.0 { 1.2 } else { 1.0 },
             dip: self.model.metrics.radius / crate::theme::Metrics::BASE.radius,

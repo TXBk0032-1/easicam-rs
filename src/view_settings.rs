@@ -35,14 +35,14 @@ pub(super) enum Page {
 impl Page {
     const ALL: [(Self, &'static str); 3] = [
         (Self::Camera, "摄像头"),
-        (Self::Display, "显示"),
+        (Self::Display, "显示与笔迹"),
         (Self::Files, "文件管理"),
     ];
 
     fn height(self) -> i32 {
         match self {
             Self::Camera => 587,
-            Self::Display => 140,
+            Self::Display => 275,
             Self::Files => 300,
         }
     }
@@ -54,6 +54,7 @@ pub(super) enum Action {
     Focus(FocusCommand),
     SoftwareFocus(bool),
     SaveCalibration,
+    InkPressure(u8),
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -83,6 +84,9 @@ enum Id {
     SaveCalibration,
     CalibrationStatus,
     Theme,
+    Pressure,
+    PressureValue,
+    ApplyPressure,
     Photos,
     Data,
     OpenPhotos,
@@ -154,6 +158,7 @@ struct Window {
     scroll: i32,
     choices: [(Id, Choices); 5],
     focus: Option<FocusDisplay>,
+    ink_pressure: Option<u8>,
     camera_open: bool,
 }
 
@@ -273,7 +278,7 @@ fn select_page(hwnd: HWND, page: Page) {
             Id::Heading,
             match page {
                 Page::Camera => "摄像头设置",
-                Page::Display => "显示设置",
+                Page::Display => "显示与笔迹设置",
                 Page::Files => "文件管理",
             },
         );
@@ -349,6 +354,7 @@ pub(super) fn sync(model: &Model, data_path: &str, focus: FocusDisplay) {
         window.text_if_changed(Id::Photos, &model.storage_path);
         window.text_if_changed(Id::Data, data_path);
         window.update_focus(focus);
+        window.update_pressure(model.ink_pressure);
     });
 }
 
@@ -373,6 +379,7 @@ impl Window {
             ]
             .map(|id| (id, Choices::default())),
             focus: None,
+            ink_pressure: None,
             camera_open: false,
         };
 
@@ -455,6 +462,29 @@ impl Window {
             ),
             (display, Label, None, "主题", [x, 79, 0, 24]),
             (display, Combo, Some(Id::Theme), "", [x, 104, 168, 120]),
+            (display, Label, None, "笔压强度", [x, 155, 0, 24]),
+            (display, Slider, Some(Id::Pressure), "", [x, 182, -154, 36]),
+            (
+                display,
+                Label,
+                Some(Id::PressureValue),
+                "",
+                [-149, 190, 55, 24],
+            ),
+            (
+                display,
+                Button,
+                Some(Id::ApplyPressure),
+                "应用",
+                [-98, 183, 74, 29],
+            ),
+            (
+                display,
+                Label,
+                None,
+                "0% 等宽，100% 完整压感。应用到新笔画。",
+                [x, 227, 0, 42],
+            ),
             (files, Label, None, "照片位置", [x, 79, 0, 24]),
             (files, Path, Some(Id::Photos), "", [x, 104, 0, 27]),
             (
@@ -486,6 +516,8 @@ impl Window {
             window.add(instance, page, (kind, id, text, pos))?;
         }
         window.fonts();
+        window.send(Id::Pressure, TBM_SETRANGEMAX, 1, 100);
+        window.send(Id::Pressure, TBM_SETLINESIZE, 0, 1);
         Ok(window)
     }
 
@@ -704,6 +736,18 @@ impl Window {
         };
     }
 
+    fn pressure_value(&self) -> u8 {
+        self.send(Id::Pressure, TBM_GETPOS, 0, 0).clamp(0, 100) as u8
+    }
+
+    fn update_pressure(&mut self, value: u8) {
+        if self.ink_pressure != Some(value) {
+            self.ink_pressure = Some(value);
+            self.send(Id::Pressure, TBM_SETPOS, 1, isize::from(value));
+            self.text(Id::PressureValue, &format!("{value}%"));
+        }
+    }
+
     fn update_focus(&mut self, focus: FocusDisplay) {
         let state = focus.state;
         let range = state.and_then(|state| state.range);
@@ -818,6 +862,7 @@ impl Window {
                 Action::SoftwareFocus(self.send(Id::SoftwareFocus, BM_GETCHECK, 0, 0) != 0)
             }
             id if id == Id::SaveCalibration as u16 => Action::SaveCalibration,
+            id if id == Id::ApplyPressure as u16 => Action::InkPressure(self.pressure_value()),
             id if id == Id::Apply as u16 => {
                 let Ok(value) = read_text(self.child(Id::Value)).trim().parse::<i32>() else {
                     self.text(Id::Status, "请输入整数焦点值。");
@@ -1022,6 +1067,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         {
                             window.text(Id::Value, &range.align(value).to_string());
                         }
+                    } else if lp.0 == window.child(Id::Pressure).0 as isize {
+                        window.text(Id::PressureValue, &format!("{}%", window.pressure_value()));
                     }
                 });
                 LRESULT(0)
