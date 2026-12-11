@@ -67,6 +67,7 @@ pub enum DeviceCommand {
     RefreshDevices(Option<String>),
     Resolution(u32, u32),
     PreferHighFrameRate(bool),
+    PreviewMinimized(bool),
     Light,
     Brightness(i32),
     AutoBrightness,
@@ -361,6 +362,34 @@ struct Capture {
     picture_mode: Option<PictureMode>,
 }
 
+#[derive(Default)]
+struct PreviewDemand {
+    requested: bool,
+    minimized: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PreviewChange {
+    Suspend,
+    Resume,
+}
+
+impl PreviewDemand {
+    fn active(&self) -> bool {
+        self.requested && !self.minimized
+    }
+
+    fn set_minimized(&mut self, minimized: bool) -> Option<PreviewChange> {
+        let was_active = self.active();
+        self.minimized = minimized;
+        match (was_active, self.active()) {
+            (true, false) => Some(PreviewChange::Suspend),
+            (false, true) => Some(PreviewChange::Resume),
+            _ => None,
+        }
+    }
+}
+
 impl Capture {
     fn send(&self, event: Event) {
         let _ = self.inbox.send(Msg::Event(event));
@@ -375,6 +404,7 @@ impl Capture {
             }
         };
         let mf_ok = _mf.is_some();
+        let mut preview = PreviewDemand::default();
         let mut streaming = false;
         let mut awaiting_first = false;
         loop {
@@ -394,6 +424,7 @@ impl Capture {
             match cmd {
                 Some(Cmd::Quit) => break,
                 Some(Cmd::ReleaseBarrier(reply)) => {
+                    preview.requested = false;
                     if self.cam.is_some() {
                         streaming = false;
                         awaiting_first = false;
@@ -409,9 +440,13 @@ impl Capture {
                         crate::diagnostic!("camera HID did not close in {HID_RELEASE_WAIT:?}");
                     }
                 }
-                Some(Cmd::BeginSession(session)) => self.window_session = Some(session),
+                Some(Cmd::BeginSession(session)) => {
+                    self.window_session = Some(session);
+                    preview = PreviewDemand::default();
+                }
                 Some(Cmd::EndSession) => {
                     self.window_session = None;
+                    preview = PreviewDemand::default();
                     self.selection.end_session();
                     streaming = false;
                     awaiting_first = false;
@@ -432,19 +467,54 @@ impl Capture {
                 }
                 Some(Cmd::Control(_, DeviceCommand::RefreshDevices(removed))) => {
                     if mf_ok {
+                        let had_camera = self.cam.is_some();
                         self.refresh_devices(
                             removed.as_deref(),
                             &mut streaming,
                             &mut awaiting_first,
                         );
+                        if had_camera && self.cam.is_none() {
+                            preview.requested = false;
+                        }
+                    }
+                }
+                Some(Cmd::Control(session, DeviceCommand::PreviewMinimized(minimized))) => {
+                    if self.window_session == Some(session) {
+                        match preview.set_minimized(minimized) {
+                            Some(PreviewChange::Suspend) => {
+                                streaming = false;
+                                awaiting_first = false;
+                                if !self.pause_preview() {
+                                    preview.requested = false;
+                                } else {
+                                    crate::diagnostic!(
+                                        "capture preview suspended; frame pool released"
+                                    );
+                                }
+                            }
+                            Some(PreviewChange::Resume) => {
+                                streaming = self.start_preview(mf_ok);
+                                awaiting_first = streaming;
+                                preview.requested = streaming;
+                                if streaming {
+                                    crate::diagnostic!("capture preview resumed");
+                                }
+                            }
+                            None => {}
+                        }
                     }
                 }
                 Some(Cmd::Control(session, command)) => {
                     if self.window_session == Some(session) {
+                        let had_camera = self.cam.is_some();
                         self.control(command, &mut streaming, &mut awaiting_first);
+                        if had_camera && self.cam.is_none() {
+                            preview.requested = false;
+                        }
                     }
                 }
                 Some(Cmd::Activate(e)) => {
+                    preview.requested = false;
                     streaming = false;
                     self.close();
                     self.epoch = e;
@@ -453,41 +523,24 @@ impl Capture {
                     }
                 }
                 Some(Cmd::Deactivate) => {
+                    preview.requested = false;
                     streaming = false;
                     self.close();
                     self.update_status("展台已断开".into());
                 }
                 Some(Cmd::Start) => {
-                    // 非展台摄像头随窗口关闭而释放，重新显示时只自动打开支持的展台。
-                    if self.cam.is_none() && (!mf_ok || !self.open(self.epoch)) {
-                        self.send(Event::DeviceFailed(self.epoch));
-                        continue;
+                    preview.requested = true;
+                    if preview.active() {
+                        streaming = self.start_preview(mf_ok);
+                        awaiting_first = streaming;
+                        preview.requested = streaming;
                     }
-                    streaming = match &self.cam {
-                        Some(cam) => match cam.resume() {
-                            Ok(()) => true,
-                            Err(e) => {
-                                crate::diagnostic!("resume failed: {e}");
-                                self.send(Event::DeviceLost(self.epoch));
-                                false
-                            }
-                        },
-                        None => false,
-                    };
-                    awaiting_first = streaming;
-                    self.perf.restart();
                 }
                 Some(Cmd::Stop) => {
+                    preview.requested = false;
                     streaming = false;
                     awaiting_first = false;
-                    self.clear_frames();
-                    if let Some(cam) = &self.cam
-                        && let Err(error) = cam.pause()
-                    {
-                        crate::diagnostic!("pause failed: {error}");
-                        self.close();
-                        self.send(Event::DeviceLost(self.epoch));
-                    }
+                    self.pause_preview();
                 }
                 None => match self.read_one() {
                     Read::Frame => {
@@ -497,6 +550,7 @@ impl Capture {
                     }
                     Read::Nothing => {}
                     Read::Lost => {
+                        preview.requested = false;
                         self.send(Event::DeviceLost(self.epoch));
                         self.update_status("展台已断开，正在重连…".into());
                         self.close();
@@ -668,6 +722,34 @@ impl Capture {
         self.shared.frame.lock().unwrap().take();
     }
 
+    fn pause_preview(&mut self) -> bool {
+        self.clear_frames();
+        if let Some(cam) = &self.cam
+            && let Err(error) = cam.pause()
+        {
+            crate::diagnostic!("pause failed: {error}");
+            self.close();
+            self.send(Event::DeviceLost(self.epoch));
+            return false;
+        }
+        true
+    }
+
+    fn start_preview(&mut self, mf_ok: bool) -> bool {
+        // 非展台摄像头随窗口关闭而释放，重新显示时沿用会话的设备选择规则。
+        if self.cam.is_none() && (!mf_ok || !self.open(self.epoch)) {
+            self.send(Event::DeviceFailed(self.epoch));
+            return false;
+        }
+        if let Err(error) = self.cam.as_ref().unwrap().resume() {
+            crate::diagnostic!("resume failed: {error}");
+            self.send(Event::DeviceLost(self.epoch));
+            return false;
+        }
+        self.perf.restart();
+        true
+    }
+
     /// Read one sample into a pool buffer and hand it to the window.
     fn read_one(&mut self) -> Read {
         let (Some(cam), Some(session)) = (&self.cam, self.window_session) else {
@@ -752,7 +834,9 @@ impl Capture {
                     self.send(Event::CameraSelected);
                 }
             }
-            DeviceCommand::RefreshDevices(_) => unreachable!("设备通知独立处理"),
+            DeviceCommand::RefreshDevices(_) | DeviceCommand::PreviewMinimized(_) => {
+                unreachable!("设备与窗口生命周期独立处理")
+            }
             DeviceCommand::Resolution(w, h) => {
                 self.resolution = Some((w, h));
                 self.picture_mode = None;
@@ -892,6 +976,22 @@ mod tests {
         PeekMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
     };
     use windows::core::w;
+
+    #[test]
+    fn minimizing_suspends_preview_without_losing_the_start_request() {
+        let mut demand = PreviewDemand::default();
+        assert_eq!(demand.set_minimized(true), None);
+        demand.requested = true;
+        assert!(!demand.active());
+        assert_eq!(demand.set_minimized(false), Some(PreviewChange::Resume));
+        assert_eq!(demand.set_minimized(false), None);
+        assert_eq!(demand.set_minimized(true), Some(PreviewChange::Suspend));
+        assert_eq!(demand.set_minimized(true), None);
+        // 关闭窗口或释放设备后，迟到的恢复消息不能重新打开流。
+        demand.requested = false;
+        assert_eq!(demand.set_minimized(false), None);
+        assert!(!demand.active());
+    }
 
     #[test]
     fn ordinary_camera_selection_expires_with_the_window_session() {

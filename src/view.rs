@@ -768,6 +768,7 @@ struct Ui {
     /// A camera frame arrived since the last render and must be uploaded.
     upload: bool,
     minimized: bool,
+    preview_suspended: bool,
     /// When the frame waiting for upload arrived.
     frame_at: Option<Instant>,
     /// 上次成功提交画面后，最早尚未呈现的笔迹输入时间（QPC 毫秒）。
@@ -936,6 +937,7 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
             frame_cost: FRAME_COST,
             upload: false,
             minimized: false,
+            preview_suspended: false,
             frame_at: None,
             ink_at: None,
             perf: crate::perf::Meter::new("window"),
@@ -1313,19 +1315,32 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 // then until just before the screen's next refresh, then handle
                 // the input that arrived meanwhile: the frame drawn next carries
                 // the newest pen points and still makes that refresh.
+                let swap_deadline = Instant::now() + SWAP_WAIT_MAX;
+                wait_for_swap(hwnd, swap_deadline);
                 let mut start = None;
-                with_ui(|ui| start = ui.wait_frame());
+                with_ui(|ui| start = ui.frame_start());
                 if let Some(at) = start {
                     wait_handling_input(hwnd, at);
                 }
                 let started = Instant::now();
-                pump_input(hwnd);
+                pump_input(hwnd, None);
+                // 输入处理也可能新建或销毁交换链。
+                wait_for_swap(hwnd, swap_deadline);
+                if !IsWindow(Some(hwnd)).as_bool() {
+                    return LRESULT(0);
+                }
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
-                with_ui(|ui| ui.paint(hwnd, hdc));
+                let mut camera_upload = false;
+                with_ui(|ui| {
+                    camera_upload = ui.upload;
+                    ui.paint(hwnd, hdc);
+                });
                 let _ = EndPaint(hwnd, &ps);
                 with_ui(|ui| {
-                    ui.drawn(started.elapsed());
+                    if !camera_upload {
+                        ui.drawn(started.elapsed());
+                    }
                     // A guess of the pen tip goes once the pen is still: look
                     // again next frame.
                     if ui.guessing {
@@ -1581,6 +1596,7 @@ impl Ui {
         self.camera_session = camera_session;
         self.visible = true;
         self.minimized = false;
+        self.preview_suspended = false;
         self.renderer = Renderer::create(hwnd, &self.store);
         crate::diagnostic!("renderer: {}", self.renderer.name());
         if let Some(saved) = self.initial_recovery.take() {
@@ -1663,6 +1679,7 @@ impl Ui {
         self.exit_scan(hwnd);
         self.visible = false;
         self.minimized = false;
+        self.preview_suspended = false;
         self.perf.set_enabled(false);
         self.frame_at = None;
         self.ink_at = None;
@@ -2011,7 +2028,7 @@ impl Ui {
         let Some(frame) = frame else {
             return;
         };
-        if !self.visible || frame.session != self.camera_session {
+        if !self.visible || self.preview_suspended || frame.session != self.camera_session {
             return;
         }
         let resolution = Some((frame.width, frame.height));
@@ -2108,6 +2125,10 @@ impl Ui {
                     match result {
                         Ok(frame) => {
                             self.loading.remove(&id);
+                            if self.minimized && self.player.as_ref().is_none_or(|(p, _)| *p != id)
+                            {
+                                continue;
+                            }
                             // A video already playing keeps its picture; the
                             // poster waits for it to stop.
                             let playing = self.player.as_ref().is_some_and(|(p, _)| *p == id)
@@ -2135,7 +2156,9 @@ impl Ui {
                     self.loading_thumbnails.remove(&id);
                     match result {
                         Ok(frame) => {
-                            self.thumbnails.insert(id, frame);
+                            if !self.minimized {
+                                self.thumbnails.insert(id, frame);
+                            }
                         }
                         Err(_) => {
                             self.failed_images.insert(id);
@@ -2296,6 +2319,7 @@ impl Ui {
             }
             self.invalidate(hwnd);
         }
+        self.sync_preview_suspension();
         // 移动模式下单指按住对比画面，随后可拖动换位。
         if self.overlay.is_none()
             && self.drag.is_none()
@@ -3011,12 +3035,36 @@ impl Ui {
         }
     }
     fn minimize(&mut self) {
+        if self.minimized {
+            return;
+        }
         self.minimized = true;
         self.renderer = Renderer::Gdi { retry_at: None };
+        self.images
+            .retain(|id, _| self.player.as_ref().is_some_and(|(p, _)| p == id));
+        self.thumbnails.clear();
         self.upload = false;
         self.frame_at = None;
         self.ink_at = None;
         self.perf.set_enabled(false);
+        self.sync_preview_suspension();
+    }
+
+    fn sync_preview_suspension(&mut self) {
+        // 已开始的倒计时和自动扫描仍需要新帧。
+        let suspend = self.minimized && self.countdown.is_none() && self.scan.is_none();
+        if self.preview_suspended == suspend {
+            return;
+        }
+        self.preview_suspended = suspend;
+        if suspend {
+            self.shared.frame.lock().unwrap().take();
+            if !self.frozen {
+                self.current = None;
+                self.model.has_frame = false;
+            }
+        }
+        self.control(DeviceCommand::PreviewMinimized(suspend));
     }
 
     fn resize(&mut self, hwnd: HWND) {
@@ -3028,6 +3076,7 @@ impl Ui {
         (self.screen_width, self.palm) = screen_px(hwnd);
         self.refresh_hz = refresh_hz(hwnd);
         if w != 0 && h != 0 && std::mem::take(&mut self.minimized) && self.visible {
+            self.sync_preview_suspension();
             self.renderer = Renderer::create(hwnd, &self.store);
             crate::diagnostic!("renderer restored: {}", self.renderer.name());
         } else if let Renderer::D2d(r) = &mut self.renderer
@@ -3131,6 +3180,12 @@ impl Ui {
                 }
                 if let Some(took) = ink_time {
                     self.perf.add("ink sample to present", took);
+                    let stage = if measure_upload {
+                        "ink to present with upload"
+                    } else {
+                        "ink to present without upload"
+                    };
+                    self.perf.add(stage, took);
                 }
                 if let Some(line) = self.perf.take_report() {
                     self.worker.submit(Job::LogPerformance(format!(
@@ -3144,20 +3199,15 @@ impl Ui {
             self.frame_at = None;
         }
     }
-    /// Wait until the swap chain takes a frame without queueing it, and say
-    /// when to draw it: just in time for the screen's next refresh. The
-    /// compositor takes a frame at each refresh, so one drawn straight after
-    /// the last was taken would wait most of a refresh with ever older ink.
-    fn wait_frame(&mut self) -> Option<Instant> {
-        let (true, Renderer::D2d(r)) = (self.visible, &mut self.renderer) else {
+    /// 根据下一次刷新计算绘制时刻，让本帧用上尽可能新的输入。
+    fn frame_start(&self) -> Option<Instant> {
+        // 相机上传可能耗掉一整个刷新周期，交换链空出后立即准备这一帧。
+        if !self.visible
+            || self.minimized
+            || self.upload
+            || !matches!(self.renderer, Renderer::D2d(_))
+        {
             return None;
-        };
-        self.perf
-            .set_enabled(self.shared.perf_logging.load(Ordering::Relaxed));
-        let waiting = self.perf.start_timing();
-        r.wait_ready();
-        if let Some(waiting) = waiting {
-            self.perf.add("swap-chain wait", waiting.elapsed());
         }
         let next = next_refresh(self.refresh_hz)?;
         let lead = self.frame_cost + FRAME_MARGIN;
@@ -3175,6 +3225,9 @@ impl Ui {
             .clamp(FRAME_COST, Duration::from_millis(12));
     }
     fn paint(&mut self, hwnd: HWND, hdc: HDC) {
+        if !self.visible || self.minimized {
+            return;
+        }
         self.place_play_button();
         let upload = std::mem::take(&mut self.upload);
         if matches!(self.renderer, Renderer::D2d(_)) {
@@ -3543,7 +3596,11 @@ impl D2d {
     fn wait_ready(&mut self) {
         if let (false, Some(h)) = (self.ready, self.waitable) {
             unsafe {
-                windows_sys::Win32::System::Threading::WaitForSingleObjectEx(h.0, 100, 1);
+                windows_sys::Win32::System::Threading::WaitForSingleObjectEx(
+                    h.0,
+                    SWAP_WAIT_MAX.as_millis() as u32,
+                    1,
+                );
             }
         }
         self.ready = true;
@@ -4145,6 +4202,73 @@ fn mouse_trail(hwnd: HWND, lp: LPARAM, replay: bool) -> Vec<(Point, f64)> {
 /// the time.
 const FRAME_COST: Duration = Duration::from_millis(2);
 const FRAME_MARGIN: Duration = Duration::from_millis(6);
+const SWAP_WAIT_MAX: Duration = Duration::from_millis(100);
+const INPUT_QUEUE: QUEUE_STATUS_FLAGS =
+    QUEUE_STATUS_FLAGS(QS_POINTER | QS_MOUSEMOVE.0 | QS_MOUSEBUTTON.0 | QS_SENDMESSAGE.0);
+
+/// 交换链未空出时也唤醒窗口线程处理输入。回调可能替换渲染器，
+/// 因而每次派发后重新取等待句柄，且整个等待共享同一截止时间。
+fn wait_for_swap(hwnd: HWND, deadline: Instant) {
+    let mut measured = None;
+    loop {
+        let mut waitable = None;
+        with_ui(|ui| {
+            // ShowWindow 在输入回调中最小化时可能重入并错过 WM_SIZE。
+            if ui.visible && !ui.minimized && unsafe { IsIconic(hwnd) }.as_bool() {
+                ui.minimize();
+            }
+            if ui.visible
+                && !ui.minimized
+                && let Renderer::D2d(r) = &mut ui.renderer
+                && !r.ready
+            {
+                waitable = r.waitable;
+                r.ready = waitable.is_none();
+            }
+            if waitable.is_some() && measured.is_none() {
+                ui.perf
+                    .set_enabled(ui.shared.perf_logging.load(Ordering::Relaxed));
+                measured = ui.perf.start_timing();
+            }
+        });
+        let Some(waitable) = waitable else {
+            break;
+        };
+        if swap_woke_for_input(waitable, deadline) {
+            pump_input(hwnd, Some(deadline));
+            continue;
+        }
+        with_ui(|ui| {
+            if let Renderer::D2d(r) = &mut ui.renderer
+                && r.waitable == Some(waitable)
+            {
+                r.ready = true;
+            }
+        });
+        break;
+    }
+    if let Some(measured) = measured {
+        with_ui(|ui| ui.perf.add("swap-chain wait", measured.elapsed()));
+    }
+}
+
+fn swap_woke_for_input(waitable: HANDLE, deadline: Instant) -> bool {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return false;
+    }
+    let ms = left.as_nanos().div_ceil(1_000_000).min(u32::MAX as u128) as u32;
+    let woke = unsafe {
+        MsgWaitForMultipleObjectsEx(
+            Some(&[waitable]),
+            ms,
+            INPUT_QUEUE,
+            MSG_WAIT_FOR_MULTIPLE_OBJECTS_EX_FLAGS(0),
+        )
+    };
+    // 一个内核对象之后的返回值表示窗口消息；超时沿用原有呈现回退。
+    woke.0 == WAIT_OBJECT_0.0 + 1
+}
 
 /// When the screen next refreshes, from the compositor's clock.
 struct Refresh {
@@ -4225,14 +4349,14 @@ fn wait_handling_input(hwnd: HWND, at: Instant) {
                 let woke = MsgWaitForMultipleObjectsEx(
                     Some(&[*timer]),
                     u32::MAX,
-                    QUEUE_STATUS_FLAGS(QS_POINTER | QS_MOUSEMOVE.0 | QS_MOUSEBUTTON.0),
+                    INPUT_QUEUE,
                     MSG_WAIT_FOR_MULTIPLE_OBJECTS_EX_FLAGS(0),
                 );
                 if woke == WAIT_OBJECT_0 {
                     return;
                 }
             }
-            pump_input(hwnd);
+            pump_input(hwnd, Some(at));
         }
         if let Some(left) = at.checked_duration_since(Instant::now()) {
             thread::sleep(left);
@@ -4241,13 +4365,16 @@ fn wait_handling_input(hwnd: HWND, at: Instant) {
 }
 
 /// Window messages carrying pointer input, handled before a frame is drawn.
-fn pump_input(hwnd: HWND) {
+fn pump_input(hwnd: HWND, deadline: Option<Instant>) {
     let mut msg = MSG::default();
     for (first, last) in [
         (WM_MOUSEFIRST, WM_MOUSELAST),
         (WM_POINTERUPDATE, WM_POINTERUP),
     ] {
         for _ in 0..256 {
+            if deadline.is_some_and(|at| Instant::now() >= at) {
+                return;
+            }
             if !unsafe { PeekMessageW(&mut msg, Some(hwnd), first, last, PM_REMOVE) }.as_bool() {
                 break;
             }
@@ -5593,6 +5720,55 @@ mod pointer_tests {
     use super::*;
 
     #[test]
+    fn swap_wait_yields_to_window_messages_before_the_chain_is_ready() {
+        use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                32,
+                32,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let event = HANDLE(CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()));
+            assert!(!event.is_invalid());
+            let (window_id, event_id) = (hwnd.0 as isize, event.0 as isize);
+            let send = thread::spawn(move || {
+                let sent = SendMessageTimeoutW(
+                    HWND(window_id as *mut _),
+                    WM_NULL,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    1500,
+                    None,
+                )
+                .0 != 0;
+                assert_ne!(SetEvent(event_id as *mut _), 0);
+                sent
+            });
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            let mut pumped = false;
+            while swap_woke_for_input(event, deadline) {
+                pumped = true;
+                pump_input(hwnd, Some(deadline));
+            }
+            let sent = send.join().unwrap();
+            CloseHandle(event).unwrap();
+            DestroyWindow(hwnd).unwrap();
+            assert!(pumped && sent);
+        }
+    }
+
+    #[test]
     fn samples_without_the_counter_are_timed_by_arrival_and_ticks() {
         let at = |tick: u32, count: u64| POINTER_INFO {
             dwTime: tick,
@@ -5700,20 +5876,19 @@ mod d2d_tests {
     }
 
     #[test]
-    fn a_single_photo_bitmap_survives_repaints_then_leaves_the_cache() {
+    fn repeated_photo_and_resolution_switches_keep_only_visible_bitmaps() {
         let root =
             std::env::temp_dir().join(format!("easicam-bitmap-cache-{}", std::process::id()));
         let store = Store::at(&root, Default::default()).unwrap();
         let mut session = Session::new();
-        session.set_source(Source::Photo(17));
         let mut model = Model::new(Metrics::BASE);
         model.resize(640.0, 480.0);
-        let frame = Frame {
-            data: vec![255; 16 * 12 * 4],
-            width: 16,
-            height: 12,
+        let frame = |width, height| Frame {
+            data: vec![255; (width * height * 4) as usize],
+            width,
+            height,
         };
-        let images = BTreeMap::from([(17, frame)]);
+        let live_frames = [frame(16, 12), frame(32, 24)];
         unsafe {
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -5731,10 +5906,14 @@ mod d2d_tests {
             )
             .unwrap();
             let mut renderer = D2d::new(hwnd, D3D_DRIVER_TYPE_WARP, "d2d/warp", &store).unwrap();
-            let paint = |r: &mut D2d, session: &Session, images: &BTreeMap<u64, Frame>| {
+            renderer.upload_choice = UploadChoice::new(Some(Upload::Copy));
+            let paint = |r: &mut D2d,
+                         session: &Session,
+                         live: Option<&Frame>,
+                         images: &BTreeMap<u64, Frame>| {
                 r.scene(
                     Shown {
-                        live: None,
+                        live,
                         outline: None,
                         inkless: None,
                         images,
@@ -5749,20 +5928,32 @@ mod d2d_tests {
                         moving: &[],
                         erasers: &[],
                     },
-                    false,
+                    live.is_some(),
                     false,
                 )
                 .unwrap();
             };
-            paint(&mut renderer, &session, &images);
-            let bitmap = renderer.photos[&17].0.clone().unwrap();
-            assert!(renderer.bitmap_payload().contains("photos=768"));
-            paint(&mut renderer, &session, &BTreeMap::new());
-            assert_eq!(renderer.photos[&17].0.as_ref(), Some(&bitmap));
-            session.set_source(Source::Live);
-            paint(&mut renderer, &session, &BTreeMap::new());
-            assert!(renderer.photos.is_empty());
-            assert!(renderer.bitmap_payload().contains("photos=0"));
+            let empty = BTreeMap::new();
+            for id in 17..29 {
+                session.set_source(Source::Photo(id));
+                let images = BTreeMap::from([(id, frame(16, 12))]);
+                paint(&mut renderer, &session, None, &images);
+                let bitmap = renderer.photos[&id].0.clone().unwrap();
+                assert!(renderer.bitmap_payload().contains("live=0 photos=768"));
+                paint(&mut renderer, &session, None, &empty);
+                assert_eq!(renderer.photos[&id].0.as_ref(), Some(&bitmap));
+                session.set_source(Source::Live);
+                for live in &live_frames {
+                    paint(&mut renderer, &session, Some(live), &empty);
+                    let bytes = live.width * live.height * 4;
+                    assert!(
+                        renderer
+                            .bitmap_payload()
+                            .contains(&format!("live={bytes} photos=0"))
+                    );
+                }
+                assert!(renderer.photos.is_empty());
+            }
             drop(renderer);
             DestroyWindow(hwnd).unwrap();
         }
