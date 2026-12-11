@@ -353,6 +353,12 @@ struct PanelTransition {
     tab: Tab,
 }
 
+impl PanelTransition {
+    fn duration(&self) -> Duration {
+        PANEL_TRANSITION_DURATION.mul_f32((self.to - self.from).abs())
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ScrollTarget {
     Sidebar(Tab),
@@ -823,14 +829,10 @@ impl Model {
     /// Show the photo page if the sidebar is hidden (4419 only selects the photo
     /// page when it has to open the sidebar).
     fn show_photo_sidebar(&mut self) {
+        let now = Instant::now();
+        self.advance_panel_at(now);
         if !self.panel_opening() {
-            self.panel_transition = Some(PanelTransition {
-                started: Instant::now(),
-                from: self.panel_progress,
-                to: 1.0,
-                tab: Tab::Photos,
-            });
-            self.panel = Some(Tab::Photos);
+            self.transition_panel(now, Tab::Photos, 1.0);
         }
     }
 
@@ -966,13 +968,17 @@ impl Model {
         self.panel_transition.is_some()
     }
 
-    /// Advance the sidebar and available video area together.
+    /// 按经过的时间更新侧栏位置。
     pub fn advance_panel_transition(&mut self) -> bool {
+        self.advance_panel_at(Instant::now())
+    }
+
+    fn advance_panel_at(&mut self, now: Instant) -> bool {
         let Some(transition) = &self.panel_transition else {
             return false;
         };
-        let elapsed = transition.started.elapsed().as_secs_f32();
-        let t = (elapsed / PANEL_TRANSITION_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+        let elapsed = now.saturating_duration_since(transition.started);
+        let t = (elapsed.as_secs_f32() / transition.duration().as_secs_f32()).clamp(0.0, 1.0);
         let eased = 1.0 - (1.0 - t).powi(3);
         let progress = transition.from + (transition.to - transition.from) * eased;
         let finished = t >= 1.0;
@@ -984,6 +990,25 @@ impl Model {
             self.panel_transition = None;
         }
         true
+    }
+
+    fn transition_panel(&mut self, now: Instant, tab: Tab, to: f32) {
+        if to > 0.5 {
+            self.panel = Some(tab);
+        }
+        let transition = PanelTransition {
+            started: now,
+            from: self.panel_progress,
+            to,
+            tab,
+        };
+        if transition.duration().is_zero() {
+            self.panel = (to > 0.5).then_some(tab);
+            self.panel_progress = to;
+            self.panel_transition = None;
+        } else {
+            self.panel_transition = Some(transition);
+        }
     }
 
     fn visible_panel_tab(&self) -> Option<Tab> {
@@ -1440,26 +1465,16 @@ impl Model {
             }
             Command::TogglePanel => {
                 self.popup = None;
-                // Reverse from wherever the sidebar is: a press while collapsing
-                // re-opens it, a press while opening closes it.
+                // 两次点击之间可能没有收到计时器消息。先算出此刻的位置再反向。
+                let now = Instant::now();
+                self.advance_panel_at(now);
                 let to = if self.panel_opening() { 0.0 } else { 1.0 };
-                let tab = self
-                    .panel
-                    .or(self.panel_transition.as_ref().map(|t| t.tab))
-                    .unwrap_or(Tab::Photos);
-                if to > 0.5 {
-                    self.panel = Some(tab);
-                    if self.panel_progress <= 0.0 {
-                        self.scroll_to_end();
-                        self.camera_scroll = 0;
-                    }
+                let tab = self.panel.unwrap_or(Tab::Photos);
+                if to > 0.5 && self.panel_progress <= 0.0 {
+                    self.scroll_to_end();
+                    self.camera_scroll = 0;
                 }
-                self.panel_transition = Some(PanelTransition {
-                    started: Instant::now(),
-                    from: self.panel_progress,
-                    to,
-                    tab,
-                });
+                self.transition_panel(now, tab, to);
             }
             Command::Adjust => self.popup = toggle_popup(self.popup, Popup::Adjust),
             Command::Settings => self.popup = toggle_popup(self.popup, Popup::Settings),
@@ -3136,7 +3151,7 @@ mod tests {
     /// Move the running sidebar transition to `fraction` of its duration.
     fn seek_panel(m: &mut Model, fraction: f32) {
         let transition = m.panel_transition.as_mut().expect("transition");
-        transition.started = Instant::now() - PANEL_TRANSITION_DURATION.mul_f32(fraction);
+        transition.started = Instant::now() - transition.duration().mul_f32(fraction);
         m.advance_panel_transition();
     }
 
@@ -3176,6 +3191,27 @@ mod tests {
         seek_panel(&mut m, 1.0);
         assert_eq!(m.panel_progress, 1.0);
         assert_eq!(m.panel, Some(Tab::Photos));
+        assert!(!m.panel_transition_active());
+    }
+
+    #[test]
+    fn panel_reverses_from_elapsed_position_between_timer_ticks() {
+        let mut m = model();
+        let toggle = center_of(&m, "panel");
+        press(&mut m, toggle);
+        m.panel_transition.as_mut().unwrap().started -= Duration::from_millis(20);
+        assert_eq!(m.panel_progress, 0.0);
+        press(&mut m, toggle);
+
+        let closing = m.panel_transition.as_ref().unwrap();
+        assert!(closing.from > 0.2);
+        assert_eq!(m.panel_progress, closing.from);
+        assert_eq!(closing.to, 0.0);
+        assert!(closing.duration() < PANEL_TRANSITION_DURATION);
+        let deadline = closing.started + closing.duration();
+        m.advance_panel_at(deadline);
+        assert_eq!(m.panel_progress, 0.0);
+        assert!(m.panel.is_none());
         assert!(!m.panel_transition_active());
     }
 

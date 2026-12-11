@@ -780,6 +780,7 @@ struct Ui {
     visible: bool,
     camera_session: usize,
     model: Model,
+    panel_timer_running: bool,
     session: Session,
     store: Store,
     worker: Worker,
@@ -961,6 +962,7 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
             current: None,
             visible: false,
             model,
+            panel_timer_running: false,
             session: Session::new(),
             store,
             worker,
@@ -1760,6 +1762,7 @@ impl Ui {
         self.renderer = Renderer::Gdi { retry_at: None };
         self.snapshot = SnapshotState::new();
         self.worker.finish_session();
+        self.panel_timer_running = false;
         unsafe {
             let _ = KillTimer(Some(hwnd), UI_TIMER);
             let _ = KillTimer(Some(hwnd), TOAST_TIMER);
@@ -2444,27 +2447,30 @@ impl Ui {
                 SetTimer(Some(hwnd), TOAST_TIMER, 3500, None);
             }
         }
-        if self.model.panel_transition_active()
-            || self.model.emphasis_active()
-            || self.model.popup_fade_active()
-            || self.model.scan_animating()
+        // 对同一窗口和 ID 再调用 SetTimer 会重置计时，密集点击会推迟下一帧。
+        if !self.panel_timer_running
+            && (self.model.panel_transition_active()
+                || self.model.emphasis_active()
+                || self.model.popup_fade_active()
+                || self.model.scan_animating())
         {
-            unsafe {
-                SetTimer(Some(hwnd), PANEL_TIMER, 16, None);
-            }
+            self.panel_timer_running = unsafe { SetTimer(Some(hwnd), PANEL_TIMER, 16, None) != 0 };
+        }
+    }
+    fn advance_panel(&mut self) {
+        if self.model.advance_panel_transition() && !self.model.panel_transition_active() {
+            self.ensure_images();
         }
     }
     fn panel_animation_tick(&mut self, hwnd: HWND) {
-        let moved = self.model.advance_panel_transition();
-        if moved && !self.model.panel_transition_active() {
-            self.ensure_images();
-        }
+        self.advance_panel();
         let flashing = self.model.emphasis_active();
         if !self.model.panel_transition_active()
             && !flashing
             && !self.model.popup_fade_active()
             && !self.model.scan_animating()
         {
+            self.panel_timer_running = false;
             unsafe {
                 let _ = KillTimer(Some(hwnd), PANEL_TIMER);
             }
@@ -3289,6 +3295,8 @@ impl Ui {
         if !self.visible || self.minimized {
             return;
         }
+        // 直播帧和输入也会触发绘制，即使 WM_TIMER 还没派发也要显示当前动画位置。
+        self.advance_panel();
         self.place_play_button();
         let upload = std::mem::take(&mut self.upload);
         if matches!(self.renderer, Renderer::D2d(_)) {
