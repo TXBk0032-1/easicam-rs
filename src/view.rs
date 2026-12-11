@@ -4642,14 +4642,18 @@ impl<'a> InkView<'a> {
         tip: Option<Point>,
     ) -> Vec<Vec<(f32, f32)>> {
         taper_ink_start(ink, s.width * self.scale, s.start_distance * self.scale);
-        // 预测点只延长当前轮廓，末端收细，真实采样的轮廓保持稳定。
-        if let (Some(t), Some(&(x, y, radius))) = (tip, ink.last())
-            && ink.len() > 1
-            && (t.x - x).hypot(t.y - y) > INK_TOLERANCE
-        {
-            ink.push((t.x, t.y, radius * 0.2));
-        }
+        extend_ink_tip(ink, tip);
         crate::canvas::stroke_outline(ink, INK_TOLERANCE)
+    }
+}
+
+fn extend_ink_tip(ink: &mut Vec<(f32, f32, f32)>, tip: Option<Point>) {
+    // 预测点只延长当前轮廓，末端收细。
+    if let (Some(t), Some(&(x, y, radius))) = (tip, ink.last())
+        && ink.len() > 1
+        && (t.x - x).hypot(t.y - y) > INK_TOLERANCE
+    {
+        ink.push((t.x, t.y, radius * 0.2));
     }
 }
 
@@ -4663,7 +4667,10 @@ struct ActiveStroke {
     curve: crate::canvas::LiveSmoothing,
     scratch: Vec<(f32, f32, f32)>,
     tip: Option<Point>,
-    geometry: Option<ID2D1PathGeometry>,
+    sections: Vec<Option<ID2D1Geometry>>,
+    cut: usize,
+    geometry_groups: Option<bool>,
+    geometry: Option<ID2D1Geometry>,
     too_complex: bool,
 }
 
@@ -4685,6 +4692,9 @@ impl ActiveInk {
             curve: crate::canvas::LiveSmoothing::new(INK_TOLERANCE),
             scratch: Vec::new(),
             tip: None,
+            sections: Vec::new(),
+            cut: 0,
+            geometry_groups: None,
             geometry: None,
             too_complex: false,
         };
@@ -4706,15 +4716,16 @@ impl ActiveInk {
         cached
             .curve
             .extend((cached.samples..count).map(|i| view.sample(s, i)));
-        cached.curve.write_to(&mut cached.scratch);
         cached.samples = count;
         cached.tip = tip;
-        let outline = view.finish_outline(&mut cached.scratch, s, tip);
-        cached.geometry = c.path_geometry(&outline, D2D1_FILL_MODE_WINDING);
+        cached.geometry =
+            cached.build_geometry(c, s.width * view.scale, s.start_distance * view.scale);
         if let Some(geometry) = &cached.geometry {
             c.fill_geometry(geometry, Color(s.color));
+        } else {
+            view.stroke(c, s, tip);
         }
-        if cached.curve.point_count() > PREFIX_VERTICES {
+        if cached.curve.stable().len() > PREFIX_VERTICES {
             // 极端的密集转折仍按原算法绘制，长时间保留的几何数据有上限。
             *cached = new();
             cached.too_complex = true;
@@ -4722,29 +4733,129 @@ impl ActiveInk {
     }
 }
 
-fn taper_ink_start(ink: &mut Vec<(f32, f32, f32)>, width: f32, start_distance: f32) {
+impl ActiveStroke {
+    fn build_geometry(
+        &mut self,
+        canvas: &D2dCanvas<'_>,
+        width: f32,
+        start_distance: f32,
+    ) -> Option<ID2D1Geometry> {
+        if self.geometry_groups == Some(false) {
+            return self.whole_geometry(canvas, width, start_distance);
+        }
+        use crate::canvas::stroke_outline_chunk;
+        const CHUNK_POINTS: usize = 64;
+        let xy = |p: [f32; 3]| (p[0], p[1]);
+        let gap = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        let stable = self.curve.stable();
+        let mut end = self.cut + CHUNK_POINTS;
+        while end + 1 < stable.len() {
+            // 不在重合点组内切开。两侧各保留一个稳定点用于计算接缝法线。
+            if gap(stable[end - 1], stable[end]) < 1e-3 || gap(stable[end], stable[end + 1]) < 1e-3
+            {
+                end += 1;
+                continue;
+            }
+            self.scratch.clear();
+            self.scratch
+                .extend(stable[self.cut..=end].iter().map(|&[x, y, r]| (x, y, r)));
+            if self.sections.is_empty()
+                && !taper_ink_start(&mut self.scratch, width, start_distance)
+            {
+                end += CHUNK_POINTS;
+                continue;
+            }
+            let before = self.cut.checked_sub(1).map(|i| xy(stable[i]));
+            let outline = stroke_outline_chunk(
+                &self.scratch,
+                INK_TOLERANCE,
+                before,
+                Some(xy(stable[end + 1])),
+            );
+            let path = canvas.path_geometry(&outline, D2D1_FILL_MODE_WINDING)?;
+            self.sections.push(Some(path.into()));
+            self.cut = end;
+            end += CHUNK_POINTS;
+        }
+
+        let before = self.cut.checked_sub(1).map(|i| xy(stable[i]));
+        self.curve.write_from(self.cut, &mut self.scratch);
+        if self.sections.is_empty() {
+            taper_ink_start(&mut self.scratch, width, start_distance);
+        }
+        extend_ink_tip(&mut self.scratch, self.tip);
+        let outline = stroke_outline_chunk(&self.scratch, INK_TOLERANCE, before, None);
+        let tail = canvas.path_geometry(&outline, D2D1_FILL_MODE_WINDING)?;
+        if self.sections.is_empty() {
+            return Some(tail.into());
+        }
+        // 同一次填充合成全部片段，避免半透明笔迹在接缝或折返时叠色。
+        self.sections.push(Some(tail.into()));
+        let group = unsafe {
+            canvas.ctx.GetFactory().and_then(|factory| {
+                factory.CreateGeometryGroup(D2D1_FILL_MODE_WINDING, &self.sections)
+            })
+        };
+        self.sections.pop();
+        if self.geometry_groups.is_none() {
+            // 部分兼容层能创建组，却没有实现组的填充。只在首组检查其面积。
+            self.geometry_groups = Some(group.as_ref().is_ok_and(|group| unsafe {
+                group
+                    .ComputeArea(None, INK_TOLERANCE)
+                    .is_ok_and(|area| area > 0.0)
+            }));
+            if self.geometry_groups == Some(false) {
+                self.sections.clear();
+                self.cut = 0;
+                return self.whole_geometry(canvas, width, start_distance);
+            }
+        }
+        group.ok().map(Into::into)
+    }
+
+    fn whole_geometry(
+        &mut self,
+        canvas: &D2dCanvas<'_>,
+        width: f32,
+        start_distance: f32,
+    ) -> Option<ID2D1Geometry> {
+        self.curve.write_from(0, &mut self.scratch);
+        taper_ink_start(&mut self.scratch, width, start_distance);
+        extend_ink_tip(&mut self.scratch, self.tip);
+        let outline = crate::canvas::stroke_outline(&self.scratch, INK_TOLERANCE);
+        canvas
+            .path_geometry(&outline, D2D1_FILL_MODE_WINDING)
+            .map(Into::into)
+    }
+}
+
+fn taper_ink_start(ink: &mut Vec<(f32, f32, f32)>, width: f32, start_distance: f32) -> bool {
     let taper = ink_taper_width(width, INK_TOLERANCE);
     if start_distance >= taper {
-        return;
+        return true;
     }
-    let Some(&first) = ink.first() else { return };
+    let Some(&first) = ink.first() else {
+        return false;
+    };
     if !ink
         .iter()
         .skip(1)
         .any(|&(x, y, _)| (x - first.0).hypot(y - first.1) > INK_TOLERANCE)
     {
         // 轻点保留完整的圆点。
-        return;
+        return false;
     }
 
     let mut previous = first;
     let mut distance = start_distance;
     let mut full_width = None;
+    let mut complete = false;
     for (index, point) in ink.iter_mut().enumerate() {
         let original = *point;
         let segment = (point.0 - previous.0).hypot(point.1 - previous.1);
         let next = distance + segment;
         if next >= taper {
+            complete = true;
             // 快笔的首段可能跨过整个渐粗范围，在到达正常线宽处插入采样点。
             if next > taper {
                 let t = (taper - distance) / segment;
@@ -4766,6 +4877,7 @@ fn taper_ink_start(ink: &mut Vec<(f32, f32, f32)>, width: f32, start_distance: f
     if let Some((index, point)) = full_width {
         ink.insert(index, point);
     }
+    complete
 }
 
 /// Everything a frame shows.
@@ -6100,6 +6212,55 @@ mod d2d_tests {
                 draw(&mut o, Some(&mut active), i, None),
                 draw(&mut o, None, i, None)
             );
+            // 半透明笔迹折返并穿过自身。分块后的重叠区域仍只填充一次。
+            for n in 0..360 {
+                let angle = n as f32 * 0.045;
+                i.pen_append(
+                    1,
+                    Point {
+                        x: 158.0 + 72.0 * angle.sin(),
+                        y: 120.0 + 45.0 * (2.0 * angle).sin(),
+                    },
+                    Some((1.0 + angle.cos()) * 0.5),
+                );
+            }
+            let before = draw(&mut o, Some(&mut active), i, None);
+            let full = draw(&mut o, None, i, None);
+            let same_ink = |actual: &[u8], expected: &[u8]| {
+                let mut differing = Vec::new();
+                let mut covered = 0;
+                for (idx, (actual, expected)) in actual
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(expected.as_chunks::<4>().0)
+                    .enumerate()
+                {
+                    covered += usize::from(expected[0] != 0);
+                    assert!(actual[0] <= 117, "半透明笔迹的覆盖处出现了重复混色");
+                    if actual.iter().zip(expected).any(|(a, b)| a.abs_diff(*b) > 3) {
+                        differing.push((idx % w as usize, idx / w as usize, *actual, *expected));
+                    }
+                }
+                assert!(
+                    differing.len() <= covered / 200 + 8,
+                    "{} pixels differ, first: {:?}",
+                    differing.len(),
+                    &differing[..differing.len().min(12)]
+                );
+            };
+            same_ink(&before, &full);
+            let sections = active.0[&id].sections.clone();
+            assert_eq!(
+                sections.len() >= 3,
+                active.0[&id].geometry_groups == Some(true)
+            );
+            let tip = Some(p(136.0));
+            let predicted = draw(&mut o, Some(&mut active), i, tip);
+            let reference = draw(&mut o, None, i, tip);
+            same_ink(&predicted, &reference);
+            assert_eq!(active.0[&id].sections, sections);
+            assert_eq!(before, draw(&mut o, Some(&mut active), i, None));
         }
     }
 

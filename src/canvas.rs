@@ -257,12 +257,11 @@ impl LiveSmoothing {
         }
     }
 
-    #[cfg(windows)]
-    pub(crate) fn point_count(&self) -> usize {
-        self.prefix.len()
+    pub(crate) fn stable(&self) -> &[[f32; 3]] {
+        &self.prefix
     }
 
-    pub(crate) fn write_to(&mut self, out: &mut Vec<(f32, f32, f32)>) {
+    pub(crate) fn write_from(&mut self, start: usize, out: &mut Vec<(f32, f32, f32)>) {
         out.clear();
         let Some(end) = self.end else {
             return;
@@ -284,7 +283,7 @@ impl LiveSmoothing {
         }
         *self.kept.last_mut().unwrap() = last;
         out.extend(
-            self.prefix
+            self.prefix[start..]
                 .iter()
                 .chain(&self.tail)
                 .map(|&[x, y, r]| (x, y, r)),
@@ -301,6 +300,16 @@ const SHARP_TURN: f32 = 0.643;
 /// ends, all turning the same way so that [`Canvas::fill_union`] fills their
 /// union. Arcs keep within `tolerance` pixels of round.
 pub fn stroke_outline(pts: &[(f32, f32, f32)], tolerance: f32) -> Vec<Vec<Pt>> {
+    stroke_outline_chunk(pts, tolerance, None, None)
+}
+
+/// 带相邻采样的局部轮廓。平缓接缝共用同一截面，急弯保留原先的圆端帽。
+pub(crate) fn stroke_outline_chunk(
+    pts: &[(f32, f32, f32)],
+    tolerance: f32,
+    before: Option<Pt>,
+    after: Option<Pt>,
+) -> Vec<Vec<Pt>> {
     let tol = tolerance.max(0.01);
     let mut p: Vec<(f32, f32, f32)> = Vec::with_capacity(pts.len());
     for &(x, y, r) in pts {
@@ -336,28 +345,64 @@ pub fn stroke_outline(pts: &[(f32, f32, f32)], tolerance: f32) -> Vec<Vec<Pt>> {
     for i in 1..p.len() {
         let last = i == p.len() - 1;
         if last || dir[i - 1].0 * dir[i].0 + dir[i - 1].1 * dir[i].1 < SHARP_TURN {
-            out.push(outline_piece(&p[start..=i], &dir[start..i], tol));
+            let before = before
+                .filter(|_| start == 0)
+                .and_then(|q| direction(q, (p[0].0, p[0].1)));
+            let after = after
+                .filter(|_| last)
+                .and_then(|q| direction((p[i].0, p[i].1), q));
+            out.push(outline_piece(
+                &p[start..=i],
+                &dir[start..i],
+                tol,
+                before,
+                after,
+            ));
             start = i;
         }
     }
     out
 }
 
+fn direction(a: Pt, b: Pt) -> Option<Pt> {
+    let (x, y) = (b.0 - a.0, b.1 - a.1);
+    let len = x.hypot(y);
+    (len >= 1e-3).then(|| (x / len, y / len))
+}
+
 /// One stretch of [`stroke_outline`]: `dir` holds its segments' directions.
-fn outline_piece(p: &[(f32, f32, f32)], dir: &[Pt], tol: f32) -> Vec<Pt> {
+fn outline_piece(
+    p: &[(f32, f32, f32)],
+    dir: &[Pt],
+    tol: f32,
+    before: Option<Pt>,
+    after: Option<Pt>,
+) -> Vec<Pt> {
     let n = p.len();
+    let (first, end) = (dir[0], dir[n - 2]);
+    let same_piece = |a: Pt, b: Pt| a.0 * b.0 + a.1 * b.1 >= SHARP_TURN;
+    let before = before.filter(|&a| same_piece(a, first));
+    let after = after.filter(|&b| same_piece(end, b));
     // The offset direction at each point, lengthened at bends (all gentler
     // than SHARP_TURN) so both sides keep the width.
     let normal = |i: usize| -> Pt {
-        let (d, k) = if i == 0 {
-            (dir[0], 1.0)
-        } else if i == n - 1 {
-            (dir[n - 2], 1.0)
+        let a = if i == 0 {
+            before.unwrap_or(first)
         } else {
-            let (sx, sy) = (dir[i - 1].0 + dir[i].0, dir[i - 1].1 + dir[i].1);
+            dir[i - 1]
+        };
+        let b = if i == n - 1 {
+            after.unwrap_or(end)
+        } else {
+            dir[i]
+        };
+        let (d, k) = if (i == 0 && before.is_none()) || (i == n - 1 && after.is_none()) {
+            (b, 1.0)
+        } else {
+            let (sx, sy) = (a.0 + b.0, a.1 + b.1);
             let len = sx.hypot(sy);
             let m = (sx / len, sy / len);
-            (m, 1.0 / (m.0 * dir[i].0 + m.1 * dir[i].1).max(0.8))
+            (m, 1.0 / (m.0 * b.0 + m.1 * b.1).max(0.8))
         };
         (-d.1 * k, d.0 * k)
     };
@@ -367,26 +412,33 @@ fn outline_piece(p: &[(f32, f32, f32)], dir: &[Pt], tol: f32) -> Vec<Pt> {
         (x + sign * nx * r, y + sign * ny * r)
     };
     let mut c = Vec::with_capacity(2 * n + 16);
-    let (first, end) = (dir[0], dir[n - 2]);
     // Round start from the right side behind the first point to the left.
-    arc(
-        &mut c,
-        (p[0].0, p[0].1),
-        p[0].2,
-        (first.1, -first.0),
-        (-first.0, -first.1),
-        tol,
-    );
+    if before.is_some() {
+        c.extend([side(0, -1.0), side(0, 1.0)]);
+    } else {
+        arc(
+            &mut c,
+            (p[0].0, p[0].1),
+            p[0].2,
+            (first.1, -first.0),
+            (-first.0, -first.1),
+            tol,
+        );
+    }
     c.extend((1..n - 1).map(|i| side(i, 1.0)));
     // Round end from the left side ahead of the last point to the right.
-    arc(
-        &mut c,
-        (p[n - 1].0, p[n - 1].1),
-        p[n - 1].2,
-        (-end.1, end.0),
-        end,
-        tol,
-    );
+    if after.is_some() {
+        c.extend([side(n - 1, 1.0), side(n - 1, -1.0)]);
+    } else {
+        arc(
+            &mut c,
+            (p[n - 1].0, p[n - 1].1),
+            p[n - 1].2,
+            (-end.1, end.0),
+            end,
+            tol,
+        );
+    }
     c.extend((1..n - 1).rev().map(|i| side(i, -1.0)));
     c
 }
@@ -483,15 +535,17 @@ mod tests {
                 let mut curve = LiveSmoothing::new(tolerance);
                 let mut actual = Vec::new();
                 let mut size = 0;
-                curve.write_to(&mut actual);
+                curve.write_from(0, &mut actual);
                 assert!(actual.is_empty());
                 for batch in points.chunks(batch_size) {
                     size += batch.len();
                     curve.extend(batch.iter().copied());
-                    curve.write_to(&mut actual);
+                    curve.write_from(0, &mut actual);
                     assert_eq!(actual, smooth_with(&points[..size], tolerance));
-                    curve.write_to(&mut actual);
-                    assert_eq!(actual, smooth_with(&points[..size], tolerance));
+                    let split = curve.stable().len() / 2;
+                    let expected = actual[split..].to_vec();
+                    curve.write_from(split, &mut actual);
+                    assert_eq!(actual, expected);
                 }
             }
         }
@@ -652,6 +706,39 @@ mod tests {
         assert_eq!(dot.len(), 1);
         assert!(winding(&dot, (5.0, 7.5)) != 0 && winding(&dot, (5.0, 8.5)) == 0);
         assert!(stroke_outline(&[], 0.1).is_empty());
+    }
+
+    #[test]
+    fn chunked_outline_preserves_winding_at_smooth_joins_and_sharp_turns() {
+        let points = [
+            (10.0, 40.0, 2.0),
+            (29.0, 36.0, 4.0),
+            (50.0, 38.0, 6.0),
+            (64.0, 53.0, 8.0),
+            (42.0, 45.0, 6.0),
+            (24.0, 36.0, 5.0),
+        ];
+        let whole = stroke_outline(&points, 0.25);
+        let xy = |i: usize| (points[i].0, points[i].1);
+        for cut in 1..points.len() - 1 {
+            let mut chunked = stroke_outline_chunk(&points[..=cut], 0.25, None, Some(xy(cut + 1)));
+            chunked.extend(stroke_outline_chunk(
+                &points[cut..],
+                0.25,
+                Some(xy(cut - 1)),
+                None,
+            ));
+            for y in 28..62 {
+                for x in 6..74 {
+                    let sample = (x as f32 + 0.17, y as f32 + 0.39);
+                    assert_eq!(
+                        winding(&whole, sample),
+                        winding(&chunked, sample),
+                        "{cut}: {sample:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
