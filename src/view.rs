@@ -3361,6 +3361,7 @@ struct D2d {
     /// `waitable` was already waited on for the next frame.
     ready: bool,
     ink: InkLayers,
+    active_ink: ActiveInk,
     /// How long the last scene took to copy the live frame into its bitmap.
     upload_time: Duration,
     device: ID3D11Device,
@@ -3523,6 +3524,7 @@ impl D2d {
                 swap_flags: desc.Flags,
                 ready: false,
                 ink: InkLayers::default(),
+                active_ink: ActiveInk::default(),
                 upload_time: Duration::ZERO,
                 device,
                 live: None,
@@ -3827,6 +3829,12 @@ impl D2d {
             }
             self.ink
                 .retain(|id| inkless != Some(id) && cells.iter().any(|(i, _)| i.id == id));
+            self.active_ink.0.retain(|id, _| {
+                countdown.is_none()
+                    && cells.iter().any(|(i, _)| {
+                        inkless != Some(i.id) && i.pending().any(|(_, s)| s.id == *id)
+                    })
+            });
             self.ctx.BeginDraw();
             self.ctx.SetTransform(&identity());
             let bg = model.appearance.video_bg();
@@ -3862,7 +3870,7 @@ impl D2d {
                         self.ink.draw(&self.ctx, i.id);
                         let v = InkView::new(i, r, w as f32, h as f32);
                         for (pointer, s) in i.pending() {
-                            v.stroke(&mut c, s, tip_of(tips, pointer));
+                            self.active_ink.draw(&mut c, &v, s, tip_of(tips, pointer));
                         }
                     }
                 } else {
@@ -4274,21 +4282,27 @@ impl<'a> InkView<'a> {
     }
     /// 绘制随压感变化的笔画，从尖起笔过渡到正常笔宽。
     fn stroke(&self, c: &mut dyn Canvas, s: &Stroke, tip: Option<Point>) {
-        let (w, h, r) = (self.image.0, self.image.1, self.r);
-        let width = s.width * self.scale;
-        let points: Vec<_> = s
-            .points
-            .iter()
-            .enumerate()
-            .map(|(i, &p)| {
-                let q = self.t.image_to_screen(w, h, r.w, r.h, p);
-                let pressure = s.pressure.get(i).or_else(|| s.pressure.last()).copied();
-                let radius = width * 0.5 * pressure.map_or(1.0, crate::session::pressure_scale);
-                (q.x + r.x, q.y + r.y, radius)
-            })
-            .collect();
+        let points: Vec<_> = (0..s.points.len()).map(|i| self.sample(s, i)).collect();
         let mut ink = crate::canvas::smooth_with(&points, INK_TOLERANCE);
-        taper_ink_start(&mut ink, width, s.start_distance * self.scale);
+        c.fill_union(&self.finish_outline(&mut ink, s, tip), Color(s.color));
+    }
+
+    fn sample(&self, s: &Stroke, i: usize) -> (f32, f32, f32) {
+        let (w, h, r) = (self.image.0, self.image.1, self.r);
+        let q = self.t.image_to_screen(w, h, r.w, r.h, s.points[i]);
+        let pressure = s.pressure.get(i).or_else(|| s.pressure.last()).copied();
+        let radius =
+            s.width * self.scale * 0.5 * pressure.map_or(1.0, crate::session::pressure_scale);
+        (q.x + r.x, q.y + r.y, radius)
+    }
+
+    fn finish_outline(
+        &self,
+        ink: &mut Vec<(f32, f32, f32)>,
+        s: &Stroke,
+        tip: Option<Point>,
+    ) -> Vec<Vec<(f32, f32)>> {
+        taper_ink_start(ink, s.width * self.scale, s.start_distance * self.scale);
         // 预测点只延长当前轮廓，末端收细，真实采样的轮廓保持稳定。
         if let (Some(t), Some(&(x, y, radius))) = (tip, ink.last())
             && ink.len() > 1
@@ -4296,10 +4310,76 @@ impl<'a> InkView<'a> {
         {
             ink.push((t.x, t.y, radius * 0.2));
         }
-        c.fill_union(
-            &crate::canvas::stroke_outline(&ink, INK_TOLERANCE),
-            Color(s.color),
-        );
+        crate::canvas::stroke_outline(ink, INK_TOLERANCE)
+    }
+}
+
+/// 在视图和压感前缀未变时，复用已稳定的中心线及重复帧的 D2D 路径。
+#[derive(Default)]
+struct ActiveInk(HashMap<u64, ActiveStroke>);
+
+struct ActiveStroke {
+    view: (ViewTransform, Rect, (f32, f32), bool),
+    samples: usize,
+    curve: crate::canvas::LiveSmoothing,
+    scratch: Vec<(f32, f32, f32)>,
+    tip: Option<Point>,
+    geometry: Option<ID2D1PathGeometry>,
+    too_complex: bool,
+}
+
+impl ActiveInk {
+    fn draw(&mut self, c: &mut D2dCanvas<'_>, view: &InkView<'_>, s: &Stroke, tip: Option<Point>) {
+        const CONTACTS: usize = 8;
+        const POINTS: usize = 16_384;
+        const PREFIX_VERTICES: usize = 32_768;
+        let count = s.points.len();
+        if count > POINTS || (self.0.len() >= CONTACTS && !self.0.contains_key(&s.id)) {
+            self.0.remove(&s.id);
+            view.stroke(c, s, tip);
+            return;
+        }
+        let key = (*view.t, view.r, view.image, !s.pressure.is_empty());
+        let new = || ActiveStroke {
+            view: key,
+            samples: 0,
+            curve: crate::canvas::LiveSmoothing::new(INK_TOLERANCE),
+            scratch: Vec::new(),
+            tip: None,
+            geometry: None,
+            too_complex: false,
+        };
+        let cached = self.0.entry(s.id).or_insert_with(new);
+        if cached.view != key || cached.samples > count {
+            *cached = new();
+        }
+        if cached.too_complex {
+            view.stroke(c, s, tip);
+            return;
+        }
+        if cached.samples == count
+            && cached.tip == tip
+            && let Some(geometry) = &cached.geometry
+        {
+            c.fill_geometry(geometry, Color(s.color));
+            return;
+        }
+        cached
+            .curve
+            .extend((cached.samples..count).map(|i| view.sample(s, i)));
+        cached.curve.write_to(&mut cached.scratch);
+        cached.samples = count;
+        cached.tip = tip;
+        let outline = view.finish_outline(&mut cached.scratch, s, tip);
+        cached.geometry = c.path_geometry(&outline, D2D1_FILL_MODE_WINDING);
+        if let Some(geometry) = &cached.geometry {
+            c.fill_geometry(geometry, Color(s.color));
+        }
+        if cached.curve.point_count() > PREFIX_VERTICES {
+            // 极端的密集转折仍按原算法绘制，长时间保留的几何数据有上限。
+            *cached = new();
+            cached.too_complex = true;
+        }
     }
 }
 
@@ -5537,6 +5617,65 @@ mod pointer_tests {
 mod d2d_tests {
     use super::*;
     use crate::theme::Metrics;
+
+    #[test]
+    fn active_ink_reuses_geometry_and_matches_full_outline_as_prediction_changes() {
+        let w = 320;
+        let h = 240;
+        let r = Rect::new(0.0, 0.0, w as f32, h as f32);
+        let mut session = Session::new();
+        let mut active = ActiveInk::default();
+        let p = |x: f32| Point {
+            x,
+            y: 90.0 + (x / 13.0).sin() * 25.0,
+        };
+        let i = session.current_mut();
+        i.pen_begin(1, p(15.0), 0x803432EA, 12.0, None);
+        unsafe {
+            let mut o = offscreen(D3D_DRIVER_TYPE_WARP, w, h);
+            let draw = |o: &mut Offscreen, cache: Option<&mut ActiveInk>, i: &Instance, tip| {
+                let mut c = D2dCanvas {
+                    ctx: &o.ctx,
+                    write: &o.write,
+                    formats: &mut o.formats,
+                    brushes: Default::default(),
+                };
+                let v = InkView::new(i, r, w as f32, h as f32);
+                let (_, stroke) = i.pending().next().unwrap();
+                o.ctx.BeginDraw();
+                o.ctx.Clear(None);
+                if let Some(active) = cache {
+                    active.draw(&mut c, &v, stroke, tip);
+                } else {
+                    v.stroke(&mut c, stroke, tip);
+                }
+                o.ctx.EndDraw(None, None).unwrap();
+                pixels(o, w, h)
+            };
+            for x in (20..150).step_by(5) {
+                i.pen_append(1, p(x as f32), None);
+            }
+            let first = Some(p(152.0));
+            let id = i.pending().next().unwrap().1.id;
+            assert_eq!(
+                draw(&mut o, Some(&mut active), i, first),
+                draw(&mut o, None, i, first)
+            );
+            let geometry = active.0[&id].geometry.clone();
+            draw(&mut o, Some(&mut active), i, first);
+            assert!(geometry.is_some() && active.0[&id].geometry == geometry);
+            assert_eq!(
+                draw(&mut o, Some(&mut active), i, None),
+                draw(&mut o, None, i, None)
+            );
+            // 首次有效压感会补齐前面的起笔点，先前的中心线也必须重建。
+            i.pen_append(1, p(153.0), Some(0.7));
+            assert_eq!(
+                draw(&mut o, Some(&mut active), i, None),
+                draw(&mut o, None, i, None)
+            );
+        }
+    }
 
     #[test]
     fn visible_sources_include_the_single_photo_and_only_the_fullscreen_cell() {

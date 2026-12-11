@@ -59,20 +59,23 @@ impl D2dCanvas<'_> {
 
 impl D2dCanvas<'_> {
     fn fill_contours(&mut self, contours: &[Vec<(f32, f32)>], color: Color, mode: D2D1_FILL_MODE) {
-        let Some(brush) = self.brush(color) else {
-            return;
-        };
+        if let Some(geometry) = self.path_geometry(contours, mode) {
+            self.fill_geometry(&geometry, color);
+        }
+    }
+
+    pub(crate) fn path_geometry(
+        &self,
+        contours: &[Vec<(f32, f32)>],
+        mode: D2D1_FILL_MODE,
+    ) -> Option<ID2D1PathGeometry> {
         unsafe {
             let geometry = self
                 .ctx
                 .GetFactory()
-                .and_then(|factory| factory.CreatePathGeometry());
-            let Ok(geometry) = geometry else {
-                return;
-            };
-            let Ok(sink) = geometry.Open() else {
-                return;
-            };
+                .and_then(|factory| factory.CreatePathGeometry())
+                .ok()?;
+            let sink = geometry.Open().ok()?;
             sink.SetFillMode(mode);
             for contour in contours.iter().filter(|contour| contour.len() >= 3) {
                 sink.BeginFigure(
@@ -89,9 +92,14 @@ impl D2dCanvas<'_> {
                 sink.AddLines(&points);
                 sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             }
-            if sink.Close().is_ok() {
-                self.ctx.FillGeometry(&geometry, &brush, None);
-            }
+            sink.Close().ok()?;
+            Some(geometry)
+        }
+    }
+
+    pub(crate) fn fill_geometry(&self, geometry: &ID2D1PathGeometry, color: Color) {
+        if let Some(brush) = self.brush(color) {
+            unsafe { self.ctx.FillGeometry(geometry, &brush, None) };
         }
     }
 }

@@ -148,10 +148,9 @@ pub fn smooth_with(pts: &[(f32, f32, f32)], tolerance: f32) -> Vec<(f32, f32, f3
 /// [`smooth`] over points whose first two values are the position.
 fn smooth_n<const N: usize>(pts: &[[f32; N]], tolerance: f32) -> Vec<[f32; N]> {
     let tol = tolerance.max(0.01);
-    let gap = |a: &[f32; N], b: &[f32; N]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2);
     let mut kept: Vec<[f32; N]> = Vec::with_capacity(pts.len());
     for p in pts {
-        if kept.last().is_none_or(|q| gap(p, q) >= tol * tol) {
+        if kept.last().is_none_or(|q| smooth_gap(p, q) >= tol * tol) {
             kept.push(*p);
         }
     }
@@ -169,6 +168,20 @@ fn smooth_n<const N: usize>(pts: &[[f32; N]], tolerance: f32) -> Vec<[f32; N]> {
         return kept;
     }
     let n = kept.len();
+    let mut out = Vec::with_capacity(n * 2);
+    out.push(kept[0]);
+    for i in 0..n - 1 {
+        smooth_span(&kept, i, tol, &mut out);
+    }
+    out
+}
+
+fn smooth_gap<const N: usize>(a: &[f32; N], b: &[f32; N]) -> f32 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)
+}
+
+fn smooth_span<const N: usize>(kept: &[[f32; N]], i: usize, tol: f32, out: &mut Vec<[f32; N]>) {
+    let n = kept.len();
     // Past either end the curve continues straight on.
     let ahead =
         |a: [f32; N], b: [f32; N]| -> [f32; N] { std::array::from_fn(|i| 2.0 * a[i] - b[i]) };
@@ -184,22 +197,99 @@ fn smooth_n<const N: usize>(pts: &[[f32; N]], tolerance: f32) -> Vec<[f32; N]> {
     let bend = |a: [f32; N], b: [f32; N], c: [f32; N]| {
         (a[0] - 2.0 * b[0] + c[0]).powi(2) + (a[1] - 2.0 * b[1] + c[1]).powi(2)
     };
-    let mut out = Vec::with_capacity(n * 2);
-    out.push(kept[0]);
-    for i in 0..n - 1 {
-        let (p0, p1, p2, p3) = (at(i as isize - 1), kept[i], kept[i + 1], at(i as isize + 2));
-        // The span as a cubic Bezier; by Wang's formula this many chords stay
-        // within the tolerance of it.
-        let b1: [f32; N] = std::array::from_fn(|k| p1[k] + (p2[k] - p0[k]) / 6.0);
-        let b2: [f32; N] = std::array::from_fn(|k| p2[k] - (p3[k] - p1[k]) / 6.0);
-        let m = bend(p1, b1, b2).max(bend(b1, b2, p2)).sqrt();
-        let chords = ((0.75 * m / tol).sqrt().ceil() as usize).clamp(1, 32);
-        for k in 1..chords {
-            out.push(catmull_rom(p0, p1, p2, p3, k as f32 / chords as f32));
-        }
-        out.push(p2);
+    let (p0, p1, p2, p3) = (at(i as isize - 1), kept[i], kept[i + 1], at(i as isize + 2));
+    // 按 Wang 公式为该三次曲线选择满足误差限制的线段数量。
+    let b1: [f32; N] = std::array::from_fn(|k| p1[k] + (p2[k] - p0[k]) / 6.0);
+    let b2: [f32; N] = std::array::from_fn(|k| p2[k] - (p3[k] - p1[k]) / 6.0);
+    let m = bend(p1, b1, b2).max(bend(b1, b2, p2)).sqrt();
+    let chords = ((0.75 * m / tol).sqrt().ceil() as usize).clamp(1, 32);
+    for k in 1..chords {
+        out.push(catmull_rom(p0, p1, p2, p3, k as f32 / chords as f32));
     }
-    out
+    out.push(p2);
+}
+
+/// 活跃笔画的中心线。末个采样可能替换去重后的末点，只有四个控制点
+/// 都已稳定的曲线段才归入前缀。预测点始终留在调用方的临时轮廓里。
+#[cfg(any(windows, test))]
+pub(crate) struct LiveSmoothing {
+    tol: f32,
+    kept: Vec<[f32; 3]>,
+    prefix: Vec<[f32; 3]>,
+    spans: usize,
+    end: Option<[f32; 3]>,
+    tail: Vec<[f32; 3]>,
+}
+
+#[cfg(any(windows, test))]
+impl LiveSmoothing {
+    pub(crate) fn new(tolerance: f32) -> Self {
+        Self {
+            tol: tolerance.max(0.01),
+            kept: Vec::new(),
+            prefix: Vec::new(),
+            spans: 0,
+            end: None,
+            tail: Vec::new(),
+        }
+    }
+
+    pub(crate) fn extend(&mut self, points: impl IntoIterator<Item = (f32, f32, f32)>) {
+        for (x, y, radius) in points {
+            let p = [x, y, radius];
+            self.end = Some(p);
+            if self
+                .kept
+                .last()
+                .is_none_or(|q| smooth_gap(&p, q) >= self.tol * self.tol)
+            {
+                self.kept.push(p);
+            }
+        }
+        if self.prefix.is_empty()
+            && let Some(&first) = self.kept.first()
+        {
+            self.prefix.push(first);
+        }
+        while self.spans < self.kept.len().saturating_sub(3) {
+            smooth_span(&self.kept, self.spans, self.tol, &mut self.prefix);
+            self.spans += 1;
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn point_count(&self) -> usize {
+        self.prefix.len()
+    }
+
+    pub(crate) fn write_to(&mut self, out: &mut Vec<(f32, f32, f32)>) {
+        out.clear();
+        let Some(end) = self.end else {
+            return;
+        };
+        let last = *self.kept.last().expect("有末点就有保留点");
+        if self.kept.len() == 1 && end != last {
+            out.extend([(last[0], last[1], last[2]), (end[0], end[1], end[2])]);
+            return;
+        }
+        // 暂时应用收笔规则。下一批采样仍使用原来的去重位置。
+        *self.kept.last_mut().unwrap() = end;
+        self.tail.clear();
+        if self.kept.len() == 2 {
+            self.tail.push(end);
+        } else {
+            for i in self.spans..self.kept.len() - 1 {
+                smooth_span(&self.kept, i, self.tol, &mut self.tail);
+            }
+        }
+        *self.kept.last_mut().unwrap() = last;
+        out.extend(
+            self.prefix
+                .iter()
+                .chain(&self.tail)
+                .map(|&[x, y, r]| (x, y, r)),
+        );
+    }
 }
 
 /// Turns sharper than this (the cosine of 50 degrees) split an outline, so
@@ -379,6 +469,33 @@ impl Canvas for Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_smoothing_matches_full_strokes_after_each_batch() {
+        let points: Vec<_> = (0..240)
+            .map(|i| {
+                let x = (i / 4) as f32 * 3.0 + (i % 4) as f32 * 0.05;
+                (x, (x / 13.0).sin() * 20.0, 0.5 + (i % 9) as f32 * 0.25)
+            })
+            .collect();
+        for tolerance in [0.1, 0.5, 100.0] {
+            for batch_size in [1, 7, 24] {
+                let mut curve = LiveSmoothing::new(tolerance);
+                let mut actual = Vec::new();
+                let mut size = 0;
+                curve.write_to(&mut actual);
+                assert!(actual.is_empty());
+                for batch in points.chunks(batch_size) {
+                    size += batch.len();
+                    curve.extend(batch.iter().copied());
+                    curve.write_to(&mut actual);
+                    assert_eq!(actual, smooth_with(&points[..size], tolerance));
+                    curve.write_to(&mut actual);
+                    assert_eq!(actual, smooth_with(&points[..size], tolerance));
+                }
+            }
+        }
+    }
 
     #[test]
     fn over_blends_alpha() {
