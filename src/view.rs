@@ -67,6 +67,8 @@ use windows_numerics::Matrix3x2;
 #[path = "view_scan.rs"]
 mod scan;
 use scan::{SCAN_TIMER, WM_APP_SCAN};
+#[path = "view_settings.rs"]
+mod settings_window;
 
 pub const WM_APP_SHOW: u32 = WM_APP + 1;
 pub const WM_APP_HIDE: u32 = WM_APP + 2;
@@ -76,6 +78,7 @@ pub const WM_APP_DEVICE: u32 = WM_APP + 5;
 pub const WM_APP_RAISE: u32 = WM_APP + 10;
 const WM_APP_WORK: u32 = WM_APP + 6;
 pub(crate) const WM_APP_KEYS: u32 = WM_APP + 7;
+pub(crate) const WM_APP_FOCUS: u32 = WM_APP + 11;
 /// The video player has a new picture or status.
 const WM_APP_VIDEO: u32 = WM_APP + 8;
 const VIDEO_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -163,6 +166,8 @@ pub struct OpenCamera {
     pub path: String,
     pub epoch: u32,
     pub light: Arc<crate::device_control::LightState>,
+    pub focus: Option<crate::device_control::FocusState>,
+    pub focus_error: bool,
 }
 
 pub struct SignalSource {
@@ -833,7 +838,7 @@ struct Ui {
     /// Model is rebuilt whenever the window hides.
     auto_brightness: bool,
     picture: crate::ui::PictureKind,
-    focus_auto: bool,
+    focus_pending: bool,
     /// The video page shown and its player; dropped when the page is left.
     player: Option<(u64, crate::video::Player)>,
     /// Ends of the playing video already handled.
@@ -997,7 +1002,7 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
             frozen: false,
             auto_brightness: true,
             picture: crate::ui::PictureKind::Image,
-            focus_auto: true,
+            focus_pending: false,
             player: None,
             player_ends: 0,
             playback_retry: PlaybackRetry::Available,
@@ -1015,8 +1020,10 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
     unsafe {
         let mut msg = MSG::default();
         'messages: while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            if !settings_window::translate(&msg) {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
             // 模态对话框退出且外层分发返回后，再按原顺序执行窗口操作。
             while let Some((message, wp, lp)) =
                 DEFERRED_LIFECYCLE.with(|pending| pending.borrow_mut().pop_front())
@@ -1301,6 +1308,27 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 });
                 LRESULT(0)
             }
+            WM_APP_FOCUS => {
+                with_ui(|ui| {
+                    ui.focus_pending = false;
+                    ui.sync_settings_window();
+                });
+                LRESULT(0)
+            }
+            settings_window::MESSAGE => {
+                for action in settings_window::take_actions() {
+                    with_ui(|ui| {
+                        if !ui.visible || !settings_window::is_open() {
+                            return;
+                        }
+                        match action {
+                            settings_window::Action::Command(command) => ui.command(hwnd, command),
+                            settings_window::Action::Focus(command) => ui.change_focus(command),
+                        }
+                    });
+                }
+                LRESULT(0)
+            }
             WM_APP_WORK => {
                 with_ui(|ui| ui.work_results(hwnd));
                 LRESULT(0)
@@ -1513,10 +1541,6 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                         return;
                     }
                     let delta = (wp.0 >> 16) as i16 as i32;
-                    if ui.model.scroll_form_at(at.x as f32, at.y as f32, delta) {
-                        ui.invalidate(hwnd);
-                        return;
-                    }
                     if ui.model.over_sidebar(at.x as f32, at.y as f32) {
                         if ui.model.scroll(delta) {
                             ui.ensure_images();
@@ -1637,7 +1661,6 @@ impl Ui {
     fn picture_reset(&mut self) {
         self.auto_brightness = true;
         self.picture = crate::ui::PictureKind::Image;
-        self.focus_auto = true;
     }
     fn show(&mut self, hwnd: HWND, camera_session: usize) {
         if self.visible {
@@ -1727,6 +1750,8 @@ impl Ui {
         }
     }
     fn hidden(&mut self, hwnd: HWND) {
+        settings_window::close();
+        self.focus_pending = false;
         self.exit_scan(hwnd);
         self.visible = false;
         self.minimized = false;
@@ -1799,7 +1824,6 @@ impl Ui {
         self.model.frozen = self.frozen;
         self.model.auto_brightness = self.auto_brightness;
         self.model.picture = self.picture;
-        self.model.focus_auto = self.focus_auto;
         self.model.fullscreen = self.session.fullscreen_cell_id().is_some();
         self.model.add_enabled = self.session.comparison_active && self.session.cells().len() < 4;
         self.model.can_add_live = !self
@@ -1820,6 +1844,41 @@ impl Ui {
         self.model.prefer_high_frame_rate = settings.prefer_high_frame_rate;
         self.model.appearance = settings.appearance;
         self.model.storage_path = settings.photo_dir.display().to_string();
+        self.sync_settings_window();
+    }
+    fn sync_settings_window(&self) {
+        if !settings_window::is_open() {
+            return;
+        }
+        let camera = self.shared.link.lock().unwrap();
+        let focus = settings_window::FocusDisplay {
+            state: camera.as_ref().and_then(|camera| camera.focus),
+            failed: camera.as_ref().is_some_and(|camera| camera.focus_error),
+            pending: self.focus_pending,
+        };
+        drop(camera);
+        settings_window::sync(&self.model, &self.store.data_dir().to_string_lossy(), focus);
+    }
+    fn change_focus(&mut self, command: crate::device_control::FocusCommand) {
+        if self.focus_pending || !self.model.is_live {
+            return;
+        }
+        let camera = self.shared.link.lock().unwrap().clone();
+        let Some(camera) = camera else { return };
+        self.focus_pending = self
+            .shared
+            .controls
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|tx| {
+                tx.send((
+                    self.camera_session,
+                    DeviceCommand::Focus(command, camera.light),
+                ))
+                .is_ok()
+            });
+        self.sync_settings_window();
     }
     /// The video page shown, outside comparisons (whose cells show posters).
     fn video_page(&self) -> Option<&SavedPhoto> {
@@ -2032,6 +2091,7 @@ impl Ui {
                 r.clear_live();
             }
         }
+        self.sync_settings_window();
     }
     fn physical_keys(&mut self, hwnd: HWND) {
         use crate::device_keys::DeviceKey;
@@ -2091,6 +2151,9 @@ impl Ui {
         let resolution = Some((frame.width, frame.height));
         let resolution_changed = self.model.current_resolution != resolution;
         self.model.current_resolution = resolution;
+        if resolution_changed {
+            self.sync_settings_window();
+        }
         if self.frozen && self.current.is_some() {
             if resolution_changed {
                 self.invalidate(hwnd);
@@ -2660,6 +2723,24 @@ impl Ui {
             SetAppearance(appearance) => {
                 self.save_setting(hwnd, SettingChange::Appearance(appearance));
             }
+            Settings | AppSettings => {
+                let page = if cmd == Settings {
+                    settings_window::Page::Camera
+                } else {
+                    settings_window::Page::Display
+                };
+                match settings_window::show(hwnd, page) {
+                    Ok(()) => {
+                        self.sync_settings_window();
+                        if page == settings_window::Page::Camera {
+                            self.change_focus(crate::device_control::FocusCommand::Read);
+                        }
+                    }
+                    Err(error) => self.toast(hwnd, format!("无法打开设置窗口：{error}")),
+                }
+                self.invalidate(hwnd);
+                return;
+            }
             SendToWhiteboard => {
                 let job = match self.model.selected_photo {
                     Some(id) => self
@@ -2721,14 +2802,6 @@ impl Ui {
             SetMirror(on) => {
                 self.session.current_mut().transform.mirror = on;
             }
-            FocusAuto => {
-                self.focus_auto = true;
-                self.control(DeviceCommand::Focus(true))
-            }
-            FocusLock => {
-                self.focus_auto = false;
-                self.control(DeviceCommand::Focus(false))
-            }
             RetentionOff => {
                 if self.effective_settings().retention_days.is_some() {
                     self.command(hwnd, ToggleRetention);
@@ -2777,9 +2850,12 @@ impl Ui {
             }
             ChangePhotoFolder => {
                 let folder = self.effective_settings().photo_dir;
-                if let Some(path) =
-                    self.native_dialog(|| crate::dialogs::choose_folder(hwnd, &folder))
-                {
+                if let Some(path) = self.native_dialog(|| {
+                    crate::dialogs::choose_folder(
+                        settings_window::handle().unwrap_or(hwnd),
+                        &folder,
+                    )
+                }) {
                     self.save_setting(hwnd, SettingChange::PhotoFolder(path));
                 }
             }
@@ -2803,8 +2879,8 @@ impl Ui {
             StartScan(kind) => self.start_scan(hwnd, kind),
             ExitScan => self.exit_scan(hwnd),
             Rescan => self.rescan(hwnd),
-            PenColor(_) | PenWidth(_) | Menu | Mode(_) | OpenCountdown | Adjust | Settings
-            | AppSettings | TogglePanel | Custom(_) | OpenScan => {}
+            PenColor(_) | PenWidth(_) | Menu | Mode(_) | OpenCountdown | Adjust | TogglePanel
+            | Custom(_) | OpenScan => {}
         }
         self.snapshot.changed();
         self.sync_model();

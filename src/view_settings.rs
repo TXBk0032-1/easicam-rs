@@ -1,0 +1,1007 @@
+//! 展台主窗口拥有的非模态设置窗口。
+
+use crate::device_control::{FocusCommand, FocusMode, FocusState};
+use crate::theme::Appearance;
+use crate::ui::{ComboId, Command, Model};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::mem::size_of;
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, VK_ESCAPE};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, Result, w};
+
+pub(super) const MESSAGE: u32 = WM_APP + 12;
+const CLASS: PCWSTR = w!("EasiCamSettings");
+const RAIL: i32 = 152;
+const CONTENT: i32 = 180;
+const WHITE: COLORREF = COLORREF(0x00FFFFFF);
+const PANE: COLORREF = COLORREF(0x00F5F0EB);
+const INK: COLORREF = COLORREF(0x0032261C);
+const SELECTED: COLORREF = COLORREF(0x00FAE8D4);
+const BLUE: COLORREF = COLORREF(0x00935414);
+const TBM_GETPOS: u32 = WM_USER;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Page {
+    Camera,
+    Display,
+    Files,
+}
+
+impl Page {
+    const ALL: [(Self, &'static str); 3] = [
+        (Self::Camera, "摄像头"),
+        (Self::Display, "显示"),
+        (Self::Files, "文件管理"),
+    ];
+
+    fn height(self) -> i32 {
+        match self {
+            Self::Camera => 470,
+            Self::Display => 140,
+            Self::Files => 300,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Action {
+    Command(Command),
+    Focus(FocusCommand),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct FocusDisplay {
+    pub state: Option<FocusState>,
+    pub pending: bool,
+    pub failed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+enum Id {
+    Heading = 100,
+    Camera,
+    Resolution,
+    Rate,
+    Auto,
+    Lock,
+    Refresh,
+    Slider,
+    Value,
+    Apply,
+    Status,
+    Theme,
+    Photos,
+    Data,
+    OpenPhotos,
+    ChangePhotos,
+    OpenData,
+    Retention,
+    CameraTab = 200,
+    DisplayTab,
+    FilesTab,
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Label,
+    Button,
+    Navigation,
+    Combo,
+    Radio,
+    Slider,
+    Edit,
+    Path,
+}
+
+impl Kind {
+    fn native(self) -> (PCWSTR, u32) {
+        let tab = WS_TABSTOP.0;
+        match self {
+            Self::Label => (w!("STATIC"), 0),
+            Self::Button => (w!("BUTTON"), tab),
+            Self::Navigation => (w!("BUTTON"), tab | BS_OWNERDRAW as u32),
+            Self::Combo => (
+                w!("COMBOBOX"),
+                (CBS_DROPDOWNLIST as u32) | WS_VSCROLL.0 | tab,
+            ),
+            Self::Radio => (w!("BUTTON"), (BS_RADIOBUTTON as u32) | tab),
+            Self::Slider => (TRACKBAR_CLASSW, TBS_NOTICKS | tab),
+            Self::Edit => (w!("EDIT"), ES_AUTOHSCROLL as u32 | WS_BORDER.0 | tab),
+            Self::Path => (
+                w!("EDIT"),
+                (ES_READONLY | ES_AUTOHSCROLL) as u32 | WS_BORDER.0 | tab,
+            ),
+        }
+    }
+}
+
+struct Control {
+    hwnd: HWND,
+    id: Option<Id>,
+    page: Option<Page>,
+    pos: [i32; 4],
+}
+
+#[derive(Default)]
+struct Choices {
+    items: Vec<(Command, String, bool)>,
+    unavailable: bool,
+}
+
+struct Window {
+    hwnd: HWND,
+    owner: HWND,
+    page: Page,
+    controls: Vec<Control>,
+    dpi: u32,
+    font: HFONT,
+    heading_font: HFONT,
+    scroll: i32,
+    choices: [(Id, Choices); 5],
+    focus: Option<FocusDisplay>,
+    camera_open: bool,
+}
+
+thread_local! {
+    static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
+    static ACTIONS: RefCell<VecDeque<Action>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn utf16(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+
+pub(super) fn is_open() -> bool {
+    WINDOW.with(|window| window.borrow().is_some())
+}
+
+pub(super) fn close() {
+    let hwnd = WINDOW.with(|window| window.borrow().as_ref().map(|window| window.hwnd));
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+pub(super) fn handle() -> Option<HWND> {
+    WINDOW.with(|window| window.borrow().as_ref().map(|window| window.hwnd))
+}
+
+pub(super) fn take_actions() -> VecDeque<Action> {
+    ACTIONS.with(|queue| std::mem::take(&mut *queue.borrow_mut()))
+}
+
+pub(super) fn translate(msg: &MSG) -> bool {
+    handle().is_some_and(|hwnd| unsafe {
+        if msg.hwnd != hwnd && !IsChild(hwnd, msg.hwnd).as_bool() {
+            return false;
+        }
+        if msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(VK_ESCAPE.0) {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            return true;
+        }
+        IsDialogMessageW(hwnd, msg).as_bool()
+    })
+}
+
+pub(super) fn show(owner: HWND, page: Page) -> Result<()> {
+    if let Some(hwnd) = handle() {
+        select_page(hwnd, page);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        return Ok(());
+    }
+    let instance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
+    let scale = |n| n * crate::win_compat::window_dpi(owner) as i32 / 96;
+    let mut owner_rect = RECT::default();
+    unsafe {
+        GetWindowRect(owner, &mut owner_rect)?;
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: super::app_icon(instance, SM_CXICON),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        // 重开窗口时复用本进程已注册的窗口类。
+        RegisterClassW(&class);
+        let (width, height) = (scale(682), scale(540));
+        let hwnd = CreateWindowExW(
+            WS_EX_CONTROLPARENT,
+            CLASS,
+            w!("设置"),
+            WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN | WS_VSCROLL,
+            owner_rect.left + ((owner_rect.right - owner_rect.left - width) / 2).max(0),
+            owner_rect.top + ((owner_rect.bottom - owner_rect.top - height) / 2).max(0),
+            width.min(owner_rect.right - owner_rect.left),
+            height.min(owner_rect.bottom - owner_rect.top),
+            Some(owner),
+            None,
+            Some(instance),
+            None,
+        )?;
+        let window = Window::new(hwnd, owner, page, instance);
+        match window {
+            Ok(window) => WINDOW.with(|slot| *slot.borrow_mut() = Some(window)),
+            Err(error) => {
+                let _ = DestroyWindow(hwnd);
+                return Err(error);
+            }
+        }
+        select_page(hwnd, page);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    Ok(())
+}
+
+fn with_window(f: impl FnOnce(&mut Window)) {
+    WINDOW.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut()
+            && let Some(window) = slot.as_mut()
+        {
+            f(window);
+        }
+    });
+}
+
+fn select_page(hwnd: HWND, page: Page) {
+    with_window(|window| {
+        window.page = page;
+        window.scroll = 0;
+        window.layout();
+        window.text(
+            Id::Heading,
+            match page {
+                Page::Camera => "摄像头设置",
+                Page::Display => "显示设置",
+                Page::Files => "文件管理",
+            },
+        );
+        for id in [Id::CameraTab, Id::DisplayTab, Id::FilesTab] {
+            unsafe {
+                let _ = InvalidateRect(Some(window.child(id)), None, false);
+            }
+        }
+    });
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+pub(super) fn sync(model: &Model, data_path: &str, focus: FocusDisplay) {
+    with_window(|window| {
+        window.camera_open = model.current_camera.is_some() && model.is_live;
+        window.combo(
+            Id::Camera,
+            model.combo_entries(ComboId::Camera),
+            !model.cameras.is_empty(),
+            "未检测到设备",
+        );
+        window.combo(
+            Id::Resolution,
+            model.combo_entries(ComboId::Resolution),
+            window.camera_open,
+            "未检测到设备",
+        );
+        window.combo(
+            Id::Rate,
+            vec![
+                (
+                    Command::SetHighFrameRate(false),
+                    "低".into(),
+                    !model.prefer_high_frame_rate,
+                ),
+                (
+                    Command::SetHighFrameRate(true),
+                    "高".into(),
+                    model.prefer_high_frame_rate,
+                ),
+            ],
+            window.camera_open,
+            "未检测到设备",
+        );
+        window.combo(
+            Id::Theme,
+            vec![
+                (
+                    Command::SetAppearance(Appearance::Light),
+                    "浅色".into(),
+                    model.appearance == Appearance::Light,
+                ),
+                (
+                    Command::SetAppearance(Appearance::Dark),
+                    "深色".into(),
+                    model.appearance == Appearance::Dark,
+                ),
+            ],
+            true,
+            "",
+        );
+        let mut retention = model.combo_entries(ComboId::Retention);
+        if model.retention_enabled && !retention.iter().any(|entry| entry.2) {
+            retention.push((
+                Command::SetRetention(model.retention_days),
+                format!("保留 {} 天", model.retention_days),
+                true,
+            ));
+        }
+        window.combo(Id::Retention, retention, true, "");
+        window.text_if_changed(Id::Photos, &model.storage_path);
+        window.text_if_changed(Id::Data, data_path);
+        window.update_focus(focus);
+    });
+}
+
+impl Window {
+    fn new(hwnd: HWND, owner: HWND, page: Page, instance: HINSTANCE) -> Result<Self> {
+        let dpi = crate::win_compat::window_dpi(hwnd);
+        let mut window = Self {
+            hwnd,
+            owner,
+            page,
+            dpi,
+            controls: Vec::new(),
+            scroll: 0,
+            font: HFONT::default(),
+            heading_font: HFONT::default(),
+            choices: [
+                Id::Camera,
+                Id::Resolution,
+                Id::Rate,
+                Id::Theme,
+                Id::Retention,
+            ]
+            .map(|id| (id, Choices::default())),
+            focus: None,
+            camera_open: false,
+        };
+
+        let widgets = unsafe {
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_BAR_CLASSES,
+            })
+        };
+        if !widgets.as_bool() {
+            return Err(windows::core::Error::from_thread());
+        }
+
+        use Kind::*;
+        let (camera, display, files) = (Some(Page::Camera), Some(Page::Display), Some(Page::Files));
+        let x = CONTENT;
+        for (i, ((_, text), id)) in Page::ALL
+            .into_iter()
+            .zip([Id::CameraTab, Id::DisplayTab, Id::FilesTab])
+            .enumerate()
+        {
+            window.add(
+                instance,
+                None,
+                (
+                    Navigation,
+                    Some(id),
+                    text,
+                    [12, 25 + i as i32 * 43, 128, 38],
+                ),
+            )?;
+        }
+
+        window.add(
+            instance,
+            None,
+            (Label, Some(Id::Heading), "", [x, 25, 0, 30]),
+        )?;
+        for (page, kind, id, text, pos) in [
+            (camera, Label, None, "信号源", [x, 79, 0, 24]),
+            (camera, Combo, Some(Id::Camera), "", [x, 104, 0, 230]),
+            (camera, Label, None, "分辨率", [x, 153, 0, 24]),
+            (camera, Combo, Some(Id::Resolution), "", [x, 178, 0, 230]),
+            (camera, Label, None, "帧率偏好", [x, 227, 0, 24]),
+            (camera, Combo, Some(Id::Rate), "", [x, 252, 160, 130]),
+            (camera, Label, None, "对焦", [x, 306, 0, 24]),
+            (camera, Radio, Some(Id::Auto), "自动", [x, 334, 75, 28]),
+            (camera, Radio, Some(Id::Lock), "手动", [x + 82, 334, 75, 28]),
+            (
+                camera,
+                Button,
+                Some(Id::Refresh),
+                "读取状态",
+                [x + 179, 334, 94, 29],
+            ),
+            (camera, Slider, Some(Id::Slider), "", [x, 377, -180, 36]),
+            (camera, Edit, Some(Id::Value), "", [-192, 381, 82, 28]),
+            (camera, Button, Some(Id::Apply), "应用", [-98, 381, 74, 28]),
+            (camera, Label, Some(Id::Status), "", [x, 423, 0, 43]),
+            (display, Label, None, "主题", [x, 79, 0, 24]),
+            (display, Combo, Some(Id::Theme), "", [x, 104, 168, 120]),
+            (files, Label, None, "照片位置", [x, 79, 0, 24]),
+            (files, Path, Some(Id::Photos), "", [x, 104, 0, 27]),
+            (
+                files,
+                Button,
+                Some(Id::OpenPhotos),
+                "打开",
+                [x, 140, 75, 29],
+            ),
+            (
+                files,
+                Button,
+                Some(Id::ChangePhotos),
+                "更改…",
+                [x + 87, 140, 82, 29],
+            ),
+            (files, Label, None, "数据目录", [x, 190, 0, 24]),
+            (files, Path, Some(Id::Data), "", [x, 215, -100, 27]),
+            (
+                files,
+                Button,
+                Some(Id::OpenData),
+                "打开",
+                [-99, 215, 75, 29],
+            ),
+            (files, Label, None, "自动清理", [x, 259, 0, 24]),
+            (files, Combo, Some(Id::Retention), "", [x, 283, 168, 175]),
+        ] {
+            window.add(instance, page, (kind, id, text, pos))?;
+        }
+        window.fonts();
+        Ok(window)
+    }
+
+    fn add(
+        &mut self,
+        instance: HINSTANCE,
+        page: Option<Page>,
+        (kind, id, text, pos): (Kind, Option<Id>, &str, [i32; 4]),
+    ) -> Result<()> {
+        let (class, style) = kind.native();
+        let text = utf16(text);
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                PCWSTR(text.as_ptr()),
+                WS_CHILD | WINDOW_STYLE(style),
+                0,
+                0,
+                0,
+                0,
+                Some(self.hwnd),
+                id.map(|id| HMENU(id as usize as *mut _)),
+                Some(instance),
+                None,
+            )?
+        };
+        self.controls.push(Control {
+            hwnd,
+            id,
+            page,
+            pos,
+        });
+        Ok(())
+    }
+
+    fn px(&self, value: i32) -> i32 {
+        value * self.dpi as i32 / 96
+    }
+
+    fn fonts(&mut self) {
+        unsafe {
+            let create = |size, weight| {
+                CreateFontW(
+                    -self.px(size),
+                    0,
+                    0,
+                    0,
+                    weight,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY,
+                    0,
+                    w!("Microsoft YaHei UI"),
+                )
+            };
+            let (normal, heading) = (create(15, 400), create(22, 600));
+            for widget in &self.controls {
+                let font = if widget.id == Some(Id::Heading) {
+                    heading
+                } else {
+                    normal
+                };
+                let font = if font.is_invalid() {
+                    GetStockObject(DEFAULT_GUI_FONT).0
+                } else {
+                    font.0
+                };
+                SendMessageW(
+                    widget.hwnd,
+                    WM_SETFONT,
+                    Some(WPARAM(font as usize)),
+                    Some(LPARAM(1)),
+                );
+            }
+            delete_font(self.font);
+            delete_font(self.heading_font);
+            self.font = normal;
+            self.heading_font = heading;
+        }
+    }
+
+    fn layout(&mut self) {
+        let mut client = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut client);
+        }
+        let content = self.px(self.page.height() + 18);
+        self.scroll = self.scroll.clamp(0, (content - client.bottom).max(0));
+        let scroll = SCROLLINFO {
+            cbSize: size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+            nMin: 0,
+            nMax: content - 1,
+            nPage: client.bottom.max(0) as u32,
+            nPos: self.scroll,
+            ..Default::default()
+        };
+        unsafe {
+            SetScrollInfo(self.hwnd, SB_VERT, &scroll, true);
+            let _ = GetClientRect(self.hwnd, &mut client);
+        }
+        for widget in &self.controls {
+            let [x, y, w, h] = widget.pos;
+            let x = if x < 0 {
+                client.right + self.px(x)
+            } else {
+                self.px(x)
+            };
+            let w = if w <= 0 {
+                (client.right - x - self.px(24 - w)).max(1)
+            } else {
+                self.px(w)
+            };
+            let y = self.px(y)
+                - if widget.page.is_some() || widget.id == Some(Id::Heading) {
+                    self.scroll
+                } else {
+                    0
+                };
+            unsafe {
+                let show = widget.page.is_none_or(|page| page == self.page);
+                let _ = SetWindowPos(
+                    widget.hwnd,
+                    None,
+                    x,
+                    y,
+                    w,
+                    self.px(h),
+                    SWP_NOZORDER
+                        | SWP_NOACTIVATE
+                        | if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW },
+                );
+            }
+        }
+    }
+
+    fn child(&self, id: Id) -> HWND {
+        self.controls
+            .iter()
+            .find(|item| item.id == Some(id))
+            .expect("设置控件已创建")
+            .hwnd
+    }
+
+    fn text(&self, id: Id, value: &str) {
+        let value = utf16(value);
+        unsafe {
+            let _ = SetWindowTextW(self.child(id), PCWSTR(value.as_ptr()));
+        }
+    }
+
+    fn text_if_changed(&self, id: Id, value: &str) {
+        if read_text(self.child(id)) != value {
+            self.text(id, value);
+        }
+    }
+
+    fn send(&self, id: Id, message: u32, w: usize, l: isize) -> isize {
+        unsafe { SendMessageW(self.child(id), message, Some(WPARAM(w)), Some(LPARAM(l))).0 }
+    }
+
+    fn enable(&self, id: Id, enabled: bool) {
+        unsafe {
+            let _ = EnableWindow(self.child(id), enabled);
+        }
+    }
+
+    fn combo(
+        &mut self,
+        id: Id,
+        items: Vec<(Command, String, bool)>,
+        enabled: bool,
+        unavailable: &str,
+    ) {
+        let old = self
+            .choices
+            .iter()
+            .find(|(key, _)| *key == id)
+            .unwrap()
+            .1
+            .unavailable;
+        let placeholder = items.is_empty() || !items.iter().any(|item| item.2);
+        let changed = {
+            let choices = &self.choices.iter().find(|(key, _)| *key == id).unwrap().1;
+            choices.items != items || old != placeholder || self.send(id, CB_GETCOUNT, 0, 0) == 0
+        };
+        if changed {
+            self.send(id, CB_RESETCONTENT, 0, 0);
+            if placeholder {
+                let label = utf16(unavailable);
+                self.send(id, CB_ADDSTRING, 0, label.as_ptr() as isize);
+            }
+            for (_, label, _) in &items {
+                let label = utf16(label);
+                self.send(id, CB_ADDSTRING, 0, label.as_ptr() as isize);
+            }
+            let selected = items
+                .iter()
+                .position(|item| item.2)
+                .map_or(0, |slot| slot + usize::from(placeholder));
+            self.send(id, CB_SETCURSEL, selected, 0);
+        }
+        self.enable(id, enabled && !items.is_empty());
+        self.choices
+            .iter_mut()
+            .find(|(key, _)| *key == id)
+            .unwrap()
+            .1 = Choices {
+            items,
+            unavailable: placeholder,
+        };
+    }
+
+    fn update_focus(&mut self, focus: FocusDisplay) {
+        let state = focus.state;
+        let range = state.and_then(|state| state.range);
+        let mode = state.and_then(|state| state.mode);
+        let editable = self.camera_open
+            && !focus.pending
+            && mode == Some(FocusMode::Manual)
+            && range.is_some_and(|range| range.manual && range.max > range.min);
+        self.enable(
+            Id::Auto,
+            self.camera_open
+                && !focus.pending
+                && state.is_some()
+                && range.is_none_or(|range| range.auto),
+        );
+        self.enable(
+            Id::Lock,
+            self.camera_open
+                && !focus.pending
+                && state.is_some()
+                && range.is_none_or(|range| range.manual),
+        );
+        self.enable(Id::Refresh, self.camera_open && !focus.pending);
+        for id in [Id::Value, Id::Slider, Id::Apply] {
+            self.enable(id, editable);
+        }
+        if self.focus == Some(focus) {
+            return;
+        }
+        self.focus = Some(focus);
+        self.send(
+            Id::Auto,
+            BM_SETCHECK,
+            usize::from(mode == Some(FocusMode::Auto)),
+            0,
+        );
+        self.send(
+            Id::Lock,
+            BM_SETCHECK,
+            usize::from(mode == Some(FocusMode::Manual)),
+            0,
+        );
+        if let Some(state) = state {
+            self.text(Id::Value, &state.value.to_string());
+            if let Some(range) = range {
+                self.send(Id::Slider, TBM_SETRANGEMIN, 0, range.min as isize);
+                self.send(Id::Slider, TBM_SETRANGEMAX, 1, range.max as isize);
+                self.send(Id::Slider, TBM_SETLINESIZE, 0, range.step as isize);
+                self.send(Id::Slider, TBM_SETPOS, 1, state.value as isize);
+            }
+        } else {
+            self.text(Id::Value, "");
+        }
+        let mut status = match state {
+            Some(state) => format!("驱动当前值  {}", state.value),
+            None if self.camera_open => "设备未返回对焦状态".into(),
+            None => "连接摄像头并返回直播后可调焦".into(),
+        };
+        if let Some(range) = range.filter(|range| range.manual) {
+            status.push_str(&format!(
+                "    范围 {}–{}，步长 {}",
+                range.min, range.max, range.step
+            ));
+        }
+        if focus.pending {
+            status.push_str("\n正在读取驱动状态…");
+        } else if focus.failed {
+            status.push_str("\n本次对焦指令未完成，请检查设备或重新读取。");
+        }
+        self.text(Id::Status, &status);
+    }
+
+    fn command(&self, id: u16, notification: u16) -> Option<Action> {
+        for (key, choices) in &self.choices {
+            if *key as u16 == id && notification == CBN_SELCHANGE as u16 {
+                let selected = usize::try_from(self.send(*key, CB_GETCURSEL, 0, 0)).ok()?;
+                let index = selected.checked_sub(usize::from(choices.unavailable))?;
+                return choices.items.get(index).map(|item| Action::Command(item.0));
+            }
+        }
+        if notification != BN_CLICKED as u16 {
+            return None;
+        }
+        Some(match id {
+            id if id == Id::Auto as u16 => Action::Focus(FocusCommand::Auto),
+            id if id == Id::Lock as u16 => Action::Focus(FocusCommand::Lock),
+            id if id == Id::Refresh as u16 => Action::Focus(FocusCommand::Read),
+            id if id == Id::Apply as u16 => {
+                let Ok(value) = read_text(self.child(Id::Value)).trim().parse::<i32>() else {
+                    self.text(Id::Status, "请输入整数焦点值。");
+                    return None;
+                };
+                Action::Focus(FocusCommand::Manual(value))
+            }
+            id if id == Id::OpenPhotos as u16 => Action::Command(Command::OpenPhotoFolder),
+            id if id == Id::ChangePhotos as u16 => Action::Command(Command::ChangePhotoFolder),
+            id if id == Id::OpenData as u16 => Action::Command(Command::OpenDataFolder),
+            _ => return None,
+        })
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        unsafe {
+            delete_font(self.font);
+            delete_font(self.heading_font);
+        }
+    }
+}
+
+unsafe fn delete_font(font: HFONT) {
+    if !font.is_invalid() {
+        unsafe {
+            let _ = DeleteObject(font.into());
+        }
+    }
+}
+
+fn read_text(hwnd: HWND) -> String {
+    unsafe {
+        let mut buffer = vec![0; GetWindowTextLengthW(hwnd).max(0) as usize + 1];
+        let len = GetWindowTextW(hwnd, &mut buffer).max(0) as usize;
+        String::from_utf16_lossy(&buffer[..len])
+    }
+}
+
+fn solid(hdc: HDC, rect: &RECT, color: COLORREF) {
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        let _ = FillRect(hdc, rect, brush);
+        let _ = DeleteObject(brush.into());
+    }
+}
+
+fn send_action(owner: HWND, action: Action) {
+    ACTIONS.with(|queue| queue.borrow_mut().push_back(action));
+    if unsafe { PostMessageW(Some(owner), MESSAGE, WPARAM(0), LPARAM(0)) }.is_err() {
+        ACTIONS.with(|queue| {
+            queue.borrow_mut().pop_back();
+        });
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut paint);
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                solid(hdc, &client, WHITE);
+                client.right = RAIL * crate::win_compat::window_dpi(hwnd) as i32 / 96;
+                solid(hdc, &client, PANE);
+                with_window(|window| {
+                    let mut rect = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rect);
+                    rect.left = window.px(CONTENT);
+                    rect.right -= window.px(24);
+                    rect.top = window.px(65) - window.scroll;
+                    rect.bottom = rect.top + 1;
+                    solid(hdc, &rect, COLORREF(0x00F0EAE3));
+                });
+                let _ = EndPaint(hwnd, &paint);
+                LRESULT(0)
+            }
+            WM_CTLCOLORSTATIC => {
+                let hdc = HDC(wp.0 as *mut _);
+                SetTextColor(hdc, INK);
+                SetBkColor(hdc, WHITE);
+                LRESULT(GetStockObject(WHITE_BRUSH).0 as isize)
+            }
+            WM_DRAWITEM if lp.0 != 0 => {
+                let item = &*(lp.0 as *const DRAWITEMSTRUCT);
+                let index = item.CtlID.wrapping_sub(Id::CameraTab as u32) as usize;
+                let Some((page, label)) = Page::ALL.get(index) else {
+                    return LRESULT(0);
+                };
+                with_window(|window| {
+                    let selected = window.page == *page;
+                    solid(
+                        item.hDC,
+                        &item.rcItem,
+                        if selected { SELECTED } else { PANE },
+                    );
+                    if selected {
+                        let mut bar = item.rcItem;
+                        bar.top += window.px(7);
+                        bar.bottom -= window.px(7);
+                        bar.right = bar.left + window.px(3);
+                        solid(item.hDC, &bar, BLUE);
+                    }
+                    let old = SelectObject(item.hDC, window.font.into());
+                    SetTextColor(item.hDC, if selected { BLUE } else { INK });
+                    SetBkMode(item.hDC, TRANSPARENT);
+                    let mut area = item.rcItem;
+                    area.left += window.px(14);
+                    let mut label: Vec<_> = label.encode_utf16().collect();
+                    DrawTextW(
+                        item.hDC,
+                        &mut label,
+                        &mut area,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    if item.itemState.0 & ODS_FOCUS.0 != 0 {
+                        let _ = DrawFocusRect(item.hDC, &item.rcItem);
+                    }
+                    SelectObject(item.hDC, old);
+                });
+                LRESULT(1)
+            }
+            WM_SIZE => {
+                with_window(Window::layout);
+                LRESULT(0)
+            }
+            WM_GETMINMAXINFO if lp.0 != 0 => {
+                let dpi = crate::win_compat::window_dpi(hwnd) as i32;
+                let info = &mut *(lp.0 as *mut MINMAXINFO);
+                info.ptMinTrackSize.x = 525 * dpi / 96;
+                info.ptMinTrackSize.y = 302 * dpi / 96;
+                LRESULT(0)
+            }
+            WM_DPICHANGED if lp.0 != 0 => {
+                with_window(|window| {
+                    window.dpi = (wp.0 & 0xffff) as u32;
+                    window.fonts();
+                });
+                let rect = &*(lp.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                with_window(Window::layout);
+                LRESULT(0)
+            }
+            WM_VSCROLL if lp.0 == 0 => {
+                with_window(|window| {
+                    let mut info = SCROLLINFO {
+                        cbSize: size_of::<SCROLLINFO>() as u32,
+                        fMask: SIF_PAGE | SIF_TRACKPOS,
+                        ..Default::default()
+                    };
+                    let _ = GetScrollInfo(hwnd, SB_VERT, &mut info);
+                    let line = window.px(40);
+                    let page = info.nPage as i32;
+                    window.scroll = match (wp.0 & 0xffff) as u16 {
+                        code if code == SB_LINEUP.0 as u16 => window.scroll - line,
+                        code if code == SB_LINEDOWN.0 as u16 => window.scroll + line,
+                        code if code == SB_PAGEUP.0 as u16 => window.scroll - page,
+                        code if code == SB_PAGEDOWN.0 as u16 => window.scroll + page,
+                        code if code == SB_THUMBTRACK.0 as u16
+                            || code == SB_THUMBPOSITION.0 as u16 =>
+                        {
+                            info.nTrackPos
+                        }
+                        code if code == SB_TOP.0 as u16 => 0,
+                        code if code == SB_BOTTOM.0 as u16 => i32::MAX,
+                        _ => return,
+                    };
+                    window.layout();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                });
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = (wp.0 >> 16) as i16 as i32;
+                with_window(|window| {
+                    window.scroll -= delta * window.px(75) / 120;
+                    window.layout();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                });
+                LRESULT(0)
+            }
+            WM_HSCROLL => {
+                with_window(|window| {
+                    if lp.0 == window.child(Id::Slider).0 as isize {
+                        let value = window.send(Id::Slider, TBM_GETPOS, 0, 0) as i32;
+                        if let Some(range) = window
+                            .focus
+                            .and_then(|focus| focus.state)
+                            .and_then(|state| state.range)
+                        {
+                            window.text(Id::Value, &range.align(value).to_string());
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                let id = wp.0 as u16;
+                let notification = (wp.0 >> 16) as u16;
+                let index = id.wrapping_sub(Id::CameraTab as u16) as usize;
+                if notification == BN_CLICKED as u16
+                    && let Some((page, _)) = Page::ALL.get(index)
+                {
+                    select_page(hwnd, *page);
+                    with_window(|window| {
+                        if *page == Page::Camera
+                            && window.camera_open
+                            && window.focus.is_none_or(|focus| !focus.pending)
+                        {
+                            send_action(window.owner, Action::Focus(FocusCommand::Read));
+                        }
+                    });
+                } else {
+                    with_window(|window| {
+                        if let Some(action) = window.command(id, notification) {
+                            send_action(window.owner, action);
+                        }
+                    });
+                }
+                LRESULT(0)
+            }
+            WM_NCDESTROY => {
+                WINDOW.with(|slot| {
+                    slot.borrow_mut().take();
+                });
+                ACTIONS.with(|queue| queue.borrow_mut().clear());
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}

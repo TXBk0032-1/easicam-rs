@@ -387,8 +387,12 @@ impl Camera {
         device_control::brightness(&self.source.media, step)
     }
 
-    pub fn set_focus(&self, auto: bool) -> Result<()> {
-        device_control::focus(&self.source.media, auto)
+    pub fn read_focus(&self) -> Result<device_control::FocusState> {
+        device_control::read_focus(&self.source.media)
+    }
+
+    pub fn set_focus(&self, command: device_control::FocusCommand) -> Result<()> {
+        device_control::focus(&self.source.media, command)
     }
 
     pub fn set_auto_brightness(&self) -> Result<()> {

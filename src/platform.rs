@@ -8,7 +8,7 @@
 //! A watcher thread checks that the UI thread still takes messages; a ping is
 //! answered only while it does ([`Platform::responsive`]).
 
-use crate::device_control::PictureMode;
+use crate::device_control::{FocusCommand, LightState, PictureMode};
 use crate::device_keys::{KeyReceiver, LightAction};
 use crate::ipc::Command;
 use crate::mf::{self, Camera, MfThread, Read};
@@ -17,7 +17,7 @@ use crate::resident::{Heartbeat, Msg, Platform};
 use crate::state::{Effect, Event};
 use crate::view::WM_APP_RAISE;
 use crate::view::{LiveFrame, OpenCamera, Shared, View, WM_APP_DEVICE, WM_APP_FRAME, WM_APP_HIDE};
-use crate::view::{SignalSource, WM_APP_KEYS};
+use crate::view::{SignalSource, WM_APP_FOCUS, WM_APP_KEYS};
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
@@ -74,8 +74,8 @@ pub enum DeviceCommand {
     TextMode,
     ImageMode,
     DynamicMode,
-    /// true: automatic focus; false: lock the current focus.
-    Focus(bool),
+    /// 只对提交请求时打开的那一台设备读写。
+    Focus(FocusCommand, Arc<LightState>),
 }
 
 pub struct LivePlatform {
@@ -633,6 +633,8 @@ impl Capture {
             path: dev.link.clone(),
             epoch,
             light: light.clone(),
+            focus: cam.read_focus().ok(),
+            focus_error: false,
         });
         if let Some(keys) = &self.keys
             && dev.model.is_some()
@@ -863,10 +865,35 @@ impl Capture {
                 self.set_picture_mode(PictureMode::Dynamic, streaming, awaiting_first)
             }
             DeviceCommand::Light => self.light(LightAction::Toggle),
-            DeviceCommand::Focus(auto) => {
-                self.apply_control(|cam| cam.set_focus(auto), "对焦");
+            DeviceCommand::Focus(command, camera) => self.focus(command, &camera),
+        }
+    }
+
+    fn focus(&self, command: FocusCommand, camera: &Arc<LightState>) {
+        let current = self.shared.link.lock().unwrap().clone();
+        if let Some(cam) = self.cam.as_ref()
+            && current
+                .as_ref()
+                .is_some_and(|link| Arc::ptr_eq(&link.light, camera))
+        {
+            let result = if command == FocusCommand::Read {
+                Ok(())
+            } else {
+                cam.set_focus(command)
+            };
+            let readback = cam.read_focus();
+            for error in [result.as_ref().err(), readback.as_ref().err()]
+                .into_iter()
+                .flatten()
+            {
+                crate::diagnostic!("对焦控制失败：{error}");
+            }
+            if let Some(link) = &mut *self.shared.link.lock().unwrap() {
+                link.focus_error = result.is_err() || readback.is_err();
+                link.focus = readback.ok();
             }
         }
+        self.view.post(WM_APP_FOCUS);
     }
 
     fn set_picture_mode(
