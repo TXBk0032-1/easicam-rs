@@ -1674,6 +1674,7 @@ impl Ui {
                         missing += 1;
                     }
                 }
+                self.sync_photo_rows();
                 if missing > 0 {
                     self.toast(hwnd, format!("已跳过 {missing} 张被外部删除的照片"));
                 }
@@ -1769,7 +1770,7 @@ impl Ui {
             let _ = KillTimer(Some(hwnd), PANEL_TIMER);
         }
     }
-    fn sync_model(&mut self) {
+    fn sync_photo_rows(&mut self) {
         self.model.photo_rows = self
             .photos
             .iter()
@@ -1785,6 +1786,8 @@ impl Ui {
             })
             .collect();
         self.model.video_durations = video_lengths(&self.photos);
+    }
+    fn sync_model(&mut self) {
         self.model.selected_photo = match self.session.current().source {
             Source::Photo(id) => Some(id),
             _ => None,
@@ -2151,6 +2154,7 @@ impl Ui {
                             let id = photo.id;
                             let video = photo.is_video();
                             self.photos.push(photo);
+                            self.sync_photo_rows();
                             self.sync_model();
                             match origin {
                                 PhotoOrigin::Import => self.model.scroll_to_end(),
@@ -2223,6 +2227,7 @@ impl Ui {
                     match result {
                         Ok(_) => {
                             self.photos.retain(|p| p.id != id);
+                            self.sync_photo_rows();
                             self.images.remove(&id);
                             self.thumbnails.remove(&id);
                             self.failed_images.remove(&id);
@@ -3358,16 +3363,13 @@ impl Ui {
         }
         draw_erasers(&mut c, &self.touches.erasers());
         self.model.has_frame = true;
-        self.model.draw_base(&mut c);
-        for (id, r) in self.model.thumbnail_rects() {
+        self.model.draw_chrome(&mut c, |id, r| {
             if let Some(f) = self.thumbnails.get(&id) {
                 unsafe {
                     gdi_thumbnail(hdc, f, r);
                 }
             }
-        }
-        self.model.draw_thumbnail_overlays(&mut c);
-        self.model.draw_top(&mut c);
+        });
         draw_overlay(
             &mut c,
             &self.model,
@@ -4025,8 +4027,7 @@ impl D2d {
                 scan::draw_scan_outline(&mut canvas, outline, dip);
             }
             draw_erasers(&mut canvas, erasers);
-            model.draw_base(&mut canvas);
-            for (id, r) in model.thumbnail_rects() {
+            model.draw_chrome(&mut canvas, |id, r| {
                 if let Some((Some(bmp), w, h)) = self.thumbnails.get(&id) {
                     let dest = fit_rect(*w, *h, r);
                     self.ctx.DrawBitmap(
@@ -4038,9 +4039,7 @@ impl D2d {
                         None,
                     );
                 }
-            }
-            model.draw_thumbnail_overlays(&mut canvas);
-            model.draw_top(&mut canvas);
+            });
             draw_overlay(&mut canvas, model, session, drag, countdown);
             if let (Some((id, _, _)), Some(point)) = (drag, drag_point)
                 && let Some(cell) = session.cells().iter().find(|cell| cell.id() == id)

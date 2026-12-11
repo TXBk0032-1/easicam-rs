@@ -312,7 +312,8 @@ struct SidePanel {
     tabs: [(Tab, Rect); 2],
     body: Rect,
     list: Rect,
-    /// Camera rows, or the import button for the photos tab.
+    /// 当前页第一张可见照片在相册里的下标。
+    photo_offset: usize,
     rows: Vec<(Hit, Rect)>,
 }
 
@@ -806,14 +807,9 @@ impl Model {
 
     fn max_scroll_offset(&self, tab: Tab) -> usize {
         match tab {
-            Tab::Photos => {
-                let count = if self.photo_rows.is_empty() {
-                    self.gallery.all().len()
-                } else {
-                    self.photo_rows.len()
-                };
-                count.saturating_sub(self.photo_capacity().max(1))
-            }
+            Tab::Photos => self
+                .photo_count()
+                .saturating_sub(self.photo_capacity().max(1)),
             Tab::Cameras => self
                 .cameras
                 .len()
@@ -858,10 +854,13 @@ impl Model {
         self.popup = None;
         self.show_toast(text);
         self.show_photo_sidebar();
-        if let Some(index) = self
-            .selected_photo
-            .and_then(|id| self.rows().iter().position(|(p, _)| *p == id))
-        {
+        if let Some(index) = self.selected_photo.and_then(|id| {
+            if self.photo_rows.is_empty() {
+                self.gallery.all().iter().position(|p| p.id == id)
+            } else {
+                self.photo_rows.iter().position(|(p, _)| *p == id)
+            }
+        }) {
             self.scroll_into_view(index);
         }
     }
@@ -907,8 +906,16 @@ impl Model {
     /// Selection and flash drawn over the thumbnail bitmaps (SlideManagerView
     /// item template): mask, back-to-live hint, 4 px accent and 1 px white border.
     pub fn draw_thumbnail_overlays(&self, c: &mut dyn Canvas) {
+        self.draw_thumbnail_overlays_at(c, self.thumbnails_in(&self.layout()));
+    }
+
+    fn draw_thumbnail_overlays_at(
+        &self,
+        c: &mut dyn Canvas,
+        thumbnails: impl IntoIterator<Item = (u64, Rect)>,
+    ) {
         let sm = self.sidebar_metrics();
-        for (id, thumb) in self.thumbnail_rects() {
+        for (id, thumb) in thumbnails {
             if let Some(&length) = self.video_durations.get(&id) {
                 draw_video_length(c, thumb, &sm, length);
             }
@@ -1045,19 +1052,18 @@ impl Model {
 
     /// Visible thumbnail bounds keyed by the gallery photo id.
     pub fn thumbnail_rects(&self) -> Vec<(u64, Rect)> {
-        let Some(side) = self.layout().side else {
-            return Vec::new();
-        };
-        if self.visible_panel_tab() != Some(Tab::Photos) {
-            return Vec::new();
-        }
-        side.rows
+        self.thumbnails_in(&self.layout()).collect()
+    }
+
+    fn thumbnails_in<'a>(&'a self, layout: &'a Layout) -> impl Iterator<Item = (u64, Rect)> + 'a {
+        layout
+            .side
             .iter()
+            .flat_map(|side| &side.rows)
             .filter_map(|(hit, row)| match hit {
                 Hit::Photo(id) => Some((*id, self.photo_thumbnail_rect(*row))),
                 _ => None,
             })
-            .collect()
     }
 
     fn sidebar_metrics(&self) -> SidebarMetrics {
@@ -1091,15 +1097,20 @@ impl Model {
         base(command) * scale * fit
     }
 
-    fn rows(&self) -> Vec<(u64, String)> {
-        if !self.photo_rows.is_empty() {
-            return self.photo_rows.clone();
+    fn photo_count(&self) -> usize {
+        if self.photo_rows.is_empty() {
+            self.gallery.count()
+        } else {
+            self.photo_rows.len()
         }
-        self.gallery
-            .all()
-            .iter()
-            .map(|p| (p.id, p.name.clone()))
-            .collect()
+    }
+
+    fn photo_id(&self, index: usize) -> Option<u64> {
+        if self.photo_rows.is_empty() {
+            self.gallery.get_by_index(index).map(|p| p.id)
+        } else {
+            self.photo_rows.get(index).map(|(id, _)| *id)
+        }
     }
 
     pub fn show_toast(&mut self, text: impl Into<String>) {
@@ -1331,7 +1342,9 @@ impl Model {
                 let item = &self.items[i];
                 if !item.enabled
                     || (item.command == Command::Light && !self.camera_is_seewo)
-                    || (item.command == Command::Compare && !self.compare && self.rows().is_empty())
+                    || (item.command == Command::Compare
+                        && !self.compare
+                        && self.photo_count() == 0)
                     || (item.command == Command::ExportPhoto && self.selected_photo.is_none())
                 {
                     return None;
@@ -1407,7 +1420,7 @@ impl Model {
                     self.run(Command::Photo(id))
                 }
             }
-            Hit::Popup(Command::Compare) if self.rows().is_empty() => None,
+            Hit::Popup(Command::Compare) if self.photo_count() == 0 => None,
             Hit::Popup(Command::ExportPhoto) if self.selected_photo.is_none() => None,
             Hit::Popup(Command::AddLive) if !self.can_add_live => None,
             Hit::Popup(Command::AddLive) if !self.add_enabled => None,
@@ -1858,6 +1871,7 @@ impl Model {
             let mut list = body;
             // The bottom row (收起/对比教学/保存) is the right toolbar group itself.
             let mut rows = Vec::new();
+            let mut photo_offset = 0;
             match tab {
                 Tab::Photos => {
                     let import = Rect::new(
@@ -1887,11 +1901,14 @@ impl Model {
                     }
                     let row_h = sm.thumb_h + sm.gap;
                     let visible = self.photo_capacity();
-                    let offset = self.scroll_offset.min(self.max_scroll_offset(tab));
-                    for (n, (id, _)) in self.rows().iter().skip(offset).take(visible).enumerate() {
+                    photo_offset = self.scroll_offset.min(self.max_scroll_offset(tab));
+                    for n in 0..visible {
+                        let Some(id) = self.photo_id(photo_offset + n) else {
+                            break;
+                        };
                         // Stacked from the bottom: the first photo sits lowest.
                         rows.push((
-                            Hit::Photo(*id),
+                            Hit::Photo(id),
                             Rect::new(
                                 rect.x,
                                 content_bottom - (n + 1) as f32 * row_h,
@@ -1926,6 +1943,7 @@ impl Model {
                 tabs,
                 body,
                 list,
+                photo_offset,
                 rows,
             });
         }
@@ -2024,17 +2042,33 @@ impl Model {
 
     /// Draw everything above the video.
     pub fn draw(&self, c: &mut dyn Canvas) {
-        self.draw_base(c);
-        self.draw_top(c);
+        let layout = self.layout();
+        self.draw_base_at(c, &layout);
+        self.draw_top_at(c, &layout);
         self.draw_info_dialog(c);
+    }
+
+    /// 同一帧的工具栏、缩略图和弹层共用一份布局。
+    #[cfg(any(windows, test))]
+    pub(crate) fn draw_chrome(&self, c: &mut dyn Canvas, mut thumbnail: impl FnMut(u64, Rect)) {
+        let layout = self.layout();
+        self.draw_base_at(c, &layout);
+        for (id, rect) in self.thumbnails_in(&layout) {
+            thumbnail(id, rect);
+        }
+        self.draw_thumbnail_overlays_at(c, self.thumbnails_in(&layout));
+        self.draw_top_at(c, &layout);
     }
 
     /// Toolbar and sidebar. The view paints the sidebar thumbnails over this, then
     /// calls [`Self::draw_top`].
     pub fn draw_base(&self, c: &mut dyn Canvas) {
+        self.draw_base_at(c, &self.layout());
+    }
+
+    fn draw_base_at(&self, c: &mut dyn Canvas, l: &Layout) {
         let c = &mut self.appearance.chrome(c);
         let m = self.metrics;
-        let l = self.layout();
 
         // The scan's tips lie on the picture, under the toolbar.
         self.draw_scan_tips(c);
@@ -2101,7 +2135,7 @@ impl Model {
                 );
             }
             if self.visible_panel_tab() == Some(Tab::Photos)
-                && self.rows().is_empty()
+                && self.photo_count() == 0
                 && let Some((_, import)) = side.rows.iter().find(|(hit, _)| *hit == Hit::Import)
             {
                 let text_y = import.y - 153.0 * sm.scale;
@@ -2145,6 +2179,7 @@ impl Model {
             if self.visible_panel_tab() == Some(Tab::Cameras) && self.cameras.is_empty() {
                 c.text("没有已连接的展台", side.body, sm.font, theme::SIDEBAR_HINT);
             }
+            let mut photo_number = side.photo_offset + 1;
             for &(hit, r) in &side.rows {
                 match hit {
                     Hit::Item(_) => self.button(c, hit, r, Icon::Collapse, "收起", false, true),
@@ -2176,10 +2211,11 @@ impl Model {
                             c,
                             id,
                             r,
-                            "",
+                            photo_number,
                             self.selected_photo == Some(id),
                             !self.compare || self.add_enabled,
                         );
+                        photo_number += 1;
                     }
                     Hit::Camera(id) => {
                         if let Some((_, name)) = self.cameras.iter().find(|(i, _)| *i == id) {
@@ -2195,9 +2231,7 @@ impl Model {
                     }
                     Hit::Popup(command) => {
                         let action = match command {
-                            Command::Compare => {
-                                (Icon::Compare, "对比教学", !self.rows().is_empty())
-                            }
+                            Command::Compare => (Icon::Compare, "对比教学", self.photo_count() > 0),
                             Command::ExitCompare => (Icon::Compare, "退出对比", true),
                             Command::ExportPhoto => {
                                 (Icon::Save, "保存", self.selected_photo.is_some())
@@ -2236,7 +2270,7 @@ impl Model {
                 s.w,
             );
         }
-        self.draw_items(c, &l, false);
+        self.draw_items(c, l, false);
 
         if let Some(bar) = l.right_panel.map(|n| l.panels[n]) {
             panel(c, bar, &m);
@@ -2248,16 +2282,19 @@ impl Model {
                 1.0,
             );
         }
-        self.draw_items(c, &l, true);
+        self.draw_items(c, l, true);
     }
 
     /// Menus, popups, forms and the toast: drawn after the sidebar thumbnails so
     /// nothing the view paints later covers them.
     pub fn draw_top(&self, canvas: &mut dyn Canvas) {
+        self.draw_top_at(canvas, &self.layout());
+    }
+
+    fn draw_top_at(&self, canvas: &mut dyn Canvas, l: &Layout) {
         let c = &mut self.appearance.chrome(canvas);
         let m = self.metrics;
         let (w, _) = self.size;
-        let l = self.layout();
 
         // ContentPopup / ColorPopup fade in, drawn as one layer.
         let opacity = self.popup_opacity();
@@ -2339,7 +2376,7 @@ impl Model {
                 && self.scan.is_none()
                 && (item.command != Command::OpenScan || (self.is_live && !self.compare))
                 && (item.command != Command::Light || self.camera_is_seewo)
-                && (item.command != Command::Compare || self.compare || !self.rows().is_empty())
+                && (item.command != Command::Compare || self.compare || self.photo_count() > 0)
                 && (item.command != Command::ExportPhoto || self.selected_photo.is_some());
             if item.group == Group::Right && item.command != Command::TogglePanel {
                 self.horizontal_button(
@@ -2559,20 +2596,14 @@ impl Model {
         c: &mut dyn Canvas,
         id: u64,
         r: Rect,
-        _label: &str,
+        number: usize,
         active: bool,
         enabled: bool,
     ) {
         let sm = self.sidebar_metrics();
         let thumb = self.photo_thumbnail_rect(r);
-        let index = self
-            .rows()
-            .iter()
-            .position(|(photo, _)| *photo == id)
-            .unwrap_or(0)
-            + 1;
         c.text(
-            &index.to_string(),
+            &number.to_string(),
             Rect::new(r.x + 6.0 * sm.scale, thumb.y, sm.index_w, thumb.h),
             sm.font,
             theme::SIDEBAR_TAB,
@@ -3956,6 +3987,33 @@ mod tests {
         let tab = m.layout().side.unwrap().tabs[0].1;
         click(&mut m, (tab.x + 5.0, tab.y + 5.0));
         assert!(photo_row(&m, 40).is_some());
+    }
+
+    #[test]
+    fn sidebar_draws_only_visible_thumbnails_with_their_album_numbers() {
+        let mut m = model();
+        m.photo_rows = (1..=10_000)
+            .map(|number| (number * 2, format!("照片 {number}")))
+            .collect();
+        click_item(&mut m, "panel");
+        let capacity = m.photo_capacity();
+        let first = m.photo_rows.len() - capacity + 1;
+        let mut canvas = crate::canvas::Recorder::default();
+        let mut thumbnails = Vec::new();
+        m.draw_chrome(&mut canvas, |id, _| thumbnails.push(id));
+
+        assert_eq!(
+            thumbnails,
+            (first..=10_000).map(|n| n as u64 * 2).collect::<Vec<_>>()
+        );
+        for number in [first, 10_000] {
+            assert!(
+                canvas
+                    .ops
+                    .iter()
+                    .any(|op| op.starts_with(&format!("text {number} ")))
+            );
+        }
     }
 
     #[test]
