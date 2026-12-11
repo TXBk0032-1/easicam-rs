@@ -401,6 +401,13 @@ pub fn launch(
     launch_on(&pipe_name()?, spawn, timeout, debug)
 }
 
+pub fn launch_from_whiteboard(
+    spawn: impl Fn() -> io::Result<()>,
+    timeout: Duration,
+) -> io::Result<Outcome> {
+    launch_command_on(&pipe_name()?, spawn, timeout, Command::ShowFromWhiteboard)
+}
+
 /// [`launch`] on the pipe `name`.
 pub fn launch_on(
     name: &str,
@@ -413,6 +420,15 @@ pub fn launch_on(
     } else {
         Command::Show
     };
+    launch_command_on(name, spawn, timeout, show)
+}
+
+fn launch_command_on(
+    name: &str,
+    spawn: impl Fn() -> io::Result<()>,
+    timeout: Duration,
+    show: Command,
+) -> io::Result<Outcome> {
     let mut outcome = Outcome::Shown;
     let mut deadline = Instant::now() + START_TIMEOUT;
     let mut suspect: Option<(ServerProcess, Failure, Instant)> = None;

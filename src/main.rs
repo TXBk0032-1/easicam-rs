@@ -187,6 +187,10 @@ mod win {
                     || args.next().as_deref() == Some("--debug");
                 watchdog::launch(spawn_resident, PING_TIMEOUT, debug).map(|o| format!("{o:?}"))
             }
+            Some("show-from-whiteboard") => {
+                watchdog::launch_from_whiteboard(spawn_resident, PING_TIMEOUT)
+                    .map(|o| format!("{o:?}"))
+            }
             Some("status") => watchdog::probe(PING_TIMEOUT).map(|p| match p {
                 Probe::Alive(_) => "alive".to_string(),
                 Probe::Starting(_) => "starting".to_string(),
@@ -207,7 +211,7 @@ mod win {
             }),
             _ => {
                 eprintln!(
-                    "usage: easicam [show] [--debug] | easicam <resident|status|release|quit>"
+                    "usage: easicam [show] [--debug] | easicam <show-from-whiteboard|resident|status|release|quit>"
                 );
                 return ExitCode::from(2);
             }

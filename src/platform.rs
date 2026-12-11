@@ -15,7 +15,6 @@ use crate::mf::{self, Camera, MfThread, Read};
 use crate::pool::FramePool;
 use crate::resident::{Heartbeat, Msg, Platform};
 use crate::state::{Effect, Event};
-use crate::view::WM_APP_RAISE;
 use crate::view::{LiveFrame, OpenCamera, Shared, View, WM_APP_DEVICE, WM_APP_FRAME, WM_APP_HIDE};
 use crate::view::{SignalSource, WM_APP_KEYS};
 use std::collections::HashMap;
@@ -81,6 +80,7 @@ pub enum DeviceCommand {
 pub struct LivePlatform {
     capture: Sender<Cmd>,
     window_session: usize,
+    from_whiteboard: bool,
     thread: Option<JoinHandle<()>>,
     capture_done: Receiver<()>,
     control_forwarder: Option<JoinHandle<()>>,
@@ -181,6 +181,7 @@ impl LivePlatform {
         Ok(Self {
             capture,
             window_session: 0,
+            from_whiteboard: false,
             thread: Some(thread),
             capture_done,
             control_forwarder: Some(control_forwarder),
@@ -195,11 +196,15 @@ impl LivePlatform {
 
 impl Platform for LivePlatform {
     fn raise_window(&mut self) {
-        self.view.handle().post(WM_APP_RAISE);
+        self.view.handle().post_show(None, self.from_whiteboard);
     }
 
     fn set_perf_logging(&mut self, enabled: bool) {
         self.shared.perf_logging.store(enabled, Ordering::Relaxed);
+    }
+
+    fn set_whiteboard_launch(&mut self, from_whiteboard: bool) {
+        self.from_whiteboard = from_whiteboard;
     }
 
     fn after_release(&mut self, reply: Sender<Command>) {
@@ -225,7 +230,10 @@ impl Platform for LivePlatform {
             Effect::ShowWindow => {
                 self.window_session = self.window_session.wrapping_add(1);
                 let _ = self.capture.send(Cmd::BeginSession(self.window_session));
-                return self.view.handle().post_show(self.window_session);
+                return self
+                    .view
+                    .handle()
+                    .post_show(Some(self.window_session), self.from_whiteboard);
             }
             Effect::HideWindow => {
                 let _ = self.capture.send(Cmd::EndSession);

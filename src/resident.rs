@@ -22,6 +22,7 @@ pub trait Platform {
     /// 恢复已有窗口，保留当前拍摄和批注会话。
     fn raise_window(&mut self) {}
     fn set_perf_logging(&mut self, _enabled: bool) {}
+    fn set_whiteboard_launch(&mut self, _from_whiteboard: bool) {}
     /// Answer `reply` with [`Command::Pong`] once the camera release queued
     /// before has finished. It must not wait for that here: the loop keeps
     /// answering pings meanwhile, or the launcher takes the resident process
@@ -145,9 +146,11 @@ impl<P: Platform> Resident<P> {
                         }
                     }
                     Command::Pong | Command::Starting | Command::Stopping => {}
-                    Command::Show | Command::ShowDebug => {
+                    Command::Show | Command::ShowDebug | Command::ShowFromWhiteboard => {
                         self.platform
                             .set_perf_logging(req.cmd == Command::ShowDebug);
+                        self.platform
+                            .set_whiteboard_launch(req.cmd == Command::ShowFromWhiteboard);
                         if self.machine.window {
                             self.platform.raise_window();
                         }
@@ -169,6 +172,7 @@ impl<P: Platform> Resident<P> {
     fn apply(&mut self, event: Event) {
         if matches!(event, Event::Hide | Event::Release) {
             self.platform.set_perf_logging(false);
+            self.platform.set_whiteboard_launch(false);
         }
         for effect in self.machine.handle(event) {
             match effect {

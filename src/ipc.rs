@@ -26,6 +26,8 @@ pub enum Command {
     Show,
     /// 显示窗口并开启本次直播的性能统计。
     ShowDebug,
+    /// 以白板调用场景显示窗口。
+    ShowFromWhiteboard,
     /// Close the window and return to the resident state.
     Hide,
     /// Release the camera so the old application can use it (Q1).
@@ -53,6 +55,7 @@ impl Command {
             Command::ShowDebug => 7,
             Command::Starting => 8,
             Command::Stopping => 9,
+            Command::ShowFromWhiteboard => 10,
         }
     }
 
@@ -67,6 +70,7 @@ impl Command {
             7 => Command::ShowDebug,
             8 => Command::Starting,
             9 => Command::Stopping,
+            10 => Command::ShowFromWhiteboard,
             _ => return None,
         })
     }
@@ -164,9 +168,10 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    const ALL: [Command; 9] = [
+    const ALL: [Command; 10] = [
         Command::Show,
         Command::ShowDebug,
+        Command::ShowFromWhiteboard,
         Command::Hide,
         Command::Release,
         Command::Ping,

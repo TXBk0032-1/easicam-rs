@@ -404,6 +404,7 @@ pub struct Model {
     pub selected_photo: Option<u64>,
     pub compare: bool,
     pub is_live: bool,
+    pub from_whiteboard: bool,
     pub fullscreen: bool,
     pub add_enabled: bool,
     pub can_add_live: bool,
@@ -528,6 +529,7 @@ impl Model {
             queued: None,
             toast_fresh: false,
             is_live: true,
+            from_whiteboard: false,
             fullscreen: false,
             add_enabled: true,
             toast: None,
@@ -762,7 +764,7 @@ impl Model {
     /// selected thumbnail itself says 再次点击，返回直播).
     fn photo_context_commands(&self) -> Vec<Command> {
         let mut commands = Vec::new();
-        if self.is_live || self.selected_photo.is_some() {
+        if self.from_whiteboard && (self.is_live || self.selected_photo.is_some()) {
             commands.push(Command::SendToWhiteboard);
         }
         if let Some(id) = self.selected_photo {
@@ -3427,9 +3429,14 @@ mod tests {
     }
 
     #[test]
-    fn live_preview_offers_whiteboard_capture() {
+    fn whiteboard_launch_controls_the_send_button() {
         let mut m = model();
         click_item(&mut m, "panel");
+        assert!(
+            !m.photo_context_commands()
+                .contains(&Command::SendToWhiteboard)
+        );
+        m.from_whiteboard = true;
         let (_, send) = m
             .layout()
             .side
@@ -3441,6 +3448,11 @@ mod tests {
         assert_eq!(
             click(&mut m, (send.x + send.w * 0.5, send.y + send.h * 0.5)),
             Some(Command::SendToWhiteboard)
+        );
+        m.from_whiteboard = false;
+        assert!(
+            !m.photo_context_commands()
+                .contains(&Command::SendToWhiteboard)
         );
     }
 
@@ -3463,8 +3475,13 @@ mod tests {
             Some(Command::Photo(42))
         );
         let commands: Vec<_> = m.layout().side.unwrap().rows.iter().map(|r| r.0).collect();
-        assert!(commands.contains(&Hit::Popup(Command::SendToWhiteboard)));
+        assert!(!commands.contains(&Hit::Popup(Command::SendToWhiteboard)));
         assert!(commands.contains(&Hit::Popup(Command::DeletePhoto(42))));
+        m.from_whiteboard = true;
+        assert!(
+            m.photo_context_commands()
+                .contains(&Command::SendToWhiteboard)
+        );
     }
 
     struct Timer;

@@ -185,13 +185,14 @@ pub struct Shared {
 #[derive(Clone, Copy)]
 pub struct ViewHandle(isize);
 impl ViewHandle {
-    pub(crate) fn post_show(&self, session: usize) {
+    pub(crate) fn post_show(&self, session: Option<usize>, from_whiteboard: bool) {
+        let (message, session) = session.map_or((WM_APP_RAISE, 0), |id| (WM_APP_SHOW, id));
         unsafe {
             let _ = PostMessageW(
                 Some(HWND(self.0 as *mut _)),
-                WM_APP_SHOW,
+                message,
                 WPARAM(session),
-                LPARAM(0),
+                LPARAM(isize::from(from_whiteboard)),
             );
         }
     }
@@ -1271,9 +1272,18 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 cover_monitor(hwnd);
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
-                if msg == WM_APP_SHOW {
-                    with_ui(|ui| ui.show(hwnd, wp.0));
-                }
+                with_ui(|ui| {
+                    let from_whiteboard = lp.0 != 0;
+                    let changed = ui.model.from_whiteboard != from_whiteboard;
+                    ui.model.from_whiteboard = from_whiteboard;
+                    if msg == WM_APP_SHOW {
+                        ui.show(hwnd, wp.0);
+                    } else if changed {
+                        ui.model.clamp_sidebar_scroll();
+                        ui.ensure_images();
+                        ui.invalidate(hwnd);
+                    }
+                });
                 LRESULT(0)
             }
             WM_APP_HIDE => {
@@ -2662,6 +2672,9 @@ impl Ui {
                 self.save_setting(hwnd, SettingChange::Appearance(appearance));
             }
             SendToWhiteboard => {
+                if !self.model.from_whiteboard {
+                    return;
+                }
                 if self.whiteboard_busy {
                     self.toast(hwnd, "正在发送到希沃白板");
                 } else if let Some(id) = self.model.selected_photo {
