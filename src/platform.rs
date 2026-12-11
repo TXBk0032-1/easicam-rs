@@ -712,9 +712,18 @@ impl Capture {
         if self.shared.frame.lock().unwrap().replace(frame).is_some() {
             // The window had not taken the last frame yet.
             self.perf.count("replaced before shown");
+        } else if !self.view.post_message(WM_APP_FRAME) {
+            // 邮箱从空变为有帧时才唤醒窗口，卡顿时不会积压一串旧通知。
+            // 投递失败时腾空邮箱，下一帧仍会尝试唤醒。
+            self.shared.frame.lock().unwrap().take();
         }
-        self.view.post(WM_APP_FRAME);
-        self.perf.tick();
+        if let Some(line) = self.perf.take_report() {
+            let frames = pool.allocated();
+            crate::diagnostic!(
+                "{line}; frame pool {frames}/{POOL_FRAMES} buffers {} bytes",
+                frames * cam.frame_len()
+            );
+        }
         Read::Frame
     }
 

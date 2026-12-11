@@ -125,6 +125,8 @@ struct Contact {
     independent_eraser: bool,
     at: Instant,
     tip: Predictor,
+    /// 电磁笔最近的滤波值和有效采样时间。缺失样本不参与滤波。
+    pressure: Option<(f32, f64)>,
     /// When its last sample came, to predict only while it moves.
     arrived: Instant,
 }
@@ -142,6 +144,24 @@ pub struct Touches {
 
 fn dist(a: Point, b: Point) -> f32 {
     (a.x - b.x).hypot(a.y - b.y)
+}
+
+fn pen_pressure(state: &mut Option<(f32, f64)>, sample: Sample) -> Option<f32> {
+    if let Some(raw) = sample.pressure.filter(|p| p.is_finite() && *p > 0.0) {
+        let raw = raw.min(1.0);
+        let filtered = match *state {
+            Some((last, at)) if sample.time > at => {
+                // 按采样间隔做单极平滑，避免合并消息时用窗口到达间隔。
+                let dt = (sample.time - at) as f32;
+                let weight = -(-dt / 6.0).exp_m1();
+                last + weight * (raw - last)
+            }
+            _ => raw,
+        };
+        *state = Some((filtered, sample.time));
+    }
+    // 轻触有更多细线空间，保留中压和满压的既有笔宽。
+    state.map(|(p, _)| 0.5 * p + 0.5 * p * p * (3.0 - 2.0 * p))
 }
 
 /// `p` in the image of `region` as `t` shows it, and window pixels per image
@@ -392,6 +412,7 @@ impl Touches {
                 independent_eraser,
                 at: now,
                 tip: Predictor::default(),
+                pressure: None,
                 arrived: now,
             },
         );
@@ -450,10 +471,15 @@ impl Touches {
         match c.role {
             Role::Ink => {
                 let (q, scale) = to_image(&i.transform, &c.region, s.point);
-                if from.is_some() {
-                    i.pen_append(id, q, s.pressure);
+                let pressure = if c.device == Device::Pen {
+                    pen_pressure(&mut c.pressure, s)
                 } else {
-                    i.pen_begin(id, q, settings.color, settings.width / scale, s.pressure);
+                    None
+                };
+                if from.is_some() {
+                    i.pen_append(id, q, pressure);
+                } else {
+                    i.pen_begin(id, q, settings.color, settings.width / scale, pressure);
                     c.tip.reset();
                 }
                 c.tip.push(s.time, s.point.x, s.point.y);
@@ -493,14 +519,13 @@ impl Touches {
         session: &mut Session,
         settings: &Settings,
         id: u32,
-        mut sample: Sample,
+        sample: Sample,
     ) {
         self.retool(session, settings);
         if let Some(c) = self.contacts.get_mut(&id)
             && c.role != Role::Resting
             && dist(c.last.point, sample.point) > INK_TOLERANCE
         {
-            sample.pressure = sample.pressure.filter(|&p| p > 0.0);
             let from = std::mem::replace(&mut c.last, sample).point;
             self.act(session, settings, id, Some(from));
         }
@@ -660,12 +685,41 @@ mod tests {
         t.down(&mut s, &PEN, r, 1, Device::Pen, down);
         t.finish(&mut s, &PEN, 1, up);
         assert_eq!(s.current().strokes[0].points, [down.point, up.point]);
-        assert_eq!(s.current().strokes[0].pressure, [0.7, 0.7]);
+        let pressure = s.current().strokes[0].pressure[0];
+        assert!(pressure > 0.7);
+        assert_eq!(pressure, s.current().strokes[0].pressure[1]);
 
         t.down(&mut s, &PEN, r, 2, Device::Pen, down);
         t.finish(&mut s, &PEN, 2, down);
         assert_eq!(s.current().strokes[1].points, [down.point]);
-        assert_eq!(s.current().strokes[1].pressure, [0.7]);
+        assert_eq!(s.current().strokes[1].pressure, [pressure]);
+    }
+
+    #[test]
+    fn pressure_ignores_dropouts_and_catches_up_without_delaying_points() {
+        let (mut s, r) = board();
+        let mut t = Touches::default();
+        let sample = |time: f64, pressure| Sample {
+            pressure,
+            ..at(100.0 + time as f32, 100.0, time)
+        };
+        t.down(&mut s, &PEN, r, 1, Device::Pen, sample(0.0, Some(0.0)));
+        t.moved(&mut s, &PEN, 1, sample(8.0, Some(0.25)));
+        t.moved(&mut s, &PEN, 1, sample(16.0, Some(0.0)));
+        t.moved(&mut s, &PEN, 1, sample(24.0, None));
+        t.moved(&mut s, &PEN, 1, sample(32.0, Some(0.75)));
+        t.moved(&mut s, &PEN, 1, sample(36.0, Some(0.5)));
+        t.finish(&mut s, &PEN, 1, sample(44.0, Some(0.0)));
+        let stroke = &s.current().strokes[0];
+        let p = &stroke.pressure;
+        assert_eq!(stroke.points.len(), 7);
+        assert_eq!(&p[..4], &[p[0]; 4]);
+        assert!(p[0] < 0.25 && p[4] > 0.70 && p[5] < p[4] && p[5] > 0.5);
+        assert_eq!(p[5], p[6]);
+
+        t.down(&mut s, &PEN, r, 2, Device::Pen, sample(50.0, Some(0.0)));
+        t.finish(&mut s, &PEN, 2, sample(60.0, None));
+        assert!(s.current().strokes[1].pressure.is_empty());
     }
 
     #[test]
@@ -1158,7 +1212,7 @@ mod tests {
         t.up(&mut s, 2, false);
         let strokes = &s.current().strokes;
         assert_eq!(strokes.len(), 1);
-        assert_eq!(strokes[0].pressure, [0.3, 0.8]);
+        assert!(strokes[0].pressure[0] < 0.3 && strokes[0].pressure[1] > 0.8);
         let mut flipped = at(250.0, 100.0, 50.0);
         flipped.eraser = true;
         t.down(&mut s, &PEN, r, 3, Device::Pen, flipped);

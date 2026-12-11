@@ -8,6 +8,8 @@ pub struct FramePool {
     recycler: Sender<Vec<u8>>,
     buf_size: usize,
     unallocated: usize,
+    #[cfg(windows)]
+    capacity: usize,
 }
 
 impl FramePool {
@@ -18,6 +20,8 @@ impl FramePool {
             recycler,
             buf_size,
             unallocated: capacity,
+            #[cfg(windows)]
+            capacity,
         }
     }
 
@@ -35,6 +39,11 @@ impl FramePool {
 
     pub fn recycler(&self) -> Sender<Vec<u8>> {
         self.recycler.clone()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn allocated(&self) -> usize {
+        self.capacity - self.unallocated
     }
 }
 

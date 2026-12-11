@@ -2,6 +2,7 @@
 use crate::canvas::{Align, Canvas, Color, Rect};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use windows::Win32::Foundation::{COLORREF, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::{Common::*, *};
 use windows::Win32::Graphics::DirectWrite::*;
@@ -19,12 +20,13 @@ pub fn rect(r: Rect) -> D2D_RECT_F {
 }
 
 pub type TextFormats = HashMap<(u32, Align), IDWriteTextFormat>;
+pub(crate) type Brushes = Rc<RefCell<HashMap<u32, ID2D1SolidColorBrush>>>;
 
 pub struct D2dCanvas<'a> {
     pub ctx: &'a ID2D1DeviceContext,
     pub write: &'a IDWriteFactory,
     pub formats: &'a mut TextFormats,
-    pub(crate) brushes: RefCell<HashMap<u32, ID2D1SolidColorBrush>>,
+    pub(crate) brushes: Brushes,
 }
 
 impl D2dCanvas<'_> {
@@ -45,7 +47,11 @@ impl D2dCanvas<'_> {
                     None,
                 )
                 .ok()?;
-            self.brushes.borrow_mut().insert(c.0, brush.clone());
+            let mut brushes = self.brushes.borrow_mut();
+            if brushes.len() >= 64 {
+                brushes.clear();
+            }
+            brushes.insert(c.0, brush.clone());
             Some(brush)
         }
     }
@@ -194,6 +200,9 @@ impl Canvas for D2dCanvas<'_> {
     fn text_in(&mut self, s: &str, r: Rect, size: f32, c: Color, align: Align) {
         let key = ((size * 10.0).round() as u32, align);
         if !self.formats.contains_key(&key) {
+            if self.formats.len() >= 128 {
+                self.formats.clear();
+            }
             unsafe {
                 if let Ok(f) = self.write.CreateTextFormat(
                     w!("Microsoft YaHei UI"),

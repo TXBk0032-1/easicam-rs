@@ -25,7 +25,7 @@ use crate::session::{
 };
 use crate::state::Event;
 use crate::storage::{Pixels, Recovery, SavedPhoto, Store};
-use crate::touch::{Device, Region, Sample, Tool, Touches};
+use crate::touch::{Device, Region, Role, Sample, Tool, Touches};
 use crate::ui::{Command, InfoDialog, Mode, Model};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -196,9 +196,10 @@ impl ViewHandle {
         }
     }
     pub fn post(&self, msg: u32) {
-        unsafe {
-            let _ = PostMessageW(Some(HWND(self.0 as *mut _)), msg, WPARAM(0), LPARAM(0));
-        }
+        let _ = self.post_message(msg);
+    }
+    pub(crate) fn post_message(&self, msg: u32) -> bool {
+        unsafe { PostMessageW(Some(HWND(self.0 as *mut _)), msg, WPARAM(0), LPARAM(0)).is_ok() }
     }
     /// The window's handle, for calls from other threads.
     pub fn raw(&self) -> isize {
@@ -249,6 +250,8 @@ enum Job {
     Export(u64, PathBuf, PathBuf),
     Send(u64, Vec<PathBuf>),
     CheckWhiteboard(u64),
+    SaveUploadCache(CachedUpload),
+    LogPerformance(String),
     MaintainRegistry,
     Quit,
 }
@@ -283,12 +286,13 @@ enum WorkClass {
     User,
     Load,
     Scan,
+    Diagnostics,
 }
 impl WorkClass {
     fn limit(self) -> usize {
         match self {
             Self::User => 3,
-            Self::Load | Self::Scan => 1,
+            Self::Load | Self::Scan | Self::Diagnostics => 1,
         }
     }
 }
@@ -297,7 +301,8 @@ impl Job {
         match self {
             Self::Load(..) | Self::Thumbnail(..) => Some(WorkClass::Load),
             Self::Save(_, PhotoOrigin::Scan(_), ..) => Some(WorkClass::Scan),
-            Self::MaintainRegistry | Self::Quit => None,
+            Self::LogPerformance(_) => Some(WorkClass::Diagnostics),
+            Self::SaveUploadCache(_) | Self::MaintainRegistry | Self::Quit => None,
             _ => Some(WorkClass::User),
         }
     }
@@ -439,7 +444,7 @@ fn import_video(
 struct Worker {
     tx: Sender<Job>,
     rx: std::sync::mpsc::Receiver<WorkResult>,
-    pending: Arc<[AtomicUsize; 3]>,
+    pending: Arc<[AtomicUsize; 4]>,
     closing: Arc<AtomicBool>,
     recovery_tx: Sender<RecoveryJob>,
     /// 上一次快照写入耗时（微秒）。
@@ -452,7 +457,7 @@ impl Worker {
         let (tx, rx) = channel::<Job>();
         let (recovery_tx, recovery_rx) = channel();
         let (out, results) = channel();
-        let pending = Arc::<[AtomicUsize; 3]>::default();
+        let pending = Arc::<[AtomicUsize; 4]>::default();
         let p = pending.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let closing = stop.clone();
@@ -620,6 +625,14 @@ impl Worker {
                         }
                         None
                     }
+                    Job::SaveUploadCache(cache) => {
+                        store.save_cached_upload(&cache);
+                        None
+                    }
+                    Job::LogPerformance(line) => {
+                        crate::diagnostic!("{line}");
+                        None
+                    }
                     Job::Quit => break,
                 };
                 if let Some(class) = class
@@ -754,8 +767,11 @@ struct Ui {
     frame_cost: Duration,
     /// A camera frame arrived since the last render and must be uploaded.
     upload: bool,
+    minimized: bool,
     /// When the frame waiting for upload arrived.
     frame_at: Option<Instant>,
+    /// 上次成功提交画面后，最早尚未呈现的笔迹输入时间（QPC 毫秒）。
+    ink_at: Option<f64>,
     /// How long the live picture takes from arrival to the screen.
     perf: crate::perf::Meter,
     snapshot: SnapshotState,
@@ -919,7 +935,9 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
             guessing: false,
             frame_cost: FRAME_COST,
             upload: false,
+            minimized: false,
             frame_at: None,
+            ink_at: None,
             perf: crate::perf::Meter::new("window"),
             snapshot: SnapshotState::new(),
             countdown: None,
@@ -1267,7 +1285,9 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 LRESULT(0)
             }
             WM_SIZE => {
-                if wp.0 as u32 != SIZE_MINIMIZED {
+                if wp.0 as u32 == SIZE_MINIMIZED {
+                    with_ui(|ui| ui.minimize());
+                } else {
                     with_ui(|ui| ui.resize(hwnd));
                 }
                 LRESULT(0)
@@ -1363,13 +1383,22 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 {
                     let canceled = flags.0 & POINTER_FLAG_CANCELED.0 != 0;
                     let last = *samples.last().expect("at least the current sample");
-                    with_ui(|ui| match msg {
-                        WM_POINTERDOWN => ui.pointer_down(hwnd, id, device, last),
-                        WM_POINTERUP => ui.pointer_up(hwnd, id, last, canceled),
-                        // A contact the digitizer gives up on may say so on
-                        // an update rather than on lifting.
-                        _ if canceled => ui.pointer_up(hwnd, id, last, true),
-                        _ => ui.pointer_moves(hwnd, id, &samples),
+                    with_ui(|ui| {
+                        let was_ink = ui.touches.role(id) == Some(Role::Ink);
+                        match msg {
+                            WM_POINTERDOWN => ui.pointer_down(hwnd, id, device, last),
+                            WM_POINTERUP => ui.pointer_up(hwnd, id, last, canceled),
+                            // A contact the digitizer gives up on may say so on
+                            // an update rather than on lifting.
+                            _ if canceled => ui.pointer_up(hwnd, id, last, true),
+                            _ => ui.pointer_moves(hwnd, id, &samples),
+                        }
+                        let ink = ui.touches.role(id) == Some(Role::Ink)
+                            || (msg == WM_POINTERUP && was_ink);
+                        if ink && !canceled && ui.shared.perf_logging.load(Ordering::Relaxed) {
+                            let time = samples[0].time;
+                            ui.ink_at = Some(ui.ink_at.map_or(time, |at| at.min(time)));
+                        }
                     });
                 }
                 LRESULT(0)
@@ -1551,6 +1580,7 @@ impl Ui {
         }
         self.camera_session = camera_session;
         self.visible = true;
+        self.minimized = false;
         self.renderer = Renderer::create(hwnd, &self.store);
         crate::diagnostic!("renderer: {}", self.renderer.name());
         if let Some(saved) = self.initial_recovery.take() {
@@ -1632,8 +1662,10 @@ impl Ui {
     fn hidden(&mut self, hwnd: HWND) {
         self.exit_scan(hwnd);
         self.visible = false;
+        self.minimized = false;
         self.perf.set_enabled(false);
         self.frame_at = None;
+        self.ink_at = None;
         // A held picture never outlives the window (it would look like a hang).
         self.frozen = false;
         self.touches = Touches::default();
@@ -1992,6 +2024,17 @@ impl Ui {
             return;
         }
         self.current = Some(frame);
+        self.model.has_frame = true;
+        if self.minimized {
+            return;
+        }
+        // 相机继续保留最新一帧供拍照，但照片页不需要随相机重绘。
+        if self.countdown.is_none() && !shows_live(&self.session) {
+            if resolution_changed {
+                self.invalidate(hwnd);
+            }
+            return;
+        }
         if self.scan.as_ref().is_some_and(|s| s.shown.is_some()) {
             // 定格时仍保留最新直播帧，恢复直播时再上传。
             return;
@@ -2005,7 +2048,6 @@ impl Ui {
         if !self.upload || self.frame_at.is_none() {
             self.frame_at = self.perf.start_timing();
         }
-        self.model.has_frame = true;
         // Rendered with the next WM_PAINT, after pending input, so a busy camera
         // never holds the pen's points back behind a frame of its own.
         self.upload = true;
@@ -2136,9 +2178,12 @@ impl Ui {
         }
     }
     fn ensure_images(&mut self) {
+        if self.minimized {
+            return;
+        }
         let mut ids = vec![];
         if self.session.comparison_active {
-            for c in self.session.cells() {
+            for c in visible_cells(&self.session) {
                 if let Source::Photo(id) = c.instance.source {
                     ids.push(id);
                 }
@@ -2192,11 +2237,20 @@ impl Ui {
         if !self.visible {
             return;
         }
+        // ShowWindow 也会重入窗口过程，借用 Ui 时可能错过同步的 WM_SIZE。
+        let iconic = unsafe { IsIconic(hwnd) }.as_bool();
+        if iconic != self.minimized {
+            if iconic {
+                self.minimize();
+            } else {
+                self.resize(hwnd);
+            }
+        }
         if let Renderer::Gdi {
             retry_at: Some(retry_at),
         } = self.renderer
             && Instant::now() >= retry_at
-            && !unsafe { IsIconic(hwnd) }.as_bool()
+            && !iconic
         {
             let (w, h) = client_size(hwnd);
             if w != 0 && h != 0 {
@@ -2956,6 +3010,15 @@ impl Ui {
             }
         }
     }
+    fn minimize(&mut self) {
+        self.minimized = true;
+        self.renderer = Renderer::Gdi { retry_at: None };
+        self.upload = false;
+        self.frame_at = None;
+        self.ink_at = None;
+        self.perf.set_enabled(false);
+    }
+
     fn resize(&mut self, hwnd: HWND) {
         let (w, h) = client_size(hwnd);
         self.model.metrics =
@@ -2964,16 +3027,18 @@ impl Ui {
         self.sync_touch_regions();
         (self.screen_width, self.palm) = screen_px(hwnd);
         self.refresh_hz = refresh_hz(hwnd);
-        self.ensure_images();
-        if let Renderer::D2d(r) = &mut self.renderer
+        if w != 0 && h != 0 && std::mem::take(&mut self.minimized) && self.visible {
+            self.renderer = Renderer::create(hwnd, &self.store);
+            crate::diagnostic!("renderer restored: {}", self.renderer.name());
+        } else if let Renderer::D2d(r) = &mut self.renderer
             && w != 0
             && h != 0
             && let Err(e) = unsafe { r.resize() }
         {
             crate::diagnostic!("render resize failed: {e}");
             self.renderer = Renderer::retrying();
-            self.ensure_images();
         }
+        self.ensure_images();
         self.invalidate(hwnd);
     }
     fn present(&mut self, upload: bool) {
@@ -2999,16 +3064,14 @@ impl Ui {
             .as_ref()
             .and_then(|s| s.shown.as_ref())
             .or(self.current.as_deref());
+        let live = live.filter(|_| self.countdown.is_some() || shows_live(&self.session));
         let Renderer::D2d(r) = &mut self.renderer else {
             return;
         };
         self.perf
             .set_enabled(self.shared.perf_logging.load(Ordering::Relaxed));
-        let started = if upload && live.is_some() {
-            self.perf.start_timing()
-        } else {
-            None
-        };
+        let started = self.perf.start_timing();
+        let measure_upload = started.is_some() && upload && live.is_some();
         if let Err(e) = unsafe {
             r.scene(
                 Shown {
@@ -3028,34 +3091,53 @@ impl Ui {
                     erasers: &erasers,
                 },
                 upload,
-                started.is_some(),
+                measure_upload,
             )
         } {
             crate::diagnostic!("render failed: {e}");
+            self.ink_at = None;
             self.renderer = Renderer::retrying();
             self.ensure_images();
         } else {
+            let paint = started.map(|started| (started, Instant::now()));
+            let ink_time = self
+                .ink_at
+                .take()
+                .and_then(|at| Duration::try_from_secs_f64((qpc_ms() - at) / 1000.0).ok());
+            if let Some(cache) = r.pending_upload_cache.take() {
+                self.worker.submit(Job::SaveUploadCache(cache));
+            }
             self.guessing = !tips.is_empty();
             self.fresh.clear();
-            let uploaded_static: BTreeSet<_> = self
-                .photos
-                .iter()
-                .filter(|photo| {
-                    !photo.is_video()
-                        && r.photos
-                            .get(&photo.id)
-                            .is_some_and(|(bitmap, _, _)| bitmap.is_some())
-                })
-                .map(|photo| photo.id)
-                .collect();
-            self.images.retain(|id, _| !uploaded_static.contains(id));
-            if let Some(started) = started {
-                self.perf.add("upload", r.upload_time);
-                self.perf.add("draw with the new frame", started.elapsed());
-                if let Some(frame_at) = self.frame_at {
-                    self.perf.add("arrival to drawn", frame_at.elapsed());
+            self.images.retain(|id, _| {
+                !r.photos
+                    .get(id)
+                    .is_some_and(|(bitmap, _, _)| bitmap.is_some())
+                    || self
+                        .photos
+                        .iter()
+                        .any(|photo| photo.id == *id && photo.is_video())
+            });
+            if let Some((started, presented)) = paint {
+                let took = presented.duration_since(started);
+                self.perf.add("paint to present", took);
+                if measure_upload {
+                    self.perf.add("upload", r.upload_time);
+                    self.perf.add("draw with the new frame", took);
+                    if let Some(frame_at) = self.frame_at {
+                        self.perf
+                            .add("arrival to drawn", presented.duration_since(frame_at));
+                    }
                 }
-                self.perf.tick();
+                if let Some(took) = ink_time {
+                    self.perf.add("ink sample to present", took);
+                }
+                if let Some(line) = self.perf.take_report() {
+                    self.worker.submit(Job::LogPerformance(format!(
+                        "{line}; {}",
+                        r.bitmap_payload()
+                    )));
+                }
             }
         }
         if upload {
@@ -3070,7 +3152,13 @@ impl Ui {
         let (true, Renderer::D2d(r)) = (self.visible, &mut self.renderer) else {
             return None;
         };
+        self.perf
+            .set_enabled(self.shared.perf_logging.load(Ordering::Relaxed));
+        let waiting = self.perf.start_timing();
         r.wait_ready();
+        if let Some(waiting) = waiting {
+            self.perf.add("swap-chain wait", waiting.elapsed());
+        }
         let next = next_refresh(self.refresh_hz)?;
         let lead = self.frame_cost + FRAME_MARGIN;
         let mut wait = next.until;
@@ -3098,6 +3186,7 @@ impl Ui {
         // GDI draws the pictures straight from their pixels.
         self.sync_touch_regions();
         self.frame_at = None;
+        self.ink_at = None;
         self.fresh.clear();
         let (w, h) = client_size(hwnd);
         unsafe {
@@ -3264,6 +3353,7 @@ struct D2d {
     max_bitmap_size: u32,
     write: IDWriteFactory,
     formats: TextFormats,
+    brushes: crate::render_canvas::Brushes,
     /// Signalled when the swap chain can take a frame without queueing it behind
     /// others; waiting on it keeps ink one frame behind the pointer at most.
     waitable: Option<HANDLE>,
@@ -3280,7 +3370,8 @@ struct D2d {
     /// Which of the two `self.bitmap` is, if any.
     shown_way: Option<Upload>,
     upload_choice: UploadChoice,
-    upload_cache: Option<(Store, AdapterId)>,
+    upload_adapter: Option<AdapterId>,
+    pending_upload_cache: Option<CachedUpload>,
 }
 impl Drop for D2d {
     fn drop(&mut self) {
@@ -3296,6 +3387,36 @@ const BGRA_IGNORE: D2D1_PIXEL_FORMAT = D2D1_PIXEL_FORMAT {
     alphaMode: D2D1_ALPHA_MODE_IGNORE,
 };
 impl D2d {
+    /// 只统计程序持有的 BGRA 像素字节，不包含对齐、驱动驻留和系统合成。
+    fn bitmap_payload(&self) -> String {
+        let bytes = |bitmap: &ID2D1Bitmap1| {
+            let size = unsafe { bitmap.GetPixelSize() };
+            u64::from(size.width) * u64::from(size.height) * 4
+        };
+        let assets = |items: &HashMap<u64, AssetBitmap>| {
+            items
+                .values()
+                .filter_map(|(bitmap, _, _)| bitmap.as_ref())
+                .map(bytes)
+                .sum::<u64>()
+        };
+        let swap = self.target.as_ref().map_or(0, bytes) * 2;
+        let live = self
+            .live
+            .as_ref()
+            .map_or(0, |texture| bytes(&texture.bitmap))
+            + self
+                .copied
+                .as_ref()
+                .map_or(0, |(bitmap, _, _)| bytes(bitmap));
+        let photos = assets(&self.photos);
+        let thumbnails = assets(&self.thumbnails);
+        let ink: u64 = self.ink.0.values().map(|layer| bytes(&layer.bitmap)).sum();
+        format!(
+            "bitmap payload bytes swap={swap} live={live} photos={photos} thumbnails={thumbnails} ink={ink}"
+        )
+    }
+
     unsafe fn new(
         hwnd: HWND,
         driver: D3D_DRIVER_TYPE,
@@ -3325,19 +3446,16 @@ impl D2d {
             let adapter = dxgi.GetAdapter()?;
             let dxgi_factory: IDXGIFactory2 = adapter.GetParent()?;
             let forced = UploadChoice::forced();
-            let upload_cache = if forced.is_none() && driver == D3D_DRIVER_TYPE_HARDWARE {
-                adapter.GetDesc().ok().map(|desc| {
-                    (
-                        store.clone(),
-                        [desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision],
-                    )
-                })
+            let upload_adapter = if forced.is_none() && driver == D3D_DRIVER_TYPE_HARDWARE {
+                adapter
+                    .GetDesc()
+                    .ok()
+                    .map(|desc| [desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision])
             } else {
                 None
             };
-            let cached = upload_cache
-                .as_ref()
-                .and_then(|(store, id)| store.cached_upload()?.matches(*id, SystemTime::now()));
+            let cached =
+                upload_adapter.and_then(|id| store.cached_upload()?.matches(id, SystemTime::now()));
             let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC {
@@ -3400,6 +3518,7 @@ impl D2d {
                 max_bitmap_size,
                 write,
                 formats: HashMap::new(),
+                brushes: Default::default(),
                 waitable,
                 swap_flags: desc.Flags,
                 ready: false,
@@ -3410,7 +3529,8 @@ impl D2d {
                 copied: None,
                 shown_way: None,
                 upload_choice: UploadChoice::new(forced.or(cached)),
-                upload_cache,
+                upload_adapter,
+                pending_upload_cache: None,
             };
             r.bind_target()?;
             Ok(r)
@@ -3605,12 +3725,9 @@ impl D2d {
                     Upload::Texture => self.copied = None,
                     Upload::Copy => self.live = None,
                 }
-                if save_choice && let Some((store, adapter)) = &self.upload_cache {
-                    store.save_cached_upload(&CachedUpload::new(
-                        *adapter,
-                        chosen,
-                        SystemTime::now(),
-                    ));
+                if save_choice && let Some(adapter) = self.upload_adapter {
+                    self.pending_upload_cache =
+                        Some(CachedUpload::new(adapter, chosen, SystemTime::now()));
                 }
             }
             return Ok(());
@@ -3644,7 +3761,11 @@ impl D2d {
             if let Some(uploading) = uploading {
                 self.upload_time = uploading.elapsed();
             }
-            for (id, f) in images {
+            let vr = model.video_rect();
+            let cells = regions(session, vr);
+            let on_screen = |id| cells.iter().any(|(i, _)| i.source == Source::Photo(id));
+            self.photos.retain(|id, _| on_screen(*id));
+            for (id, f) in images.iter().filter(|(id, _)| on_screen(**id)) {
                 let mut previous = None;
                 if let Some((bitmap, w, h)) = self.photos.get(id) {
                     if !fresh.contains(id) {
@@ -3668,19 +3789,13 @@ impl D2d {
                 }
             }
             self.wait_ready();
-            let vr = model.video_rect();
             let preview = countdown.map(|_| countdown_preview(session));
+            let cells = if let Some(preview) = &preview {
+                regions(preview, vr)
+            } else {
+                cells
+            };
             let session = preview.as_ref().unwrap_or(session);
-            let active_photos: BTreeSet<_> = session
-                .cells()
-                .iter()
-                .filter_map(|cell| match cell.instance.source {
-                    Source::Photo(id) => Some(id),
-                    Source::Live => None,
-                })
-                .collect();
-            self.photos.retain(|id, _| active_photos.contains(id));
-            let cells = regions(session, vr);
             let texture = |source| match source {
                 Source::Live => self.bitmap.as_ref().map(|(bmp, w, h)| (bmp, *w, *h)),
                 Source::Photo(id) => self
@@ -3692,7 +3807,7 @@ impl D2d {
                 ctx: &self.ctx,
                 write: &self.write,
                 formats: &mut self.formats,
-                brushes: Default::default(),
+                brushes: self.brushes.clone(),
             };
             for (i, r) in &cells {
                 if countdown.is_some() || inkless == Some(i.id) {
@@ -3745,24 +3860,12 @@ impl D2d {
                     self.ctx.SetTransform(&identity());
                     if countdown.is_none() && inkless != Some(i.id) {
                         self.ink.draw(&self.ctx, i.id);
-                        let mut c = D2dCanvas {
-                            ctx: &self.ctx,
-                            write: &self.write,
-                            formats: &mut self.formats,
-                            brushes: Default::default(),
-                        };
                         let v = InkView::new(i, r, w as f32, h as f32);
                         for (pointer, s) in i.pending() {
                             v.stroke(&mut c, s, tip_of(tips, pointer));
                         }
                     }
                 } else {
-                    let mut c = D2dCanvas {
-                        ctx: &self.ctx,
-                        write: &self.write,
-                        formats: &mut self.formats,
-                        brushes: Default::default(),
-                    };
                     if i.source == Source::Live {
                         model.draw_live_placeholder(&mut c, r);
                     } else if let Source::Photo(id) = i.source {
@@ -3776,12 +3879,7 @@ impl D2d {
                 }
                 self.ctx.PopAxisAlignedClip();
             }
-            let mut canvas = D2dCanvas {
-                ctx: &self.ctx,
-                write: &self.write,
-                formats: &mut self.formats,
-                brushes: Default::default(),
-            };
+            let mut canvas = c;
             if let Some(countdown) = countdown {
                 draw_countdown(&mut canvas, vr, countdown);
                 self.ctx.EndDraw(None, None)?;
@@ -3928,13 +4026,25 @@ fn transform_matrix(i: &Instance, r: Rect, w: f32, h: f32) -> Matrix3x2 {
         M32: r.y + o.y,
     }
 }
+fn visible_cells(session: &Session) -> impl Iterator<Item = &crate::session::Cell> {
+    let full = session.fullscreen_cell_id();
+    session
+        .cells()
+        .iter()
+        .filter(move |c| full.is_none() || full == Some(c.id()))
+}
+
+fn shows_live(session: &Session) -> bool {
+    if session.comparison_active {
+        visible_cells(session).any(|c| c.instance.source == Source::Live)
+    } else {
+        session.current().source == Source::Live
+    }
+}
+
 fn regions(session: &Session, vr: Rect) -> Vec<(&Instance, Rect)> {
     if session.comparison_active {
-        let full = session.fullscreen_cell_id();
-        session
-            .cells()
-            .iter()
-            .filter(|c| full.is_none() || full == Some(c.id()))
+        visible_cells(session)
             .map(|c| {
                 (
                     &c.instance,
@@ -4330,8 +4440,9 @@ struct InkLayer {
     view: (ViewTransform, Rect, (f32, f32)),
     /// Picture to window pixels as it was drawn.
     matrix: Matrix3x2,
-    /// Ids of the strokes on it, oldest first.
-    drawn: Vec<u64>,
+    /// 已绘制笔画的数量及用于校验该前缀的标记。
+    drawn: usize,
+    prefix: Option<(u64, u64)>,
     /// Picture pixels its strokes cover, their width included.
     ink: Option<Rect>,
     /// Where a gesture moved it since: old window pixels to new ones.
@@ -4475,11 +4586,8 @@ impl InkLayer {
         if region != r
             || size != image
             || (was.quarter_turns, was.mirror) != (t.quarter_turns, t.mirror)
-            || !i
-                .strokes
-                .iter()
-                .map(|s| s.id)
-                .eq(self.drawn.iter().copied())
+            || i.strokes.len() != self.drawn
+            || i.ink_prefix(self.drawn) != self.prefix
         {
             return None;
         }
@@ -4527,14 +4635,9 @@ impl InkLayers {
             return Ok(());
         }
         // 只有新增笔画仍落在原位图内时才追加，否则从全部笔画重建。
-        let ids = i.strokes.iter().map(|s| s.id);
         let prefix = old
-            .filter(|l| {
-                l.view == view
-                    && l.moved.is_none()
-                    && ids.take(l.drawn.len()).eq(l.drawn.iter().copied())
-            })
-            .map(|l| l.drawn.len());
+            .filter(|l| l.view == view && l.moved.is_none() && i.ink_prefix(l.drawn) == l.prefix)
+            .map(|l| l.drawn);
         if prefix == Some(i.strokes.len()) {
             return Ok(());
         }
@@ -4582,10 +4685,6 @@ impl InkLayers {
                     },
                 )?,
             };
-            let mut drawn = match (self.0.remove(&i.id), kept) {
-                (Some(l), Some(_)) => l.drawn,
-                _ => Vec::new(),
-            };
             c.ctx.SetTarget(&bitmap);
             c.ctx.BeginDraw();
             c.ctx
@@ -4594,9 +4693,8 @@ impl InkLayers {
                 c.ctx.Clear(Some(&D2D1_COLOR_F::default()));
             }
             let v = InkView::new(i, r, image.0, image.1);
-            for s in &i.strokes[drawn.len()..] {
+            for s in &i.strokes[kept.unwrap_or(0)..] {
                 v.stroke(c, s, None);
-                drawn.push(s.id);
             }
             let done = c.ctx.EndDraw(None, None);
             c.ctx.SetTransform(&identity());
@@ -4613,7 +4711,8 @@ impl InkLayers {
                     size,
                     view,
                     matrix: now,
-                    drawn,
+                    drawn: i.strokes.len(),
+                    prefix: i.ink_prefix(i.strokes.len()),
                     ink,
                     moved: None,
                 },
@@ -4623,7 +4722,7 @@ impl InkLayers {
     }
     /// Draw the layer of picture `id`, if it has any ink, during a frame.
     unsafe fn draw(&self, ctx: &ID2D1DeviceContext, id: u64) {
-        let Some(l) = self.0.get(&id).filter(|l| !l.drawn.is_empty()) else {
+        let Some(l) = self.0.get(&id) else {
             return;
         };
         let (x, y) = l.origin;
@@ -4896,7 +4995,7 @@ thread_local! {
 /// Where a pointer sample is in the window, to a fraction of a pixel where the
 /// digitizer is finer than the screen: its HIMETRIC position mapped through
 /// the device's rectangles. The whole pixel stands where the two disagree.
-fn pointer_point(api: &PointerApi, hwnd: HWND, info: &POINTER_INFO) -> Point {
+fn pointer_point(api: &PointerApi, origin: POINT, info: &POINTER_INFO) -> Point {
     let pixel = info.ptPixelLocation;
     let (mut x, mut y) = (pixel.x as f64, pixel.y as f64);
     let rects = DEVICE_RECTS.with(|d| {
@@ -4925,10 +5024,6 @@ fn pointer_point(api: &PointerApi, hwnd: HWND, info: &POINTER_INFO) -> Point {
                 (x, y) = (fx, fy);
             }
         }
-    }
-    let mut origin = POINT::default();
-    unsafe {
-        let _ = ClientToScreen(hwnd, &mut origin);
     }
     Point {
         x: (x - origin.x as f64) as f32,
@@ -4960,7 +5055,7 @@ fn pointer_samples(
         if history && count > 1 {
             let mut n = count.min(256);
             let mut all = vec![T::default(); n as usize];
-            if read(&mut n, all.as_mut_ptr()) {
+            if read(&mut n, all.as_mut_ptr()) && n != 0 {
                 all.truncate(n as usize);
                 return all;
             }
@@ -4968,8 +5063,12 @@ fn pointer_samples(
         vec![first]
     }
     let now = qpc_ms();
+    let mut origin = POINT::default();
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut origin);
+    }
     let sample = |info: &POINTER_INFO, newest: &POINTER_INFO| Sample {
-        point: pointer_point(api, hwnd, info),
+        point: pointer_point(api, origin, info),
         time: pointer_ms(info, newest, now),
         ..Default::default()
     };
@@ -5046,23 +5145,29 @@ fn pointer_samples(
 /// are often 15.6 ms apart, and samples a pen sends 8 ms apart would share
 /// one, which the pen tip's predictor drops.
 fn pointer_ms(info: &POINTER_INFO, newest: &POINTER_INFO, now: f64) -> f64 {
-    if info.PerformanceCount != 0 {
-        let mut freq = 0i64;
-        if unsafe { QueryPerformanceFrequency(&mut freq) }.is_ok() && freq > 0 {
-            return info.PerformanceCount as f64 * 1000.0 / freq as f64;
-        }
+    let freq = qpc_frequency();
+    if info.PerformanceCount != 0 && freq > 0 {
+        return info.PerformanceCount as f64 * 1000.0 / freq as f64;
     }
     now - newest.dwTime.wrapping_sub(info.dwTime) as f64
 }
 
 /// The high-resolution counter in ms, the clock drivers stamp samples with.
 fn qpc_ms() -> f64 {
-    let (mut t, mut freq) = (0i64, 0i64);
+    let mut t = 0i64;
     unsafe {
         let _ = QueryPerformanceCounter(&mut t);
-        let _ = QueryPerformanceFrequency(&mut freq);
     }
-    t as f64 * 1000.0 / freq.max(1) as f64
+    t as f64 * 1000.0 / qpc_frequency().max(1) as f64
+}
+
+fn qpc_frequency() -> i64 {
+    static QPC_FREQUENCY: OnceLock<i64> = OnceLock::new();
+    *QPC_FREQUENCY.get_or_init(|| {
+        let mut freq = 0;
+        let _ = unsafe { QueryPerformanceFrequency(&mut freq) };
+        freq
+    })
 }
 
 #[cfg(test)]
@@ -5432,6 +5537,100 @@ mod pointer_tests {
 mod d2d_tests {
     use super::*;
     use crate::theme::Metrics;
+
+    #[test]
+    fn visible_sources_include_the_single_photo_and_only_the_fullscreen_cell() {
+        let mut session = Session::new();
+        let bounds = Rect::new(0.0, 0.0, 1280.0, 760.0);
+        assert!(shows_live(&session));
+        session.set_source(Source::Photo(17));
+        assert!(!shows_live(&session));
+        assert_eq!(regions(&session, bounds)[0].0.source, Source::Photo(17));
+        session.enter_compare();
+        let live = session.add_comparison(Source::Live).unwrap();
+        assert!(shows_live(&session));
+        let photo = regions(&session, bounds)[0].0.id;
+        assert_ne!(photo, live);
+        session.enter_fullscreen(photo).unwrap();
+        assert!(!shows_live(&session));
+        let visible = regions(&session, bounds);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].0.source, Source::Photo(17));
+        assert!(session.exit_fullscreen());
+        assert!(shows_live(&session));
+    }
+
+    #[test]
+    fn a_single_photo_bitmap_survives_repaints_then_leaves_the_cache() {
+        let root =
+            std::env::temp_dir().join(format!("easicam-bitmap-cache-{}", std::process::id()));
+        let store = Store::at(&root, Default::default()).unwrap();
+        let mut session = Session::new();
+        session.set_source(Source::Photo(17));
+        let mut model = Model::new(Metrics::BASE);
+        model.resize(640.0, 480.0);
+        let frame = Frame {
+            data: vec![255; 16 * 12 * 4],
+            width: 16,
+            height: 12,
+        };
+        let images = BTreeMap::from([(17, frame)]);
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                640,
+                480,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let mut renderer = D2d::new(hwnd, D3D_DRIVER_TYPE_WARP, "d2d/warp", &store).unwrap();
+            let paint = |r: &mut D2d, session: &Session, images: &BTreeMap<u64, Frame>| {
+                r.scene(
+                    Shown {
+                        live: None,
+                        outline: None,
+                        inkless: None,
+                        images,
+                        fresh: &BTreeSet::new(),
+                        thumbnails: &BTreeMap::new(),
+                        session,
+                        model: &model,
+                        drag: None,
+                        drag_point: None,
+                        countdown: None,
+                        tips: &[],
+                        moving: &[],
+                        erasers: &[],
+                    },
+                    false,
+                    false,
+                )
+                .unwrap();
+            };
+            paint(&mut renderer, &session, &images);
+            let bitmap = renderer.photos[&17].0.clone().unwrap();
+            assert!(renderer.bitmap_payload().contains("photos=768"));
+            paint(&mut renderer, &session, &BTreeMap::new());
+            assert_eq!(renderer.photos[&17].0.as_ref(), Some(&bitmap));
+            session.set_source(Source::Live);
+            paint(&mut renderer, &session, &BTreeMap::new());
+            assert!(renderer.photos.is_empty());
+            assert!(renderer.bitmap_payload().contains("photos=0"));
+            drop(renderer);
+            DestroyWindow(hwnd).unwrap();
+        }
+        if root.exists() {
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
 
     #[test]
     fn ink_layers_use_visible_ink_bounds_when_static() {
@@ -5927,7 +6126,7 @@ mod d2d_tests {
             i.pen_append(0, Point { x: 340.0, y: 260.0 }, None);
             i.pen_end(0);
             let added = gesture_frame(&mut o, Some(&mut layers), s.current(), r, size, true);
-            assert_eq!(layers.0[&id].drawn.len(), 7);
+            assert_eq!(layers.0[&id].drawn, 7);
             assert!(max_difference(&added, &ink_frame(&mut o, None, s.current(), r, size)) <= 3);
             // The gesture over, it is drawn afresh for the region.
             s.current_mut().transform.pan_x = 210.0;

@@ -372,18 +372,32 @@ impl ViewTransform {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Instance {
     pub id: u64,
     pub source: Source,
     pub transform: ViewTransform,
     pub strokes: Vec<Stroke>,
+    /// 只有改变已完成笔画前缀的操作才更新，供渲染器验证缓存。
+    #[serde(skip)]
+    ink_epoch: u64,
     /// Older files kept a full copy of the strokes per step; those are dropped.
     #[serde(default, rename = "edits")]
     history: Vec<Edit>,
     /// Strokes being drawn, with the pointer drawing each, oldest first.
     #[serde(skip)]
     pending: Vec<(u32, Stroke)>,
+}
+
+impl PartialEq for Instance {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.source == other.source
+            && self.transform == other.transform
+            && self.strokes == other.strokes
+            && self.history == other.history
+            && self.pending == other.pending
+    }
 }
 
 impl Instance {
@@ -393,9 +407,15 @@ impl Instance {
             source,
             transform: ViewTransform::default(),
             strokes: vec![],
+            ink_epoch: 0,
             history: vec![],
             pending: vec![],
         }
+    }
+    #[cfg(any(windows, test))]
+    pub(crate) fn ink_prefix(&self, n: usize) -> Option<(u64, u64)> {
+        let last = self.strokes.get(n.checked_sub(1)?)?;
+        Some((self.ink_epoch, last.id))
     }
     fn record(&mut self, edit: Edit) {
         if self.history.len() >= UNDO_LIMIT {
@@ -423,12 +443,14 @@ impl Instance {
         };
         self.pending.push((pointer, stroke));
     }
-    /// A pressure-less sample of a stroke with pressure keeps the last one.
+    /// 缺失的压感沿用上一点。首个有效压感也用于其之前的起笔点。
     pub fn pen_append(&mut self, pointer: u32, point: Point, pressure: Option<f32>) {
         if let Some((_, s)) = self.pending.iter_mut().find(|(p, _)| *p == pointer) {
             s.points.push(point);
             if let Some(&last) = s.pressure.last() {
                 s.pressure.push(pressure.unwrap_or(last));
+            } else if let Some(pressure) = pressure {
+                s.pressure.resize(s.points.len(), pressure);
             }
         }
     }
@@ -448,6 +470,7 @@ impl Instance {
     pub fn clear(&mut self) {
         self.cancel_strokes();
         if !self.strokes.is_empty() {
+            self.ink_epoch = stroke_id();
             let all = std::mem::take(&mut self.strokes);
             self.record(Edit::Cleared(all));
         }
@@ -456,6 +479,7 @@ impl Instance {
         let Some(edit) = self.history.pop() else {
             return false;
         };
+        self.ink_epoch = stroke_id();
         // 撤销之后继续擦时另起一步，不能回头合并更早的编辑。
         if let Some(Edit::Cut { sweep, .. }) = self.history.last_mut() {
             *sweep = None;
@@ -588,6 +612,7 @@ impl Instance {
             pieces_before += usize::from(piece);
         }
         self.strokes = kept;
+        self.ink_epoch = stroke_id();
         if !taken.is_empty() {
             removed.extend(taken);
             removed.sort_by_key(|(at, _)| *at);
@@ -1260,6 +1285,7 @@ impl Instance {
         }
         t.quarter_turns %= 4;
         self.strokes.iter_mut().for_each(Stroke::repair);
+        self.ink_epoch = stroke_id();
         for edit in &mut self.history {
             match edit {
                 Edit::Added => {}
@@ -1414,6 +1440,25 @@ mod tests {
         );
         i.pen_end(0);
     }
+
+    #[test]
+    fn ink_prefix_survives_appends_but_not_undo_or_eraser_edits() {
+        let mut i = Instance::new(1, Source::Live);
+        stroke(&mut i, 0.0);
+        let first = i.ink_prefix(1);
+        stroke(&mut i, 30.0);
+        assert_eq!(i.ink_prefix(1), first);
+        assert_eq!(erase_at(&mut i, 5.0, 0.0, 1.0, false), 1);
+        assert_ne!(i.ink_prefix(1), first);
+        assert!(i.undo());
+        let restored = i.ink_prefix(1);
+        assert_ne!(restored, first);
+        assert!(i.undo());
+        assert_ne!(i.ink_prefix(1), restored);
+        i.clear();
+        assert_eq!(i.ink_prefix(1), None);
+    }
+
     #[test]
     fn instances_keep_independent_ink_and_history() {
         let mut s = Session::new();
@@ -1772,9 +1817,9 @@ mod tests {
         assert_eq!(i.strokes[0].points, [at(100.0), at(110.0), at(120.0)]);
         assert_eq!(i.strokes[0].pressure, [0.2, 0.2, 0.6]);
         assert_eq!(i.visible_strokes().count(), 2);
-        // A stroke started without pressure stays without it.
+        // 首个有效样本把这支笔的起笔点补齐。
         i.pen_end(7);
-        assert!(i.strokes[1].pressure.is_empty());
+        assert_eq!(i.strokes[1].pressure, [0.9, 0.9]);
         assert!(i.undo() && i.strokes.len() == 1 && i.strokes[0].color == 2);
         // Ending or cancelling a pointer that draws nothing does nothing.
         i.pen_begin(3, at(5.0), 1, 2.0, None);
