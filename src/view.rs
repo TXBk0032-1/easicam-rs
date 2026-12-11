@@ -24,7 +24,7 @@ use crate::session::{
     ink_taper_width,
 };
 use crate::state::Event;
-use crate::storage::{Pixels, Recovery, SavedPhoto, Store};
+use crate::storage::{Pixels, Recovery, SavedPhoto, Settings, Store};
 use crate::touch::{Device, Region, Role, Sample, Tool, Touches};
 use crate::ui::{Command, InfoDialog, Mode, Model};
 use serde::{Deserialize, Serialize};
@@ -250,6 +250,7 @@ enum Job {
     Export(u64, PathBuf, PathBuf),
     Send(u64, Vec<PathBuf>),
     CheckWhiteboard(u64),
+    SaveSettings(u64, SettingChange),
     SaveUploadCache(CachedUpload),
     LogPerformance(String),
     MaintainRegistry,
@@ -302,7 +303,10 @@ impl Job {
             Self::Load(..) | Self::Thumbnail(..) => Some(WorkClass::Load),
             Self::Save(_, PhotoOrigin::Scan(_), ..) => Some(WorkClass::Scan),
             Self::LogPerformance(_) => Some(WorkClass::Diagnostics),
-            Self::SaveUploadCache(_) | Self::MaintainRegistry | Self::Quit => None,
+            Self::SaveSettings(..)
+            | Self::SaveUploadCache(_)
+            | Self::MaintainRegistry
+            | Self::Quit => None,
             _ => Some(WorkClass::User),
         }
     }
@@ -314,7 +318,39 @@ enum WorkResult {
     Deleted(u64, u64, io::Result<bool>),
     Notice(u64, String),
     WhiteboardReady(u64, io::Result<()>),
+    SettingsWritten(u64, io::Result<()>),
     SnapshotWritten(u64, u64, bool),
+}
+
+#[derive(Clone)]
+enum SettingChange {
+    Appearance(crate::theme::Appearance),
+    Presenter(String),
+    Resolution(u32, u32),
+    HighFrameRate(bool),
+    Retention(Option<u32>),
+    PhotoFolder(PathBuf),
+}
+
+impl SettingChange {
+    fn apply(&self, settings: &mut Settings) {
+        match self {
+            Self::Appearance(value) => settings.appearance = *value,
+            Self::Presenter(link) => settings.device_link = Some(link.clone()),
+            Self::Resolution(w, h) => settings.resolution = Some((*w, *h)),
+            Self::HighFrameRate(value) => settings.prefer_high_frame_rate = *value,
+            Self::Retention(days) => settings.retention_days = *days,
+            Self::PhotoFolder(path) => settings.photo_dir = path.clone(),
+        }
+    }
+
+    fn failure(&self) -> &'static str {
+        match self {
+            Self::Appearance(_) => "主题保存失败",
+            Self::PhotoFolder(_) => "照片文件夹设置失败",
+            _ => "设置保存失败",
+        }
+    }
 }
 /// What to tell the user once an import has tried every chosen image. A
 /// single photo that went in says so itself, through the photo it adds.
@@ -625,6 +661,16 @@ impl Worker {
                         }
                         None
                     }
+                    Job::SaveSettings(generation, change) => {
+                        // 使用实际落盘的上一版。单项失败不会覆盖随后写入的其他设置。
+                        let mut settings = store.settings();
+                        change.apply(&mut settings);
+                        let written = store.save_settings(settings);
+                        if let Err(error) = &written {
+                            crate::diagnostic!("{}：{error}", change.failure());
+                        }
+                        Some(WorkResult::SettingsWritten(generation, written))
+                    }
                     Job::SaveUploadCache(cache) => {
                         store.save_cached_upload(&cache);
                         None
@@ -776,6 +822,7 @@ struct Ui {
     /// How long the live picture takes from arrival to the screen.
     perf: crate::perf::Meter,
     snapshot: SnapshotState,
+    pending_settings: VecDeque<SettingChange>,
     countdown: Option<(Instant, u8)>,
     /// When the visible window last started without any SC06 (NoCameraPromote timer).
     no_camera_since: Option<Instant>,
@@ -942,6 +989,7 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
             ink_at: None,
             perf: crate::perf::Meter::new("window"),
             snapshot: SnapshotState::new(),
+            pending_settings: VecDeque::new(),
             countdown: None,
             no_camera_since: None,
             frozen: false,
@@ -1753,16 +1801,19 @@ impl Ui {
             .cells()
             .iter()
             .any(|c| c.instance.source == Source::Live);
-        let settings = self.store.settings();
+        self.sync_settings();
+        self.model.clamp_sidebar_scroll();
+        self.sync_media();
+        self.sync_touch_regions();
+    }
+    fn sync_settings(&mut self) {
+        let settings = self.effective_settings();
         self.model.retention_enabled = settings.retention_days.is_some();
         self.model.retention_days =
             settings.retention_days.unwrap_or(180).min(u16::MAX as u32) as u16;
         self.model.prefer_high_frame_rate = settings.prefer_high_frame_rate;
         self.model.appearance = settings.appearance;
         self.model.storage_path = settings.photo_dir.display().to_string();
-        self.model.clamp_sidebar_scroll();
-        self.sync_media();
-        self.sync_touch_regions();
     }
     /// The video page shown, outside comparisons (whose cells show posters).
     fn video_page(&self) -> Option<&SavedPhoto> {
@@ -2192,6 +2243,22 @@ impl Ui {
                         Err(e) => self.toast(hwnd, format!("请先打开希沃白板：{e}")),
                     }
                 }
+                WorkResult::SettingsWritten(generation, written) => {
+                    if let Some(change) = self.pending_settings.pop_front() {
+                        if self.visible && generation == self.generation {
+                            match written {
+                                Ok(()) if matches!(change, SettingChange::PhotoFolder(_)) => {
+                                    self.toast(hwnd, "照片保存位置已更新");
+                                }
+                                Err(error) => {
+                                    self.toast(hwnd, format!("{}：{error}", change.failure()))
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.sync_settings();
+                    }
+                }
                 _ => {}
             }
         }
@@ -2347,6 +2414,26 @@ impl Ui {
             )
         {
             self.snapshot.queued();
+        }
+    }
+    fn effective_settings(&self) -> Settings {
+        let mut settings = self.store.settings();
+        for change in &self.pending_settings {
+            change.apply(&mut settings);
+        }
+        settings
+    }
+
+    fn save_setting(&mut self, hwnd: HWND, change: SettingChange) {
+        // 设置和拍照（特别是修改保存目录）在同一条后台队列按操作顺序执行。
+        if self.pending_settings.len() >= 4
+            || !self
+                .worker
+                .submit(Job::SaveSettings(self.generation, change.clone()))
+        {
+            self.toast(hwnd, "暂时无法保存设置，请稍后重试");
+        } else {
+            self.pending_settings.push_back(change);
         }
     }
     /// Run the 16 ms animation timer while the sidebar moves, a thumbnail flashes
@@ -2553,18 +2640,14 @@ impl Ui {
                 let path = if cmd == OpenDataFolder {
                     self.store.data_dir().to_path_buf()
                 } else {
-                    self.store.settings().photo_dir
+                    self.effective_settings().photo_dir
                 };
                 if let Err(e) = std::process::Command::new("explorer.exe").arg(path).spawn() {
                     self.toast(hwnd, format!("无法打开目录：{e}"));
                 }
             }
             SetAppearance(appearance) => {
-                let mut settings = self.store.settings();
-                settings.appearance = appearance;
-                if let Err(e) = self.store.save_settings(settings) {
-                    self.toast(hwnd, format!("主题保存失败：{e}"));
-                }
+                self.save_setting(hwnd, SettingChange::Appearance(appearance));
             }
             SendToWhiteboard => {
                 let job = match self.model.selected_photo {
@@ -2601,11 +2684,7 @@ impl Ui {
                     self.exit_scan(hwnd);
                     // 只记住展台，其他摄像头的选择随会话结束。
                     if camera::presenter_model(&link).is_some() {
-                        let mut s = self.store.settings();
-                        s.device_link = Some(link.clone());
-                        if let Err(e) = self.store.save_settings(s) {
-                            self.toast(hwnd, format!("设置保存失败：{e}"));
-                        }
+                        self.save_setting(hwnd, SettingChange::Presenter(link));
                     }
                     self.frozen = false;
                     self.picture_reset();
@@ -2616,16 +2695,12 @@ impl Ui {
                 }
             }
             SetResolution(w, h) => {
-                let mut s = self.store.settings();
-                s.resolution = Some((w, h));
-                if let Err(e) = self.store.save_settings(s) {
-                    self.toast(hwnd, format!("设置保存失败：{e}"));
-                }
+                self.save_setting(hwnd, SettingChange::Resolution(w, h));
                 self.picture_reset();
                 self.control(DeviceCommand::Resolution(w, h));
             }
             SetHighFrameRate(high) => {
-                if self.store.settings().prefer_high_frame_rate != high {
+                if self.effective_settings().prefer_high_frame_rate != high {
                     self.command(hwnd, ToggleFrameRate);
                 }
             }
@@ -2644,17 +2719,13 @@ impl Ui {
                 self.control(DeviceCommand::Focus(false))
             }
             RetentionOff => {
-                if self.store.settings().retention_days.is_some() {
+                if self.effective_settings().retention_days.is_some() {
                     self.command(hwnd, ToggleRetention);
                 }
             }
             ToggleFrameRate => {
-                let mut s = self.store.settings();
-                s.prefer_high_frame_rate = !s.prefer_high_frame_rate;
-                let pref = s.prefer_high_frame_rate;
-                if let Err(e) = self.store.save_settings(s) {
-                    self.toast(hwnd, format!("设置保存失败：{e}"));
-                }
+                let pref = !self.effective_settings().prefer_high_frame_rate;
+                self.save_setting(hwnd, SettingChange::HighFrameRate(pref));
                 self.picture_reset();
                 self.control(DeviceCommand::PreferHighFrameRate(pref));
             }
@@ -2683,36 +2754,22 @@ impl Ui {
                 self.control(DeviceCommand::DynamicMode)
             }
             ToggleRetention => {
-                let mut s = self.store.settings();
-                s.retention_days = if s.retention_days.is_some() {
-                    None
-                } else {
-                    Some(180)
-                };
-                if let Err(e) = self.store.save_settings(s) {
-                    self.toast(hwnd, format!("设置保存失败：{e}"));
-                }
+                let days = self
+                    .effective_settings()
+                    .retention_days
+                    .is_none()
+                    .then_some(180);
+                self.save_setting(hwnd, SettingChange::Retention(days));
             }
             SetRetention(days) => {
-                let mut s = self.store.settings();
-                s.retention_days = Some(days as u32);
-                if let Err(e) = self.store.save_settings(s) {
-                    self.toast(hwnd, format!("设置保存失败：{e}"));
-                }
+                self.save_setting(hwnd, SettingChange::Retention(Some(days as u32)));
             }
             ChangePhotoFolder => {
-                if let Some(path) = self.native_dialog(|| {
-                    crate::dialogs::choose_folder(hwnd, &self.store.settings().photo_dir)
-                }) {
-                    let mut s = self.store.settings();
-                    s.photo_dir = path;
-                    if let Err(e) = self.store.save_settings(s) {
-                        self.toast(hwnd, format!("照片文件夹设置失败：{e}"));
-                    } else {
-                        self.model.storage_path =
-                            self.store.settings().photo_dir.display().to_string();
-                        self.toast(hwnd, "照片保存位置已更新");
-                    }
+                let folder = self.effective_settings().photo_dir;
+                if let Some(path) =
+                    self.native_dialog(|| crate::dialogs::choose_folder(hwnd, &folder))
+                {
+                    self.save_setting(hwnd, SettingChange::PhotoFolder(path));
                 }
             }
             Light => self.control(DeviceCommand::Light),
@@ -5622,6 +5679,44 @@ mod snapshot_tests {
         };
         let store = Store::at(root.join("config"), settings).unwrap();
         (root, store)
+    }
+
+    #[test]
+    fn background_settings_preserve_order_and_capture_uses_the_new_folder() {
+        let (root, store) = test_store("settings");
+        let worker = Worker::spawn(store.clone(), ViewHandle(0));
+        let photo_dir = root.join("new-photos");
+        for change in [
+            SettingChange::PhotoFolder(PathBuf::from("relative")),
+            SettingChange::HighFrameRate(false),
+            SettingChange::PhotoFolder(photo_dir.clone()),
+        ] {
+            assert!(worker.submit(Job::SaveSettings(1, change)));
+        }
+        assert!(worker.submit(Job::Save(
+            1,
+            PhotoOrigin::Capture,
+            Pixels {
+                data: vec![255; 4],
+                width: 1,
+                height: 1
+            },
+            0,
+            false,
+            false,
+        )));
+        let receive = || worker.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(receive(), WorkResult::SettingsWritten(1, Err(_))));
+        assert!(matches!(receive(), WorkResult::SettingsWritten(1, Ok(()))));
+        assert!(matches!(receive(), WorkResult::SettingsWritten(1, Ok(()))));
+        let WorkResult::Photo(1, PhotoOrigin::Capture, Ok(photo)) = receive() else {
+            panic!("拍照应在设置写入之后成功");
+        };
+        assert!(photo.path.starts_with(&photo_dir));
+        assert_eq!(store.settings().photo_dir, photo_dir);
+        assert!(!store.settings().prefer_high_frame_rate);
+        drop(worker);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
