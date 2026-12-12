@@ -249,7 +249,43 @@ fn connect(
     }
 }
 
+struct Trigger(IAMVideoControl, IPin);
+// 安全性：只允许在采集线程和下方专用线程之间传递，两者都在进程的同一个 MTA。
+unsafe impl Send for Trigger {}
+
+/// 有驱动会在 SetMode 内同步回调或一直等待。单独执行，采集线程继续轮询超时。
+fn trigger_worker(gate: Arc<Mutex<Gate>>) -> Result<std::sync::mpsc::SyncSender<Trigger>> {
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (ready, started) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("still-trigger".into())
+        .spawn(move || {
+            if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+                return;
+            }
+            let _ = ready.send(());
+            for Trigger(video, pin) in rx {
+                if !gate.lock().unwrap().begin(Instant::now()) {
+                    continue;
+                }
+                let result = unsafe { video.SetMode(&pin, VideoControlFlag_Trigger.0) };
+                gate.lock().unwrap().complete(result.is_ok());
+                if let Err(error) = result {
+                    crate::diagnostic!("高清触发失败 {error}");
+                }
+            }
+            unsafe {
+                CoUninitialize();
+            }
+        })
+        .map_err(|_| E_FAIL)?;
+    started.recv().map_err(|_| E_FAIL)?;
+    Ok(tx)
+}
+
 pub(super) struct Dual {
+    trigger_tx: std::sync::mpsc::SyncSender<Trigger>,
     run: IMediaControl,
     _preview: Tap,
     _photo: Tap,
@@ -330,6 +366,7 @@ impl Dual {
             );
             Ok((
                 Self {
+                    trigger_tx: trigger_worker(photo.clone())?,
                     run,
                     _preview,
                     _photo,
@@ -367,15 +404,15 @@ impl Dual {
         if !self.photo.lock().unwrap().arm(Instant::now()) {
             return Err(E_FAIL.into());
         }
-        // IAMVideoControl.SetMode 可能同步回调，调用期间绝不持有样本锁。
-        let result = unsafe {
-            self.video
-                .SetMode(&self.still_pin, VideoControlFlag_Trigger.0)
-        };
-        if result.is_err() {
+        if self
+            .trigger_tx
+            .try_send(Trigger(self.video.clone(), self.still_pin.clone()))
+            .is_err()
+        {
             *self.photo.lock().unwrap() = Gate::Disabled;
+            return Err(E_FAIL.into());
         }
-        result
+        Ok(())
     }
     pub fn available(&self) -> bool {
         !matches!(*self.photo.lock().unwrap(), Gate::Disabled)
@@ -455,7 +492,10 @@ impl Dual {
                 return Read::Frame;
             }
         }
-        let timeout = if matches!(*self.photo.lock().unwrap(), Gate::Armed(_)) {
+        let timeout = if matches!(
+            *self.photo.lock().unwrap(),
+            Gate::Queued(_) | Gate::Armed { .. }
+        ) {
             still::TIMEOUT + FRAME_TIMEOUT
         } else {
             FRAME_TIMEOUT
@@ -497,6 +537,8 @@ mod tests {
         };
         push(&still, 1);
         assert!(photo.lock().unwrap().arm(Instant::now()));
+        assert!(photo.lock().unwrap().begin(Instant::now()));
+        photo.lock().unwrap().complete(true);
         push(&preview, 2);
         push(&still, 3);
         push(&still, 4);

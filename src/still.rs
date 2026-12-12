@@ -36,8 +36,12 @@ pub(crate) fn choose(p: &Presenter, formats: &[Format]) -> Option<usize> {
 pub(crate) enum Gate {
     #[default]
     Idle,
-    Armed(Instant),
-    Ready(Vec<u8>),
+    Queued(Instant),
+    Armed {
+        start: Instant,
+        confirmed: bool,
+        sample: Option<Vec<u8>>,
+    },
     Disabled,
 }
 
@@ -46,32 +50,63 @@ impl Gate {
         if !matches!(self, Self::Idle) {
             return false;
         }
-        *self = Self::Armed(now);
+        *self = Self::Queued(now);
         true
     }
-    pub fn receive(&mut self, now: Instant, bytes: &[u8]) {
-        if let Self::Armed(start) = self {
-            *self = if now.duration_since(*start) <= TIMEOUT && !bytes.is_empty() {
-                Self::Ready(bytes.to_vec())
+    pub fn begin(&mut self, now: Instant) -> bool {
+        let Self::Queued(start) = self else {
+            return false;
+        };
+        if now.duration_since(*start) >= TIMEOUT {
+            *self = Self::Disabled;
+            return false;
+        }
+        *self = Self::Armed {
+            start: *start,
+            confirmed: false,
+            sample: None,
+        };
+        true
+    }
+    pub fn complete(&mut self, ok: bool) {
+        if let Self::Armed { confirmed, .. } = self {
+            if ok {
+                *confirmed = true;
             } else {
-                Self::Disabled
-            };
+                *self = Self::Disabled;
+            }
+        }
+    }
+    pub fn receive(&mut self, now: Instant, bytes: &[u8]) {
+        if let Self::Armed { start, sample, .. } = self
+            && sample.is_none()
+        {
+            if now.duration_since(*start) < TIMEOUT && !bytes.is_empty() {
+                *sample = Some(bytes.to_vec());
+            } else {
+                *self = Self::Disabled;
+            }
         }
     }
     pub fn poll(&mut self, now: Instant) -> Option<Vec<u8>> {
         match self {
-            Self::Ready(_) => {
-                let Self::Ready(data) = std::mem::take(self) else {
-                    unreachable!()
-                };
-                Some(data)
+            Self::Queued(start) | Self::Armed { start, .. }
+                if now.duration_since(*start) >= TIMEOUT =>
+            {
+                *self = Self::Disabled
             }
-            Self::Armed(at) if now.duration_since(*at) >= TIMEOUT => {
-                *self = Self::Disabled;
-                None
+            Self::Armed {
+                confirmed: true,
+                sample,
+                ..
+            } if sample.is_some() => {
+                let bytes = sample.take();
+                *self = Self::Idle;
+                return bytes;
             }
-            _ => None,
+            _ => (),
         }
+        None
     }
 }
 
@@ -166,14 +201,34 @@ mod tests {
         }
     }
     #[test]
+    fn stalled_or_failed_driver_cannot_publish_early_callbacks() {
+        for failed in [true, false] {
+            let mut gate = Gate::default();
+            let t = Instant::now();
+            assert!(gate.arm(t) && gate.begin(t));
+            gate.receive(t, &[1]);
+            if failed {
+                gate.complete(false);
+            }
+            assert_eq!(gate.poll(t + TIMEOUT), None);
+            gate.complete(true);
+            assert!(!gate.arm(t + TIMEOUT));
+            assert!(gate.poll(t + TIMEOUT).is_none());
+        }
+    }
+    #[test]
     fn one_frame_per_trigger_and_no_late_delivery() {
         let mut gate = Gate::default();
         let t = Instant::now();
         gate.receive(t, &[1]);
         assert!(gate.arm(t));
         assert!(!gate.arm(t));
+        gate.receive(t, &[0]);
+        assert!(gate.begin(t));
         gate.receive(t, &[2]);
         gate.receive(t, &[3]);
+        assert_eq!(gate.poll(t), None);
+        gate.complete(true);
         assert_eq!(gate.poll(t), Some(vec![2]));
         assert_eq!(gate.poll(t), None);
         assert!(gate.arm(t));
