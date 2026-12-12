@@ -11,6 +11,8 @@
 
 pub mod camera;
 pub mod canvas;
+#[cfg(any(windows, test))]
+mod denoise;
 pub mod diagnostics;
 pub mod doc_scan;
 pub mod icons;

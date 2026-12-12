@@ -15,7 +15,7 @@ use crate::ipc::Command;
 use crate::mf::{self, Camera, MfThread, Read};
 use crate::pool::FramePool;
 use crate::resident::{Heartbeat, Msg, Platform};
-use crate::software_focus::{Decision, Search};
+use crate::software_focus::{Burst, Decision, Lens, SHUTTER_TIMEOUT, Search};
 use crate::state::{Effect, Event};
 use crate::still::{self, Calibration, Correction};
 use crate::storage::{Pixels, SoftwareFocusSettings};
@@ -81,7 +81,9 @@ pub enum DeviceCommand {
     SoftwareFocus(SoftwareFocusSettings, Option<String>),
     MeasureDesk(Arc<LightState>),
     Desk(String, Option<Calibration>),
-    Still(Arc<LightState>, Sender<(Pixels, Correction)>),
+    Still(Arc<LightState>, Sender<Shot>),
+    /// 切换信号源或采集档位后清空切换前排队的帧。
+    Boundary(Arc<std::sync::atomic::AtomicBool>),
 }
 
 pub struct LivePlatform {
@@ -111,6 +113,9 @@ impl LivePlatform {
         settings: crate::storage::Settings,
     ) -> io::Result<Self> {
         let shared = Arc::new(Shared::default());
+        shared
+            .auto_denoise
+            .store(settings.auto_denoise, Ordering::Release);
         shared
             .detailed_logging
             .store(settings.detailed_logging, Ordering::Relaxed);
@@ -188,6 +193,9 @@ impl LivePlatform {
                     desk_map: None,
                     measuring: None,
                     exposure: None,
+                    lens: Default::default(),
+                    denoise: Default::default(),
+                    shutter: None,
                     software_focus: settings.software_focus,
                     focus_managed: false,
                     focus_search: None,
@@ -375,8 +383,18 @@ impl CameraSelection {
     }
 }
 
+pub enum Shot {
+    Preview(Pixels, bool),
+    Full(Pixels, Correction),
+}
+struct Shutter {
+    tx: Sender<Shot>,
+    started: Instant,
+    burst: Burst,
+    best: Option<Pixels>,
+}
 enum Exposure {
-    Photo(Sender<(Pixels, Correction)>, Correction),
+    Photo(Sender<Shot>, Correction),
     Calibrate(desk::Corners),
 }
 
@@ -400,6 +418,9 @@ struct Capture {
     desk_map: Option<desk::DeskMap>,
     measuring: Option<desk::Reference>,
     exposure: Option<Exposure>,
+    shutter: Option<Shutter>,
+    lens: Lens,
+    denoise: crate::denoise::Temporal,
     software_focus: SoftwareFocusSettings,
     focus_managed: bool,
     focus_search: Option<Search>,
@@ -807,6 +828,7 @@ impl Capture {
         self.focus_managed =
             focus.is_some_and(|state| saved_focus.is_some_and(|value| state.matches_manual(value)));
         // 部分驱动在开始出流时会重置模式。首帧后确认一次，再开始看画面。
+        self.lens.moved(Instant::now(), saved_focus.is_none());
         self.focus_restore = saved_focus;
         let desk_key = cam
             .presenter
@@ -923,7 +945,7 @@ impl Capture {
                             size.1,
                             matches!(mode, Correction::Apply(_))
                         );
-                        let _ = tx.send((pixels, mode));
+                        let _ = tx.send(Shot::Full(pixels, mode));
                     }
                     Exposure::Calibrate(preview) => {
                         let result = if self.shared.scanning.load(Ordering::Acquire) {
@@ -946,6 +968,7 @@ impl Capture {
     }
 
     fn stop_measuring(&mut self) {
+        self.shutter = None;
         let calibrating = matches!(self.exposure.take(), Some(Exposure::Calibrate(_)));
         if self.measuring.take().is_some() || calibrating {
             self.desk_status("已取消标定，保留之前的设置。");
@@ -953,6 +976,7 @@ impl Capture {
     }
 
     fn close(&mut self) {
+        self.shutter = None;
         self.exposure = None;
         self.measuring = None;
         self.desk_map = None;
@@ -1030,6 +1054,7 @@ impl Capture {
     }
 
     fn clear_frames(&mut self) {
+        self.denoise = Default::default();
         self.pool = None;
         self.shared.frame.lock().unwrap().take();
     }
@@ -1122,11 +1147,37 @@ impl Capture {
                 .add("read", started.elapsed().saturating_sub(convert));
             self.perf.add("convert", convert);
         }
-        let focus = self.focus_search.as_mut().and_then(|search| {
-            search.observe(&frame.data, frame.width, frame.height, Instant::now())
-        });
+        let now = Instant::now();
+        let ready = self.lens.ready(now);
+        // 独立引脚曝光期间禁止发起下一次试探。决策帧本身也不能用于快门备份。
+        let focus = if self.exposure.is_none() {
+            self.focus_search
+                .as_mut()
+                .and_then(|search| search.observe(&frame.data, frame.width, frame.height, now))
+        } else {
+            None
+        };
         // 对焦和 A4 标定永远观察原始图像。自动扫描另行按纸张裁剪，避免二次插值或误识别填充边缘。
         let scanning = self.shared.scanning.load(Ordering::Acquire);
+        if scanning
+            || self
+                .shutter
+                .as_ref()
+                .is_some_and(|s| s.started.elapsed() >= SHUTTER_TIMEOUT)
+        {
+            self.shutter = None;
+        }
+        let (replace, finish) = self.shutter.as_mut().map_or((false, false), |s| {
+            let stable = ready
+                && focus.is_none()
+                && self.focus_restore.is_none()
+                && self
+                    .focus_search
+                    .as_ref()
+                    .is_none_or(|search| !search.busy());
+            s.burst
+                .observe(&frame.data, frame.width, frame.height, stable)
+        });
         if let Some(reference) = self.measuring.as_mut() {
             let picture = crate::storage::Pixels {
                 width: cam.width,
@@ -1160,6 +1211,21 @@ impl Capture {
                 }
             }
         }
+        if !scanning
+            && ready
+            && focus.is_none()
+            && self.focus_search.as_ref().is_none_or(|s| !s.busy())
+            && self.shared.auto_denoise.load(Ordering::Acquire)
+        {
+            let start = self.perf.start_timing();
+            self.denoise
+                .apply(&mut frame.frame.data, cam.width as usize);
+            if let Some(t) = start {
+                self.perf.add("denoise", t.elapsed());
+            }
+        } else {
+            self.denoise = Default::default();
+        }
         if !scanning && let Some(map) = self.desk_map.as_mut() {
             let started = self.perf.start_timing();
             map.apply(&mut frame.frame.data);
@@ -1167,6 +1233,13 @@ impl Capture {
             if let Some(t) = started {
                 self.perf.add("desk correction", t.elapsed());
             }
+        }
+        if replace && let Some(s) = &mut self.shutter {
+            s.best = Some(Pixels {
+                width: frame.width,
+                height: frame.height,
+                data: frame.data.clone(),
+            });
         }
         if self.shared.frame.lock().unwrap().replace(frame).is_some() {
             // The window had not taken the last frame yet.
@@ -1187,8 +1260,56 @@ impl Capture {
             self.restore_software_focus(value);
         } else if let Some(decision) = focus {
             self.advance_focus(decision);
+        } else if finish {
+            self.finish_shutter();
         }
         Read::Frame
+    }
+
+    fn finish_shutter(&mut self) {
+        let Some(Shutter {
+            tx,
+            started,
+            best: Some(preview),
+            ..
+        }) = self.shutter.take()
+        else {
+            return;
+        };
+        let Some(cam) = self.cam.as_ref() else { return };
+        if started.elapsed() >= SHUTTER_TIMEOUT || self.shared.scanning.load(Ordering::Acquire) {
+            return;
+        }
+        let size = cam.still_size();
+        if self.shared.logging_enabled() {
+            crate::diagnostic!(
+                "shutter ready_ms={} still={size:?}",
+                started.elapsed().as_millis()
+            );
+        }
+        // 先交付清晰的、已按预览参数校正的备份。窗口已取消时不再触发硬件。
+        if tx.send(Shot::Preview(preview, size.is_some())).is_err() {
+            return;
+        }
+        let Some(size) = size else { return };
+        let key = self
+            .shared
+            .link
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|c| c.desk_key.clone());
+        let mode = still::correction(&self.video_settings.desk_calibration, key.as_deref(), size);
+        if mode == Correction::PreviewOnly {
+            crate::diagnostic!("未标定当前高清尺寸，沿用已校正预览");
+        } else if let Err(e) = cam.trigger() {
+            crate::diagnostic!("独立抓拍触发失败，使用预览 {e}");
+            if let Some(c) = self.shared.link.lock().unwrap().as_mut() {
+                c.still_size = cam.still_size();
+            }
+        } else {
+            self.exposure = Some(Exposure::Photo(tx, mode));
+        }
     }
 
     fn update_status(&self, status: String) {
@@ -1198,6 +1319,10 @@ impl Capture {
 
     fn control(&mut self, command: DeviceCommand, streaming: &mut bool, awaiting_first: &mut bool) {
         match command {
+            DeviceCommand::Boundary(done) => {
+                self.shared.frame.lock().unwrap().take();
+                done.store(true, Ordering::Release);
+            }
             DeviceCommand::SelectCamera(id) => {
                 let link = self
                     .shared
@@ -1229,40 +1354,28 @@ impl Capture {
             DeviceCommand::Still(device, tx) => {
                 if *streaming
                     && self.exposure.is_none()
+                    && self.shutter.is_none()
                     && self.measuring.is_none()
                     && !self.shared.scanning.load(Ordering::Acquire)
-                    && let Some(cam) = self
+                    && self
                         .cam
                         .as_ref()
-                        .filter(|c| Arc::ptr_eq(&device, c.light_state()))
-                    && let Some(size) = cam.still_size()
+                        .is_some_and(|cam| Arc::ptr_eq(&device, cam.light_state()))
                 {
-                    let key = self
-                        .shared
-                        .link
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .and_then(|c| c.desk_key.clone());
-                    let mode = still::correction(
-                        &self.video_settings.desk_calibration,
-                        key.as_deref(),
-                        size,
-                    );
-                    if mode == Correction::PreviewOnly {
-                        crate::diagnostic!("未标定当前高清尺寸，沿用已校正预览");
-                    } else if let Err(e) = cam.trigger() {
-                        crate::diagnostic!("独立抓拍触发失败，使用预览 {e}");
-                        if let Some(c) = self.shared.link.lock().unwrap().as_mut() {
-                            c.still_size = cam.still_size();
-                        }
-                    } else {
-                        self.exposure = Some(Exposure::Photo(tx, mode));
+                    if let Some(search) = &mut self.focus_search {
+                        search.request_sample(Instant::now());
                     }
+                    self.shutter = Some(Shutter {
+                        tx,
+                        started: Instant::now(),
+                        burst: Default::default(),
+                        best: None,
+                    });
                 }
             }
             DeviceCommand::MeasureDesk(device) => {
                 if *streaming
+                    && self.shutter.is_none()
                     && self.exposure.is_none()
                     && self.cam.as_ref().is_some_and(|c| {
                         Arc::ptr_eq(c.light_state(), &device)
@@ -1333,7 +1446,10 @@ impl Capture {
             let result = if command == FocusCommand::Read {
                 Ok(())
             } else {
-                cam.set_focus(command)
+                let result = cam.set_focus(command);
+                self.lens
+                    .moved(Instant::now(), command == FocusCommand::Auto);
+                result
             };
             let readback = cam.read_focus();
             if self.shared.logging_enabled() {
@@ -1428,12 +1544,14 @@ impl Capture {
         self.report_software_focus(focus, mismatch);
     }
 
-    fn write_focus(&self, command: FocusCommand) -> (Option<FocusState>, bool) {
+    fn write_focus(&mut self, command: FocusCommand) -> (Option<FocusState>, bool) {
         let Some(cam) = self.cam.as_ref() else {
             return (None, true);
         };
         let started = Instant::now();
         let result = cam.set_focus(command);
+        self.lens
+            .moved(Instant::now(), command == FocusCommand::Auto);
         let state = cam.read_focus().ok();
         let failed = result.is_err()
             || state.is_none_or(|state| match command {

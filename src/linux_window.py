@@ -62,7 +62,8 @@ class Presenter:
                            store=store)
         self.controls = DeviceControls(self.window, self.feedback, self.hardware_action, supported)
         self.scanner = ScanController(executable, self.directory, self.scan_frame, self.feedback,
-                                      self.scan_changed, self.register, orientation=self.orientation)
+                                      self.scan_changed, self.register, orientation=self.orientation,
+                                      quality=lambda: store.settings["jpeg_quality"])
         self.desk = DeskController(executable, store, self.feedback)
         self.sample = None
         self.canvas.on_overlay = self.scanner.draw_outline
@@ -260,7 +261,7 @@ class Presenter:
             temp = Path(file.name)
         path = folder / ("展台-" + uuid4().hex + ".jpg")
         try:
-            frame.savev(str(temp), "jpeg", ["quality"], ["92"])
+            frame.savev(str(temp), "jpeg", ["quality"], [str(self.store.settings["jpeg_quality"])])
             temp.replace(path)
         finally:
             if temp.exists():

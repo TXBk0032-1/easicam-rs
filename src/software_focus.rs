@@ -112,7 +112,7 @@ pub(crate) struct Search {
     max: i32,
     direction: i32,
     probes: u8,
-    monitor_only: bool,
+    monitor: Option<(Instant, Option<Sample>)>,
     best: (i32, f32),
 }
 
@@ -140,22 +140,40 @@ impl Search {
             max,
             direction,
             probes: 0,
-            monitor_only: false,
+            monitor: None,
             best: (origin, 0.0),
         })
     }
 
-    /// 一轮爬山结束后不再反复试探，但换成厚书后仍能识别严重失焦。
+    /// 在同一页上不反复试探。冷却后换页可以重新爬山，严重失焦随时交给自动。
     pub(crate) fn monitor(mut self, value: i32, now: Instant) -> Self {
         self.origin = value;
         self.position = value;
-        self.monitor_only = true;
+        self.monitor = Some((now + Duration::from_secs(3), self.baseline));
+        self.probes = 0;
+        let step = self.direction.abs();
+        self.direction = if value.checked_sub(step).is_some_and(|v| v >= self.min) {
+            -step
+        } else {
+            step
+        };
         self.previous = None;
         self.baseline = None;
         self.matching = 0;
         self.next_sample = now + SETTLE;
         self.settle_frames = 3;
         self
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.baseline.is_some() || self.matching != 0 || self.settle_frames != 0
+    }
+
+    /// 快门到达时立即复查当前场景，但不缩短试探过程的电机等待和连续采样间隔。
+    pub(crate) fn request_sample(&mut self, now: Instant) {
+        if !self.busy() {
+            self.next_sample = now;
+        }
     }
 
     pub(crate) fn observe(
@@ -198,9 +216,16 @@ impl Search {
             return Some(Decision::Finish(self.best.0));
         }
 
-        let Some(current) = current
-            .filter(|current| current.sharpness < BLUR && (!self.monitor_only || current.severe))
-        else {
+        if let (Some((_, reference)), Some(s)) = (&mut self.monitor, current) {
+            reference.get_or_insert(s);
+        }
+        let Some(current) = current.filter(|s| {
+            s.sharpness < BLUR
+                && (s.severe
+                    || self.monitor.is_none_or(|(until, reference)| {
+                        now >= until && reference.is_some_and(|base| !base.same_scene(*s))
+                    }))
+        }) else {
             self.previous = None;
             self.matching = 0;
             return None;
@@ -221,6 +246,7 @@ impl Search {
         if current.severe {
             return Some(Decision::Auto);
         }
+        self.monitor = None;
         self.baseline = Some(current);
         self.best = (self.origin, current.energy);
         Some(self.next_probe(now))
@@ -243,6 +269,84 @@ impl Search {
     }
 }
 
+/// 镜头指令返回不代表传感器已经曝光出新画面。还要排空旧帧和等待电机停稳。
+#[derive(Default)]
+pub(crate) struct Lens {
+    until: Option<Instant>,
+    remaining: u8,
+}
+impl Lens {
+    pub fn moved(&mut self, now: Instant, auto: bool) {
+        self.until = Some(
+            now + if auto {
+                Duration::from_millis(600)
+            } else {
+                SETTLE
+            },
+        );
+        self.remaining = 3;
+    }
+    pub fn ready(&mut self, now: Instant) -> bool {
+        self.remaining = self.remaining.saturating_sub(1);
+        self.remaining == 0 && self.until.is_none_or(|end| now >= end)
+    }
+}
+
+pub(crate) const SHUTTER_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// 只比较同场景、相邻且已稳定的帧。没有纹理的白纸允许拍摄。
+#[derive(Default)]
+pub(crate) struct Burst {
+    first: Option<([u8; 96], Option<Sample>)>,
+    count: u8,
+    best: f32,
+}
+impl Burst {
+    pub fn observe(&mut self, data: &[u8], width: u32, height: u32, ready: bool) -> (bool, bool) {
+        let (w, h) = (width as usize, height as usize);
+        if !ready || w == 0 || h == 0 || w.checked_mul(h) != Some(data.len() / 4) {
+            *self = Self::default();
+            return (false, false);
+        }
+        let s = sample(data, w, h);
+        if s.is_some_and(|v| v.severe) {
+            *self = Self::default();
+            return (false, false);
+        }
+        let scene = std::array::from_fn(|i| {
+            let x = (i % 12 * 2 + 1) * w / 24;
+            let y = (i / 12 * 2 + 1) * h / 16;
+            let k = (y * w + x) * 4;
+            ((data[k] as u16 + 2 * data[k + 1] as u16 + data[k + 2] as u16) / 4) as u8
+        });
+        if !self.first.is_some_and(|(previous, base)| {
+            let motion = previous
+                .iter()
+                .zip(scene)
+                .map(|(a, b)| u32::from(a.abs_diff(b)))
+                .sum::<u32>();
+            motion <= 96 * 12
+                && match (base, s) {
+                    (Some(a), Some(b)) => {
+                        a.same_scene(b)
+                            && (a.sharpness - b.sharpness).abs() <= 0.12 * a.sharpness.max(1.0)
+                    }
+                    (None, None) => true,
+                    _ => false,
+                }
+        }) {
+            self.first = Some((scene, s));
+            self.count = 0;
+            self.best = 0.0;
+        }
+        let score = s.map_or(0.0, |v| v.energy);
+        let replace = self.count == 0 || score > self.best;
+        self.best = self.best.max(score);
+        self.count += 1;
+        (replace, self.count >= 3)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,6 +366,57 @@ mod tests {
 
     fn feed(search: &mut Search, frame: &[u8], now: Instant) -> Option<Decision> {
         (0..3).find_map(|_| search.observe(frame, 640, 360, now))
+    }
+
+    #[test]
+    fn shutter_waits_for_lens_and_restarts_on_motion_or_probe() {
+        let now = Instant::now();
+        let mut lens = Lens::default();
+        lens.moved(now, true);
+        assert!(!lens.ready(now + SETTLE));
+        assert!(!lens.ready(now + SETTLE));
+        assert!(!lens.ready(now + SETTLE));
+        assert!(lens.ready(now + Duration::from_millis(600)));
+        lens.moved(now, false);
+        for ready in [false, false, true] {
+            assert_eq!(lens.ready(now + SETTLE), ready);
+        }
+        let mut burst = Burst::default();
+        let sharp = chart(1);
+        let white = vec![240; 640 * 360 * 4];
+        let mut frame = |p: &[u8], ready| burst.observe(p, 640, 360, ready);
+        assert_eq!(frame(&sharp, true), (true, false));
+        assert_eq!(frame(&sharp, true), (false, false));
+        assert_eq!(frame(&sharp, false), (false, false));
+        assert_eq!(frame(&sharp, true), (true, false));
+        assert_eq!(frame(&chart(21), true), (false, false));
+        assert_eq!(frame(&sharp, true), (true, false));
+        assert_eq!(frame(&white, true), (true, false));
+        assert_eq!(frame(&white, true), (false, false));
+        assert_eq!(frame(&white, true), (false, true));
+    }
+
+    #[test]
+    fn new_stable_page_can_start_a_second_climb() {
+        let now = Instant::now();
+        let mut search = Search::new(50, 0, 100, 5, now).unwrap().monitor(45, now);
+        assert!(search.busy());
+        search.request_sample(now);
+        assert!(SHUTTER_TIMEOUT > SETTLE * u32::from(MAX_PROBES));
+        let mut mild = sample(&chart(7), 640, 360).unwrap();
+        for t in 1..=5 {
+            assert_eq!(
+                search.consider(Some(mild), now + Duration::from_secs(t)),
+                None
+            );
+        }
+        mild.scene = [30; 24];
+        for t in 6..=8 {
+            assert_eq!(
+                search.consider(Some(mild), now + Duration::from_secs(t)),
+                (t == 8).then_some(Decision::Probe(40))
+            );
+        }
     }
 
     #[test]

@@ -129,6 +129,7 @@ class SettingsStore:
             "resolution": None,
             "prefer_high_frame_rate": True,
             "appearance": "light",
+            "jpeg_quality": 95,
         }
         self._settings = self._normalize_settings(self._load(self._settings_path, _SETTINGS_LIMIT))
         registry = self._load(self._registry_path, _REGISTRY_LIMIT)
@@ -146,6 +147,9 @@ class SettingsStore:
         result = self._defaults.copy()
         if not isinstance(raw, dict):
             return result
+        quality = raw.get("jpeg_quality")
+        if type(quality) is int and quality in (75, 90, 95, 100):
+            result["jpeg_quality"] = quality
         directory = raw.get("photo_dir")
         if _absolute_path(directory):
             result["photo_dir"] = directory
@@ -561,6 +565,11 @@ def show_settings(Gtk, parent, store, devices=(), resolutions=(), models=None):
     autostart = Gtk.CheckButton(label="登录后在后台启动展台服务")
     autostart.set_active(store.autostart_enabled())
     row(7, "登录启动", autostart)
+    quality = Gtk.ComboBoxText()
+    for q, label in ((75, "节省空间"), (90, "标准"), (95, "高清（推荐）"), (100, "最高")):
+        quality.append(str(q), f"{label}  {q}")
+    quality.set_active_id(str(settings["jpeg_quality"]))
+    row(8, "拍摄选项 · JPEG 画质", quality)
 
     dialog.show_all()
     try:
@@ -573,6 +582,7 @@ def show_settings(Gtk, parent, store, devices=(), resolutions=(), models=None):
                 "resolution": list(map(int, resolution_key.split("x"))) if resolution_key else None,
                 "prefer_high_frame_rate": rate.get_active(),
                 "appearance": appearance.get_active_id(),
+                "jpeg_quality": int(quality.get_active_id()),
                 "autostart": autostart.get_active(),
             }
             if selected_key():

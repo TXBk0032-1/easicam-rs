@@ -16,7 +16,7 @@ use crate::camera;
 use crate::canvas::{Canvas, Color, Rect};
 use crate::layout;
 use crate::live_texture::{AdapterId, CachedUpload, LiveTexture, Upload, UploadChoice};
-use crate::platform::DeviceCommand;
+use crate::platform::{DeviceCommand, Shot};
 use crate::render_canvas::{D2dCanvas, GdiCanvas, TextFormats};
 use crate::resident::Msg;
 use crate::session::{
@@ -189,6 +189,7 @@ pub struct Shared {
     pub frame: Mutex<Option<LiveFrame>>,
     pub perf_logging: AtomicBool,
     pub detailed_logging: AtomicBool,
+    pub auto_denoise: AtomicBool,
     pub link: Mutex<Option<OpenCamera>>,
     pub controls: Mutex<Option<Sender<(usize, DeviceCommand)>>>,
     pub devices: Mutex<Vec<SignalSource>>,
@@ -356,6 +357,8 @@ enum SettingChange {
     Desk(String, Option<Calibration>),
     Retention(Option<u32>),
     DetailedLogging(bool),
+    JpegQuality(u8),
+    AutoDenoise(bool),
     PhotoFolder(PathBuf),
 }
 
@@ -378,6 +381,8 @@ impl SettingChange {
                     .insert(device.clone(), *value);
             }
             Self::Desk(key, pair) => still::save(&mut settings.desk_calibration, key, *pair),
+            Self::JpegQuality(value) => settings.jpeg_quality = *value,
+            Self::AutoDenoise(value) => settings.auto_denoise = *value,
             Self::DetailedLogging(value) => settings.detailed_logging = *value,
             Self::Retention(days) => settings.retention_days = *days,
             Self::PhotoFolder(path) => settings.photo_dir = path.clone(),
@@ -608,7 +613,10 @@ impl Worker {
                     Job::Save(generation, origin, pixels, turns, mirror) => {
                         save(generation, origin, pixels, turns, mirror)
                     }
-                    Job::Still(generation, origin, photo, mode, backup, turns, mirror) => {
+                    Job::Still(generation, origin, mut photo, mode, backup, turns, mirror) => {
+                        if store.settings().auto_denoise {
+                            crate::denoise::spatial(&mut photo);
+                        }
                         // 高清照片只做一次独立矫正，随后复用普通拍照的旋转、镜像和白板确认流程。
                         let pixels = still::correct(photo, mode).unwrap_or_else(|| {
                             crate::diagnostic!("高清校正不可用，保存快门时的预览");
@@ -846,9 +854,10 @@ impl PendingSamples {
 
 struct PendingPhoto {
     device: Arc<crate::device_control::LightState>,
-    reply: std::sync::mpsc::Receiver<(Pixels, Correction)>,
+    reply: std::sync::mpsc::Receiver<Shot>,
     at: Instant,
-    backup: Pixels,
+    backup: Option<Pixels>,
+    notified: bool,
     origin: PhotoOrigin,
     turns: u8,
     mirror: bool,
@@ -865,6 +874,7 @@ struct Ui {
     model: Model,
     whiteboard_busy: bool,
     pending_photo: Option<PendingPhoto>,
+    boundary: Option<Arc<AtomicBool>>,
     panel_timer_running: bool,
     session: Session,
     store: Store,
@@ -1049,6 +1059,7 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
             model,
             whiteboard_busy: false,
             pending_photo: None,
+            boundary: None,
             panel_timer_running: false,
             session: Session::new(),
             store,
@@ -1907,6 +1918,7 @@ impl Ui {
         self.media_pointer = None;
         self.whiteboard_busy = false;
         self.pending_photo = None;
+        self.boundary = None;
         self.session = Session::new();
         self.generation += 1;
         self.model = Model::new(self.model.metrics);
@@ -1988,7 +2000,7 @@ impl Ui {
         }
         let camera = self.shared.link.lock().unwrap();
         let effective = self.effective_settings();
-        let settings = effective.software_focus;
+        let settings = &effective.software_focus;
         let focus = settings_window::FocusDisplay {
             desk_status: camera.as_ref().map_or("", |c| c.desk_status),
             desk_enabled: camera
@@ -2017,7 +2029,7 @@ impl Ui {
             &self.model,
             &self.store.data_dir().to_string_lossy(),
             focus,
-            effective.detailed_logging,
+            &effective,
         );
     }
 
@@ -2286,7 +2298,15 @@ impl Ui {
                 .map(|d| d.id)
         });
         self.model.resolutions = self.shared.formats.lock().unwrap().clone();
-        if active.is_none() {
+        if active.is_none()
+            || self.current.as_ref().is_some_and(|f| {
+                active
+                    .as_ref()
+                    .is_none_or(|c| !Arc::ptr_eq(&f.device, &c.light))
+            })
+        {
+            self.model.has_frame = false;
+            self.frozen = false;
             self.model.current_resolution = None;
             self.current = None;
             if let Renderer::D2d(r) = &mut self.renderer {
@@ -2359,6 +2379,28 @@ impl Ui {
         };
         if !self.visible || self.preview_suspended || frame.session != self.camera_session {
             return;
+        }
+        if self
+            .boundary
+            .as_ref()
+            .is_some_and(|done| !done.load(Ordering::Acquire))
+            || self
+                .shared
+                .link
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|c| !Arc::ptr_eq(&frame.device, &c.light))
+        {
+            return;
+        }
+        self.boundary = None;
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|f| !Arc::ptr_eq(&f.device, &frame.device))
+        {
+            self.frozen = false;
         }
         let resolution = Some((frame.width, frame.height));
         let resolution_changed = self.model.current_resolution != resolution;
@@ -2542,6 +2584,11 @@ impl Ui {
                                 self.camera_session,
                                 DeviceCommand::Desk(key.clone(), *corners),
                             ));
+                        }
+                        if written.is_ok()
+                            && let SettingChange::AutoDenoise(enabled) = &change
+                        {
+                            self.shared.auto_denoise.store(*enabled, Ordering::Release);
                         }
                         if written.is_ok()
                             && let SettingChange::DetailedLogging(enabled) = &change
@@ -2804,17 +2851,36 @@ impl Ui {
         // One more frame after a flash ends clears its last state.
         self.invalidate(hwnd);
     }
+    fn cancel_photo(&mut self, hwnd: HWND, message: &str) {
+        if let Some(p) = self.pending_photo.take() {
+            if p.origin == PhotoOrigin::Whiteboard {
+                self.whiteboard_busy = false;
+            }
+            crate::diagnostic!(
+                "shutter cancelled elapsed_ms={} {message}",
+                p.at.elapsed().as_millis()
+            );
+            self.toast(hwnd, message);
+        }
+    }
+    fn change_stream(&mut self, hwnd: HWND, command: DeviceCommand) {
+        self.cancel_photo(hwnd, "画面已切换，已取消拍照");
+        self.current = None;
+        self.frozen = false;
+        self.model.has_frame = false;
+        if let Renderer::D2d(r) = &mut self.renderer {
+            r.clear_live();
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        self.boundary = Some(done.clone());
+        self.control(command);
+        self.control(DeviceCommand::Boundary(done));
+    }
     fn poll_photo(&mut self, hwnd: HWND) {
-        let Some(pending) = self.pending_photo.as_ref() else {
+        use std::sync::mpsc::TryRecvError;
+        let Some(p) = self.pending_photo.as_mut() else {
             return;
         };
-        let result = pending.reply.try_recv();
-        if matches!(result, Err(std::sync::mpsc::TryRecvError::Empty))
-            && pending.at.elapsed() < still::TIMEOUT + Duration::from_millis(800)
-        {
-            return;
-        }
-        let p = self.pending_photo.take().unwrap();
         let current = self
             .shared
             .link
@@ -2822,26 +2888,65 @@ impl Ui {
             .unwrap()
             .as_ref()
             .is_some_and(|c| Arc::ptr_eq(&c.light, &p.device));
-        if !current {
-            if p.origin == PhotoOrigin::Whiteboard {
-                self.whiteboard_busy = false;
-            }
-            self.toast(hwnd, "展台已切换，已取消本次高清拍照");
+        if !current
+            || self.frozen
+            || self.scan.is_some()
+            || self.session.current().source != Source::Live
+        {
+            self.cancel_photo(hwnd, "画面已切换，已取消拍照");
             return;
         }
-        let job = if let Ok((photo, mode)) = result {
+        let full = loop {
+            match p.reply.try_recv() {
+                Ok(Shot::Preview(frame, hd)) => {
+                    p.backup = Some(frame);
+                    if !hd {
+                        break None;
+                    }
+                    p.at = Instant::now();
+                }
+                Ok(Shot::Full(photo, mode)) => break Some((photo, mode)),
+                Err(TryRecvError::Empty)
+                    if p.at.elapsed()
+                        < if p.backup.is_some() {
+                            still::TIMEOUT + Duration::from_millis(800)
+                        } else {
+                            crate::software_focus::SHUTTER_TIMEOUT
+                        } =>
+                {
+                    if !p.notified
+                        && p.backup.is_none()
+                        && p.at.elapsed() >= Duration::from_millis(350)
+                    {
+                        p.notified = true;
+                        self.toast(hwnd, "正在等待对焦稳定，请保持画面静止…");
+                    }
+                    return;
+                }
+                Err(_) if p.backup.is_none() => {
+                    self.cancel_photo(hwnd, "未取得稳定画面，请检查对焦后重拍");
+                    return;
+                }
+                Err(_) => {
+                    self.toast(hwnd, "高清抓拍不可用，已改用稳定的预览画面");
+                    break None;
+                }
+            }
+        };
+        let p = self.pending_photo.take().unwrap();
+        let backup = p.backup.expect("先收到预览备份");
+        let job = if let Some((photo, mode)) = full {
             Job::Still(
                 self.generation,
                 p.origin,
                 photo,
                 mode,
-                p.backup,
+                backup,
                 p.turns,
                 p.mirror,
             )
         } else {
-            self.toast(hwnd, "高清抓拍不可用，使用按下快门时的画面");
-            Job::Save(self.generation, p.origin, p.backup, p.turns, p.mirror)
+            Job::Save(self.generation, p.origin, backup, p.turns, p.mirror)
         };
         if !self.worker.submit(job) {
             if p.origin == PhotoOrigin::Whiteboard {
@@ -2852,7 +2957,7 @@ impl Ui {
     }
     fn capture(&mut self, hwnd: HWND, origin: PhotoOrigin) {
         if self.pending_photo.is_some() {
-            self.toast(hwnd, "正在高清拍照，请稍候");
+            self.toast(hwnd, "正在拍照，请稍候");
             return;
         }
         if self.session.current().source != Source::Live {
@@ -2862,48 +2967,51 @@ impl Ui {
             self.invalidate(hwnd);
             return;
         }
-        let Some(frame) = self.current.as_ref() else {
+        let active = self.shared.link.lock().unwrap().clone();
+        let Some((frame, c)) =
+            self.current.as_ref().zip(active).filter(|(f, c)| {
+                f.session == self.camera_session && Arc::ptr_eq(&f.device, &c.light)
+            })
+        else {
             self.toast(hwnd, "正在连接展台，请稍候");
             return;
         };
+        if c.measuring || self.scan.is_some() {
+            self.toast(hwnd, "请先完成标定或退出自动扫描");
+            return;
+        }
         let t = self.session.current().transform;
-        let pixels = Pixels {
-            data: frame.data.clone(),
-            width: frame.width,
-            height: frame.height,
-        };
-        let active = self.shared.link.lock().unwrap().clone();
-        if !self.frozen
-            && self.scan.is_none()
-            && let Some(c) = active.filter(|c| {
-                c.still_size.is_some() && !c.measuring && Arc::ptr_eq(&frame.device, &c.light)
-            })
-        {
+        if self.frozen {
+            let pixels = Pixels {
+                data: frame.data.clone(),
+                width: frame.width,
+                height: frame.height,
+            };
+            if !self.worker.submit(Job::Save(
+                self.generation,
+                origin,
+                pixels,
+                t.quarter_turns,
+                t.mirror,
+            )) {
+                self.toast(hwnd, "暂时无法拍照，请稍后重试");
+                return;
+            }
+        } else {
             let (tx, reply) = channel();
             self.pending_photo = Some(PendingPhoto {
                 device: c.light.clone(),
                 reply,
                 at: Instant::now(),
-                backup: pixels,
+                backup: None,
+                notified: false,
                 origin,
                 turns: t.quarter_turns,
                 mirror: t.mirror,
             });
-            if origin == PhotoOrigin::Whiteboard {
-                self.whiteboard_busy = true;
-            }
             self.control(DeviceCommand::Still(c.light, tx));
-            return;
         }
-        if !self.worker.submit(Job::Save(
-            self.generation,
-            origin,
-            pixels,
-            t.quarter_turns,
-            t.mirror,
-        )) {
-            self.toast(hwnd, "暂时无法拍照，请稍后重试");
-        } else if origin == PhotoOrigin::Whiteboard {
+        if origin == PhotoOrigin::Whiteboard {
             self.whiteboard_busy = true;
         }
     }
@@ -3128,7 +3236,7 @@ impl Ui {
                     }
                     self.frozen = false;
                     self.picture_reset();
-                    self.control(DeviceCommand::SelectCamera(id));
+                    self.change_stream(hwnd, DeviceCommand::SelectCamera(id));
                 }
                 if !self.session.comparison_active {
                     self.session.set_source(Source::Live);
@@ -3151,7 +3259,7 @@ impl Ui {
                 if before != pref {
                     self.save_setting(hwnd, SettingChange::Video(active.path.clone(), pref));
                     self.picture_reset();
-                    self.control(DeviceCommand::Video(active.path, pref));
+                    self.change_stream(hwnd, DeviceCommand::Video(active.path, pref));
                 }
             }
             SetFreeze(on) => {
@@ -3179,15 +3287,15 @@ impl Ui {
             }
             TextMode => {
                 self.picture = crate::ui::PictureKind::Text;
-                self.control(DeviceCommand::TextMode)
+                self.change_stream(hwnd, DeviceCommand::TextMode)
             }
             ImageMode => {
                 self.picture = crate::ui::PictureKind::Image;
-                self.control(DeviceCommand::ImageMode)
+                self.change_stream(hwnd, DeviceCommand::ImageMode)
             }
             DynamicMode => {
                 self.picture = crate::ui::PictureKind::Dynamic;
-                self.control(DeviceCommand::DynamicMode)
+                self.change_stream(hwnd, DeviceCommand::DynamicMode)
             }
             ToggleRetention => {
                 let days = self
@@ -3197,6 +3305,8 @@ impl Ui {
                     .then_some(180);
                 self.save_setting(hwnd, SettingChange::Retention(days));
             }
+            SetJpegQuality(q) => self.save_setting(hwnd, SettingChange::JpegQuality(q)),
+            SetAutoDenoise(on) => self.save_setting(hwnd, SettingChange::AutoDenoise(on)),
             SetDetailedLogging(enabled) => {
                 self.save_setting(hwnd, SettingChange::DetailedLogging(enabled));
                 self.sync_settings_window();
@@ -3563,7 +3673,10 @@ impl Ui {
 
     fn sync_preview_suspension(&mut self) {
         // 已开始的倒计时和自动扫描仍需要新帧。
-        let suspend = self.minimized && self.countdown.is_none() && self.scan.is_none();
+        let suspend = self.minimized
+            && self.countdown.is_none()
+            && self.scan.is_none()
+            && self.pending_photo.is_none();
         if self.preview_suspended == suspend {
             return;
         }

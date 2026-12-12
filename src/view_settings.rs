@@ -29,14 +29,16 @@ const TBM_GETPOS: u32 = WM_USER;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
     Camera,
+    Capture,
     Display,
     Prediction,
     Files,
 }
 
 impl Page {
-    const ALL: [(Self, &'static str); 4] = [
+    const ALL: [(Self, &'static str); 5] = [
         (Self::Camera, "摄像头"),
+        (Self::Capture, "拍摄选项"),
         (Self::Display, "显示与笔迹"),
         (Self::Prediction, "笔尖预测"),
         (Self::Files, "文件管理"),
@@ -45,6 +47,7 @@ impl Page {
     fn height(self) -> i32 {
         match self {
             Self::Camera => 715,
+            Self::Capture => 350,
             Self::Display => 275,
             Self::Prediction => 470,
             Self::Files => 438,
@@ -106,6 +109,8 @@ enum Id {
     OpenData,
     Retention,
     LogLevel,
+    Quality,
+    Denoise,
     Adaptive,
     Fixed,
     Off,
@@ -120,6 +125,7 @@ enum Id {
     ResetPrediction,
     ApplyPrediction,
     CameraTab = 200,
+    CaptureTab,
     DisplayTab,
     PredictionTab,
     FilesTab,
@@ -127,6 +133,7 @@ enum Id {
 
 const TABS: [Id; Page::ALL.len()] = [
     Id::CameraTab,
+    Id::CaptureTab,
     Id::DisplayTab,
     Id::PredictionTab,
     Id::FilesTab,
@@ -221,7 +228,7 @@ struct Window {
     font: HFONT,
     heading_font: HFONT,
     scroll: i32,
-    choices: [(Id, Choices); 6],
+    choices: [(Id, Choices); 7],
     focus: Option<FocusDisplay>,
     ink_pressure: Option<u8>,
     prediction: Option<PredictionSettings>,
@@ -344,6 +351,7 @@ fn select_page(hwnd: HWND, page: Page) {
             Id::Heading,
             match page {
                 Page::Camera => "摄像头设置",
+                Page::Capture => "拍摄选项",
                 Page::Display => "显示与笔迹设置",
                 Page::Prediction => "笔尖预测",
                 Page::Files => "文件管理",
@@ -360,7 +368,12 @@ fn select_page(hwnd: HWND, page: Page) {
     }
 }
 
-pub(super) fn sync(model: &Model, data_path: &str, focus: FocusDisplay, detailed: bool) {
+pub(super) fn sync(
+    model: &Model,
+    data_path: &str,
+    focus: FocusDisplay,
+    settings: &crate::storage::Settings,
+) {
     with_window(|window| {
         window.camera_open = model.current_camera.is_some() && model.is_live;
         window.combo(
@@ -419,6 +432,33 @@ pub(super) fn sync(model: &Model, data_path: &str, focus: FocusDisplay, detailed
         }
         window.combo(Id::Retention, retention, true, "");
         window.combo(
+            Id::Quality,
+            [
+                (75, "节省空间"),
+                (90, "标准"),
+                (95, "高清（推荐）"),
+                (100, "最高"),
+            ]
+            .into_iter()
+            .map(|(q, label)| {
+                (
+                    Command::SetJpegQuality(q),
+                    format!("{label}   {q}"),
+                    q == settings.photo_quality(),
+                )
+            })
+            .collect(),
+            true,
+            "",
+        );
+        window.send(
+            Id::Denoise,
+            BM_SETCHECK,
+            usize::from(settings.auto_denoise),
+            0,
+        );
+        let detailed = settings.detailed_logging;
+        window.combo(
             Id::LogLevel,
             vec![
                 (Command::SetDetailedLogging(false), "普通".into(), !detailed),
@@ -454,6 +494,7 @@ impl Window {
                 Id::Theme,
                 Id::Retention,
                 Id::LogLevel,
+                Id::Quality,
             ]
             .map(|id| (id, Choices::default())),
             focus: None,
@@ -474,6 +515,7 @@ impl Window {
 
         use Kind::*;
         let (camera, display, files) = (Some(Page::Camera), Some(Page::Display), Some(Page::Files));
+        let capture = Some(Page::Capture);
         let x = CONTENT;
         for (i, ((_, text), id)) in Page::ALL.into_iter().zip(TABS).enumerate() {
             window.add(
@@ -494,6 +536,36 @@ impl Window {
             (Label, Some(Id::Heading), "", [x, 25, 0, 30]),
         )?;
         for (page, kind, id, text, pos) in [
+            (capture, Label, None, "照片画质（JPEG）", [x, 79, 0, 24]),
+            (capture, Combo, Some(Id::Quality), "", [x, 105, 230, 160]),
+            (
+                capture,
+                Label,
+                None,
+                "数值越高，字迹细节保留越多，照片文件也越大。",
+                [x, 146, 0, 44],
+            ),
+            (
+                capture,
+                CheckBox,
+                Some(Id::Denoise),
+                "自动降噪",
+                [x, 200, 185, 28],
+            ),
+            (
+                capture,
+                Label,
+                None,
+                "根据画面噪声自动调节强度，保护文字和彩色笔迹边缘。",
+                [x, 235, 0, 50],
+            ),
+            (
+                capture,
+                Label,
+                None,
+                "拍照时会等待对焦稳定。冻结画面按当前帧保存。",
+                [x, 295, 0, 48],
+            ),
             (camera, Label, None, "信号源", [x, 79, 0, 24]),
             (camera, Combo, Some(Id::Camera), "", [x, 104, 0, 230]),
             (camera, Label, None, "分辨率", [x, 153, 0, 24]),
@@ -1097,6 +1169,9 @@ impl Window {
             id if id == Id::Auto as u16 => Action::Focus(FocusCommand::Auto),
             id if id == Id::Lock as u16 => Action::Focus(FocusCommand::Lock),
             id if id == Id::Refresh as u16 => Action::Focus(FocusCommand::Read),
+            id if id == Id::Denoise as u16 => Action::Command(Command::SetAutoDenoise(
+                self.send(Id::Denoise, BM_GETCHECK, 0, 0) != 0,
+            )),
             id if id == Id::SoftwareFocus as u16 => {
                 Action::SoftwareFocus(self.send(Id::SoftwareFocus, BM_GETCHECK, 0, 0) != 0)
             }

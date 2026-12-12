@@ -61,6 +61,8 @@ pub struct Settings {
     pub ink_pressure: u8,
     pub prediction: crate::ink_predict::PredictionSettings,
     pub detailed_logging: bool,
+    pub jpeg_quality: u8,
+    pub auto_denoise: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +81,13 @@ impl SoftwareFocusSettings {
 }
 
 impl Settings {
+    pub fn photo_quality(&self) -> u8 {
+        match self.jpeg_quality {
+            q @ (75 | 90 | 95 | 100) => q,
+            _ => 95,
+        }
+    }
+
     pub fn video_for(&self, path: &str) -> VideoPreference {
         let key = crate::layout::device_instance(path);
         self.video_profiles.get(&key).copied().unwrap_or_else(|| {
@@ -130,6 +139,8 @@ impl Default for Settings {
             ink_pressure: 100,
             prediction: Default::default(),
             detailed_logging: false,
+            jpeg_quality: 95,
+            auto_denoise: true,
         }
     }
 }
@@ -441,8 +452,14 @@ impl Store {
                 .create_new(true)
                 .open(&temp)?;
             let mut writer = BufWriter::new(file);
-            dyn_image
-                .write_to(&mut writer, ImageFormat::Jpeg)
+            let quality = self
+                .state
+                .lock()
+                .expect("store lock poisoned")
+                .settings
+                .photo_quality();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, quality)
+                .encode_image(&dyn_image)
                 .map_err(image_error)?;
             writer.flush()?;
             drop(writer);
@@ -2213,6 +2230,35 @@ mod tests {
         let store = Store::at(root.join("config"), settings)
             .unwrap_or_else(|e| panic!("create test store at {}: {e}", root.display()));
         (store, root)
+    }
+
+    #[test]
+    fn photo_quality_reaches_jpeg_quantization_tables() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.photo_quality(), 95);
+        assert!(old.auto_denoise);
+        let (store, root) = temp_store();
+        let pixels = Pixels {
+            width: 8,
+            height: 8,
+            data: vec![128; 256],
+        };
+        let mut last = 255;
+        for quality in [75, 90, 95, 100] {
+            let mut s = store.settings();
+            s.jpeg_quality = quality;
+            store.save_settings(s).unwrap();
+            let path = store.save_photo(pixels.clone(), 0, false).unwrap().path;
+            let bytes = fs::read(path).unwrap();
+            let dqt = bytes.windows(2).position(|x| x == [0xff, 0xdb]).unwrap();
+            let sum = bytes[dqt + 5..dqt + 69]
+                .iter()
+                .map(|v| u32::from(*v))
+                .sum::<u32>();
+            assert!(sum < last * 64);
+            last = sum / 64;
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

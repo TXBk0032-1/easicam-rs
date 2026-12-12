@@ -112,6 +112,8 @@ pub enum Command {
     ToggleRetention,
     SetRetention(u16),
     SetDetailedLogging(bool),
+    SetJpegQuality(u8),
+    SetAutoDenoise(bool),
     ChangePhotoFolder,
     Light,
     Adjust,

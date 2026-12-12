@@ -98,7 +98,8 @@ class ScanController:
     """取帧回调为每个新摄像头画面返回一个不同的序号。"""
 
     def __init__(self, executable, directory, frame, feedback, changed, saved, *,
-                 orientation=lambda: (0, False)):
+                 orientation=lambda: (0, False), quality=lambda: 95):
+        self.quality = quality
         self.directory = directory
         self.frame = frame
         self.feedback = feedback
@@ -257,7 +258,7 @@ class ScanController:
                 pixbuf = pixbuf.rotate_simple(rotations[turns % 4])
             if mirrored:
                 pixbuf = pixbuf.flip(True)
-            ok, jpeg = pixbuf.save_to_bufferv("jpeg", ["quality"], ["92"])
+            ok, jpeg = pixbuf.save_to_bufferv("jpeg", ["quality"], [str(self.quality())])
             if not ok:
                 raise OSError("无法编码扫描结果")
             directory.mkdir(parents=True, exist_ok=True)
