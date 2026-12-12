@@ -574,7 +574,7 @@ impl Worker {
                         let photo = if origin == PhotoOrigin::Whiteboard {
                             crate::whiteboard::check_available().and_then(|()| {
                                 store.save_photo_after_confirmation(pixels, turns, mirror, |path| {
-                                    crate::whiteboard::send(&[path.to_path_buf()])
+                                    crate::whiteboard::send_and_return(&[path.to_path_buf()])
                                 })
                             })
                         } else {
@@ -660,7 +660,7 @@ impl Worker {
                     )),
                     Job::Send(generation, paths) => Some(WorkResult::WhiteboardSent(
                         generation,
-                        crate::whiteboard::send(&paths),
+                        crate::whiteboard::send_and_return(&paths),
                     )),
                     Job::MaintainRegistry => {
                         if let Err(e) = store.maintain_registry() {
@@ -2290,7 +2290,7 @@ impl Ui {
                             self.ensure_images();
                             self.snapshot.changed();
                             if origin == PhotoOrigin::Whiteboard {
-                                self.toast(hwnd, "已发送到希沃白板");
+                                self.whiteboard_sent(hwnd);
                             } else if !video {
                                 self.toast(hwnd, "照片已保存");
                             }
@@ -2373,7 +2373,7 @@ impl Ui {
                 {
                     self.whiteboard_busy = false;
                     match result {
-                        Ok(()) => self.toast(hwnd, "已发送到希沃白板"),
+                        Ok(()) => self.whiteboard_sent(hwnd),
                         Err(e) => self.toast(hwnd, format!("发送到希沃白板失败：{e}")),
                     }
                 }
@@ -2661,6 +2661,17 @@ impl Ui {
             self.whiteboard_busy = true;
         }
     }
+    fn whiteboard_sent(&mut self, hwnd: HWND) {
+        // 等待确认期间如果用户已从桌面重新唤起展台，保留当前窗口。
+        if self.model.from_whiteboard && !self.minimized {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+        } else {
+            self.toast(hwnd, "已发送到希沃白板");
+        }
+    }
+
     fn command(&mut self, hwnd: HWND, cmd: Command) {
         use Command::*;
         if self.countdown.is_some() {

@@ -21,6 +21,8 @@ const MIN_NOTE_INFO2_VERSION: Version = Version {
 
 const APP_HANDSHAKE: i32 = 1;
 const SERVER_CONTACTED: i32 = 3;
+#[cfg(any(windows, test))]
+const ACTIVATE_EASINOTE: i32 = 31;
 const INSERT_PICTURE: i32 = 65;
 const RESPONSE: i32 = 20;
 const REQUEST_SERVER_INFO: i32 = 95;
@@ -32,26 +34,48 @@ const RESPONSE_NOTE_INFO2: i32 = 252;
 /// local server returned a successful response for every photo insertion.
 pub fn send(paths: &[PathBuf]) -> io::Result<()> {
     let paths = validate_paths(paths)?;
+    let mut stream = connect()?;
+    transact(&mut stream, &paths, Instant::now() + OPERATION_TIMEOUT)
+}
+
+/// 仅白板拉起的 Windows 窗口需要在插图后切回白板。
+#[cfg(windows)]
+pub(crate) fn send_and_return(paths: &[PathBuf]) -> io::Result<()> {
+    let paths = validate_paths(paths)?;
+    let mut stream = connect()?;
+    insert_and_return(&mut stream, &paths, Instant::now() + OPERATION_TIMEOUT)
+}
+
+#[cfg(any(windows, test))]
+fn insert_and_return(
+    stream: &mut TcpStream,
+    paths: &[String],
+    deadline: Instant,
+) -> io::Result<()> {
+    transact(stream, paths, deadline)?;
+    // 4419 的 ActivateEasiNoteMessage 未设置 Parameter，序列化后是 JSON null。
+    // 插图已经确认，激活失败也不能回滚照片或提示用户重复插入。
+    if let Err(error) = send_frame(stream, ACTIVATE_EASINOTE, b"null", deadline) {
+        crate::diagnostic!("白板已接收照片，激活请求发送失败：{error}");
+    }
+    Ok(())
+}
+
+fn connect() -> io::Result<TcpStream> {
     let address = ADDRESS
         .parse::<SocketAddr>()
         .expect("static socket address");
-    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
+    let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
         .map_err(|error| connect_error(error, ADDRESS))?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_millis(200)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    transact(&mut stream, &paths, Instant::now() + OPERATION_TIMEOUT)
+    Ok(stream)
 }
 
 /// Checks the local receiver and active EasiNote before taking a live photo.
 pub fn check_available() -> io::Result<()> {
-    let address = ADDRESS
-        .parse::<SocketAddr>()
-        .expect("static socket address");
-    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
-        .map_err(|error| connect_error(error, ADDRESS))?;
-    stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+    let mut stream = connect()?;
     negotiate(&mut stream, Instant::now() + OPERATION_TIMEOUT)
 }
 fn validate_paths(paths: &[PathBuf]) -> io::Result<Vec<String>> {
@@ -404,18 +428,53 @@ mod tests {
                 json!({ "Paras": ["C:\\photos\\a.jpg", "EasiCamera"] })
             );
             send_test_frame(&mut stream, RESPONSE, br#"{"Paras":["1"]}"#);
+            assert_eq!(receive_frame(&mut stream), (31, b"null".to_vec()));
         });
 
         let mut stream = TcpStream::connect(address).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
-        transact(
+        insert_and_return(
             &mut stream,
             &[String::from(r"C:\photos\a.jpg")],
             Instant::now() + Duration::from_secs(2),
         )
         .unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejection_does_not_activate_the_whiteboard() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            assert_eq!(receive_frame(&mut stream).0, APP_HANDSHAKE);
+            assert_eq!(receive_frame(&mut stream).0, REQUEST_SERVER_INFO);
+            send_test_frame(
+                &mut stream,
+                RESPONSE_SERVER_INFO,
+                br#"{"Version":"2.1.0.31"}"#,
+            );
+            assert_eq!(receive_frame(&mut stream).0, INSERT_PICTURE);
+            send_test_frame(&mut stream, RESPONSE, br#"{"Paras":["0"]}"#);
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        });
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let result = insert_and_return(
+            &mut stream,
+            &["x.jpg".into()],
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(result.is_err());
+        drop(stream);
         server.join().unwrap();
     }
 
