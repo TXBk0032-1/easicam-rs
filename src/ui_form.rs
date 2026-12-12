@@ -235,9 +235,21 @@ impl Model {
                     (
                         Command::SetResolution(size.0, size.1),
                         resolution_text(size),
-                        self.current_resolution == Some(size),
+                        self.preferred_resolution == Some(size),
                     )
                 })
+                .chain((!self.resolutions.is_empty()).then(|| {
+                    let label = self.current_resolution.map_or_else(
+                        || "自动选择".to_string(),
+                        |size| format!("自动选择（当前 {}）", resolution_text(size)),
+                    );
+                    (
+                        Command::AutoResolution,
+                        label,
+                        self.preferred_resolution
+                            .is_none_or(|size| !self.resolutions.contains(&size)),
+                    )
+                }))
                 .collect(),
             ComboId::Retention => {
                 let mut entries = vec![(

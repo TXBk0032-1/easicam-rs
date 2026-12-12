@@ -29,6 +29,19 @@ class SettingsTests(unittest.TestCase):
         photo.write_bytes(b"photo")
         return photo
 
+    def test_video_profiles_follow_device_and_keep_legacy_values(self):
+        self.store.save_settings({"camera_device": "A", "resolution": [1920, 1080],
+                                  "prefer_high_frame_rate": False})
+        settings = self.store.settings
+        prefs = settings["video_profiles"]
+        prefs["B"] = {"resolution": [1280, 720], "prefer_high_frame_rate": True}
+        self.assertNotIn("B", self.store.settings["video_profiles"])
+        self.store.save_settings({"camera_device": "B", "video_profiles": prefs})
+        stored = SettingsStore(self.photos, self.config).settings
+        self.assertEqual(linux_settings.video_settings(stored, "A")["resolution"], [1920, 1080])
+        self.assertTrue(linux_settings.video_settings(stored, "B")["prefer_high_frame_rate"])
+        self.assertIsNone(linux_settings.video_settings(stored, "C")["resolution"])
+
     def test_settings_round_trip_and_validation(self):
         self.assertEqual(self.store.settings["retention_days"], 180)
         self.store.save_settings({"retention_days": None, "resolution": (1920, 1080),

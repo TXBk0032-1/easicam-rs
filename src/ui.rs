@@ -96,6 +96,7 @@ pub enum Command {
     OpenPhotoFolder,
     SelectCamera(usize),
     SetResolution(u32, u32),
+    AutoResolution,
     SetHighFrameRate(bool),
     SetFreeze(bool),
     SetMirror(bool),
@@ -411,6 +412,7 @@ pub struct Model {
     /// 仅展示当前机型支持的功能。
     pub presenter: Option<&'static crate::camera::Presenter>,
     pub current_resolution: Option<(u32, u32)>,
+    pub preferred_resolution: Option<(u32, u32)>,
     /// A just-captured photo whose thumbnail flashes (SlideEnphasizeEffectStoryBoard).
     emphasis: Option<(u64, Instant)>,
     popup: Option<Popup>,
@@ -496,6 +498,7 @@ impl Model {
             mirrored: false,
             presenter: None,
             current_resolution: None,
+            preferred_resolution: None,
             popup: None,
             scroll_offset: 0,
             camera_scroll: 0,
@@ -3753,6 +3756,7 @@ mod tests {
         m.current_camera = Some(0);
         m.resolutions = vec![(1920, 1080), (1280, 720)];
         m.current_resolution = Some((1920, 1080));
+        m.preferred_resolution = m.current_resolution;
         let cameras = m.combo_entries(ComboId::Camera);
         let resolutions = m.combo_entries(ComboId::Resolution);
         assert_eq!(cameras[1].0, Command::SelectCamera(1));

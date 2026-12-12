@@ -1,5 +1,6 @@
 """Linux configuration, managed-photo retention, and crash recovery."""
 
+from copy import deepcopy
 from datetime import date, datetime
 import errno
 import json
@@ -98,6 +99,15 @@ def _absolute_path(value):
     return isinstance(value, str) and "\0" not in value and Path(value).is_absolute()
 
 
+def video_settings(settings, key):
+    profiles = settings.get("video_profiles", {})
+    if key in profiles:
+        return profiles[key]
+    if not profiles and settings.get("camera_device") in (key, None):
+        return settings
+    return {"resolution": None, "prefer_high_frame_rate": True}
+
+
 class SettingsStore:
     """Persistence shared by the window and its background file operations."""
 
@@ -113,6 +123,7 @@ class SettingsStore:
             "photo_dir": str(Path(default_photo_dir).expanduser().absolute()),
             "retention_days": _DEFAULT_RETENTION,
             "camera_device": None,
+            "video_profiles": {},
             "resolution": None,
             "prefer_high_frame_rate": True,
             "appearance": "light",
@@ -146,6 +157,16 @@ class SettingsStore:
         rate = raw.get("prefer_high_frame_rate")
         if isinstance(rate, bool):
             result["prefer_high_frame_rate"] = rate
+        profiles = raw.get("video_profiles")
+        if isinstance(profiles, dict):
+            result["video_profiles"] = {
+                key: {"resolution": _resolution(pref.get("resolution")),
+                      "prefer_high_frame_rate": pref.get("prefer_high_frame_rate") is not False}
+                for key, pref in profiles.items()
+                if isinstance(key, str) and key and isinstance(pref, dict)}
+        if not result["video_profiles"] and result["camera_device"]:
+            result["video_profiles"] = {result["camera_device"]: {
+                "resolution": result["resolution"], "prefer_high_frame_rate": result["prefer_high_frame_rate"]}}
         appearance = raw.get("appearance")
         if appearance in ("light", "dark", "system"):
             result["appearance"] = appearance
@@ -154,10 +175,7 @@ class SettingsStore:
     @property
     def settings(self):
         with self._lock:
-            settings = self._settings.copy()
-            if settings["resolution"] is not None:
-                settings["resolution"] = settings["resolution"][:]
-            return settings
+            return deepcopy(self._settings)
 
     def save_settings(self, settings):
         with self._lock:
@@ -437,7 +455,7 @@ def _text_dialog(Gtk, parent, title, body, message_type=None):
         dialog.destroy()
 
 
-def show_settings(Gtk, parent, store, devices=(), resolutions=()):
+def show_settings(Gtk, parent, store, devices=(), resolutions=(), models=None):
     """Edit settings and return whether the user saved the form."""
     settings = store.settings
     dialog = Gtk.Dialog(title="设置", transient_for=parent, modal=True)
@@ -498,12 +516,22 @@ def show_settings(Gtk, parent, store, devices=(), resolutions=()):
     resolution = Gtk.ComboBoxText()
     row(4, "采集分辨率", resolution)
 
+    rate = Gtk.CheckButton(label="优先使用较高帧率")
+
+    def selected_key():
+        return device.get_active_id() or next(iter(known_devices), None)
+
     def populate_resolutions(*_):
         resolution.remove_all()
         resolution.append("", "自动选择")
         choices = resolutions(device.get_active_id() or None) if callable(resolutions) else resolutions
         sizes = [tuple(size) for size in choices if _resolution(size)]
-        preferred = tuple(settings["resolution"] or [])
+        key = selected_key()
+        profile = video_settings(settings, key)
+        adjustable = models is None or bool(key and models.get(key.split("@")[0], {}).get("rate_setting"))
+        rate.set_sensitive(adjustable)
+        rate.set_active(not adjustable or profile["prefer_high_frame_rate"])
+        preferred = tuple(profile["resolution"] or [])
         if preferred and preferred not in sizes:
             sizes.append(preferred)
         for width, height in dict.fromkeys(sizes):
@@ -512,8 +540,6 @@ def show_settings(Gtk, parent, store, devices=(), resolutions=()):
 
     populate_resolutions()
     device.connect("changed", populate_resolutions)
-    rate = Gtk.CheckButton(label="优先使用较高帧率")
-    rate.set_active(settings["prefer_high_frame_rate"])
     row(5, "采集帧率", rate)
 
     appearance = Gtk.ComboBoxText()
@@ -539,6 +565,10 @@ def show_settings(Gtk, parent, store, devices=(), resolutions=()):
                 "appearance": appearance.get_active_id(),
                 "autostart": autostart.get_active(),
             }
+            if selected_key():
+                profiles = settings["video_profiles"].copy()
+                profiles[selected_key()] = {k: updated[k] for k in ("resolution", "prefer_high_frame_rate")}
+                updated["video_profiles"] = profiles
             try:
                 store.save_settings(updated)
             except (OSError, ValueError) as error:

@@ -332,8 +332,7 @@ enum WorkResult {
 enum SettingChange {
     Appearance(crate::theme::Appearance),
     Presenter(String),
-    Resolution(u32, u32),
-    HighFrameRate(bool),
+    Video(String, crate::storage::VideoPreference),
     InkPressure(u8),
     Prediction(crate::ink_predict::PredictionSettings),
     SoftwareFocus(bool),
@@ -347,9 +346,11 @@ impl SettingChange {
     fn apply(&self, settings: &mut Settings) {
         match self {
             Self::Appearance(value) => settings.appearance = *value,
-            Self::Presenter(link) => settings.device_link = Some(link.clone()),
-            Self::Resolution(w, h) => settings.resolution = Some((*w, *h)),
-            Self::HighFrameRate(value) => settings.prefer_high_frame_rate = *value,
+            Self::Presenter(link) => {
+                settings.migrate_video();
+                settings.device_link = Some(link.clone());
+            }
+            Self::Video(path, pref) => settings.set_video(path, *pref),
             Self::InkPressure(strength) => settings.ink_pressure = *strength,
             Self::Prediction(value) => settings.prediction = *value,
             Self::SoftwareFocus(enabled) => settings.software_focus.enabled = *enabled,
@@ -1910,7 +1911,12 @@ impl Ui {
         self.model.retention_enabled = settings.retention_days.is_some();
         self.model.retention_days =
             settings.retention_days.unwrap_or(180).min(u16::MAX as u32) as u16;
-        self.model.prefer_high_frame_rate = settings.prefer_high_frame_rate;
+        if let Some(active) = self.shared.link.lock().unwrap().as_ref() {
+            let pref = settings.video_for(&active.path);
+            self.model.prefer_high_frame_rate =
+                camera::high_frame_rate_for(&active.path, pref.high);
+            self.model.preferred_resolution = pref.resolution;
+        }
         self.model.ink_pressure = settings.ink_pressure.min(100);
         self.model.appearance = settings.appearance;
         self.model.prediction = settings.prediction;
@@ -2197,7 +2203,8 @@ impl Ui {
                 r.clear_live();
             }
         }
-        self.sync_settings_window();
+        drop(devices);
+        self.sync_settings();
     }
     fn physical_keys(&mut self, hwnd: HWND) {
         use crate::device_keys::DeviceKey;
@@ -2954,14 +2961,24 @@ impl Ui {
                     self.session.set_source(Source::Live);
                 }
             }
-            SetResolution(w, h) => {
-                self.save_setting(hwnd, SettingChange::Resolution(w, h));
-                self.picture_reset();
-                self.control(DeviceCommand::Resolution(w, h));
-            }
-            SetHighFrameRate(high) => {
-                if self.effective_settings().prefer_high_frame_rate != high {
-                    self.command(hwnd, ToggleFrameRate);
+            SetResolution(..) | AutoResolution | SetHighFrameRate(_) | ToggleFrameRate => {
+                let active = self.shared.link.lock().unwrap().clone();
+                let Some(active) = active else {
+                    return;
+                };
+                let mut pref = self.effective_settings().video_for(&active.path);
+                let before = pref;
+                match cmd {
+                    SetResolution(w, h) => pref.resolution = Some((w, h)),
+                    AutoResolution => pref.resolution = None,
+                    SetHighFrameRate(high) => pref.high = high,
+                    ToggleFrameRate => pref.high = !pref.high,
+                    _ => unreachable!(),
+                }
+                if before != pref {
+                    self.save_setting(hwnd, SettingChange::Video(active.path.clone(), pref));
+                    self.picture_reset();
+                    self.control(DeviceCommand::Video(active.path, pref));
                 }
             }
             SetFreeze(on) => {
@@ -2974,12 +2991,6 @@ impl Ui {
                 if self.effective_settings().retention_days.is_some() {
                     self.command(hwnd, ToggleRetention);
                 }
-            }
-            ToggleFrameRate => {
-                let pref = !self.effective_settings().prefer_high_frame_rate;
-                self.save_setting(hwnd, SettingChange::HighFrameRate(pref));
-                self.picture_reset();
-                self.control(DeviceCommand::PreferHighFrameRate(pref));
             }
             BrightnessDown => {
                 self.auto_brightness = false;
@@ -6156,7 +6167,13 @@ mod snapshot_tests {
         let photo_dir = root.join("new-photos");
         for change in [
             SettingChange::PhotoFolder(PathBuf::from("relative")),
-            SettingChange::HighFrameRate(false),
+            SettingChange::Video(
+                "camera".into(),
+                crate::storage::VideoPreference {
+                    resolution: None,
+                    high: false,
+                },
+            ),
             SettingChange::PhotoFolder(photo_dir.clone()),
         ] {
             assert!(worker.submit(Job::SaveSettings(1, change)));
@@ -6181,7 +6198,7 @@ mod snapshot_tests {
         };
         assert!(photo.path.starts_with(&photo_dir));
         assert_eq!(store.settings().photo_dir, photo_dir);
-        assert!(!store.settings().prefer_high_frame_rate);
+        assert!(!store.settings().video_for("camera").high);
         drop(worker);
         std::fs::remove_dir_all(root).unwrap();
     }

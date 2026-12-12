@@ -14,7 +14,7 @@ from linux_canvas import Canvas
 from linux_device import DeviceControls
 from linux_media import Media
 from linux_scan import ScanController
-from linux_settings import choose_recovery, show_about, show_help, show_settings
+from linux_settings import choose_recovery, show_about, show_help, show_settings, video_settings
 
 
 def button(title, callback):
@@ -46,7 +46,7 @@ class Presenter:
         self.frames = 0
         self.rejected_caps = None
         self.active_caps = None
-        self.device = None
+        self.device = self.active_key = None
         self.fullscreen = False
         self.window = Gtk.Window(title="EasiCam · 教学展台")
         self.window.set_default_size(1080, 700)
@@ -168,12 +168,14 @@ class Presenter:
             self.feedback("未发现选定的 USB 展台；连接后会自动重试。")
             return
         self.device = device
+        self.active_key = key
         self.controls.attach(device, key)
         self.scanner.mode_button.set_sensitive(demo or bool(self.controls.profile.get("scan")))
         if device and not self.controls.target:
             self.stop_stream()
             self.feedback("无法访问选定展台，请检查设备权限或重新连接。")
             return
+        cfg = video_settings(cfg, key)
         caps = self.controls.capture_caps(cfg.get("resolution"), cfg.get("prefer_high_frame_rate", True)) if device else None
         source = "v4l2src name=camera" if device else "videotestsrc is-live=true pattern=ball"
         if caps and (key, caps) == self.rejected_caps:
@@ -384,11 +386,12 @@ class Presenter:
     def settings(self):
         before = self.store.settings.copy()
         if show_settings(Gtk, self.window, self.store, [(key, item[1]) for key, item in self.devices().items()],
-                         self.controls.resolutions()):
+                         lambda key: self.controls.resolutions() if (key or next(iter(self.devices()), None)) == self.active_key else (),
+                         self.supported):
             after = self.store.settings
             self.apply_appearance()
             self.media.refresh()
-            if any(before.get(k) != after.get(k) for k in ("camera_device", "resolution",
+            if any(before.get(k) != after.get(k) for k in ("camera_device", "video_profiles", "resolution",
                                                            "prefer_high_frame_rate")):
                 self.rejected_caps = None
                 self.restart()

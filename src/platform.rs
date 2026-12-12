@@ -66,8 +66,7 @@ pub enum DeviceCommand {
     SelectCamera(usize),
     /// 系统设备通知也在窗口隐藏时刷新列表。
     RefreshDevices(Option<String>),
-    Resolution(u32, u32),
-    PreferHighFrameRate(bool),
+    Video(String, crate::storage::VideoPreference),
     PreviewMinimized(bool),
     Light,
     Brightness(i32),
@@ -177,9 +176,8 @@ impl LivePlatform {
                     window_session: None,
                     keys,
                     source_ids: HashMap::new(),
-                    selection: CameraSelection::new(settings.device_link),
-                    resolution: settings.resolution,
-                    prefer_high_frame_rate: settings.prefer_high_frame_rate,
+                    selection: CameraSelection::new(settings.device_link.clone()),
+                    video_settings: settings.clone(),
                     picture_mode: None,
                     stalled: Default::default(),
                     software_focus: settings.software_focus,
@@ -383,8 +381,7 @@ struct Capture {
     keys: Option<Arc<KeyReceiver>>,
     source_ids: HashMap<String, usize>,
     selection: CameraSelection,
-    resolution: Option<(u32, u32)>,
-    prefer_high_frame_rate: bool,
+    video_settings: crate::storage::Settings,
     picture_mode: Option<PictureMode>,
     stalled: (String, Vec<crate::camera::Format>),
     software_focus: SoftwareFocusSettings,
@@ -695,14 +692,15 @@ impl Capture {
         if !crate::camera::same_link(&dev.link, &self.stalled.0) {
             self.stalled = (dev.link.clone(), Vec::new());
         }
+        let pref = self.video_settings.video_for(&dev.link);
         let saved_focus = self.saved_focus(&dev.link);
         let opened = if is_dynamic(self.picture_mode) {
             Camera::open_dynamic(&dev, saved_focus, &self.stalled.1)
         } else {
             Camera::open_preview(
                 &dev,
-                self.resolution,
-                self.prefer_high_frame_rate,
+                pref.resolution,
+                pref.high,
                 saved_focus,
                 &self.stalled.1,
             )
@@ -975,6 +973,10 @@ impl Capture {
                     .find(|device| device.id == id)
                     .map(|device| device.link.clone());
                 let Some(link) = link else { return };
+                if crate::camera::presenter(&link).is_some() {
+                    self.video_settings.migrate_video();
+                    self.video_settings.device_link = Some(link.clone());
+                }
                 self.selection.select(link);
                 self.picture_mode = None;
                 if self.cam.is_some() {
@@ -988,15 +990,19 @@ impl Capture {
             | DeviceCommand::SoftwareFocus(..) => {
                 unreachable!("设备与窗口生命周期独立处理")
             }
-            DeviceCommand::Resolution(w, h) => {
-                self.resolution = Some((w, h));
-                self.picture_mode = None;
-                self.reopen_with_current_stream(streaming, awaiting_first);
-            }
-            DeviceCommand::PreferHighFrameRate(value) => {
-                self.prefer_high_frame_rate = value;
-                self.picture_mode = None;
-                self.reopen_with_current_stream(streaming, awaiting_first);
+            DeviceCommand::Video(path, pref) => {
+                self.video_settings.set_video(&path, pref);
+                if self
+                    .shared
+                    .link
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|c| crate::camera::same_link(&c.path, &path))
+                {
+                    self.picture_mode = None;
+                    self.reopen_with_current_stream(streaming, awaiting_first);
+                }
             }
             DeviceCommand::Brightness(step) => {
                 self.apply_control(|cam| cam.set_brightness(step), "亮度");

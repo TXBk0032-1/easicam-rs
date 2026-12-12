@@ -29,6 +29,23 @@ const CONFIG_FILES: [&str; 5] = [
     "gpu-upload.json",
 ];
 
+/// 分辨率和帧率按物理设备实例保存。空分辨率表示自动协商。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoPreference {
+    pub resolution: Option<(u32, u32)>,
+    pub high: bool,
+}
+
+impl Default for VideoPreference {
+    fn default() -> Self {
+        Self {
+            resolution: None,
+            high: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -37,6 +54,7 @@ pub struct Settings {
     pub resolution: Option<(u32, u32)>,
     pub prefer_high_frame_rate: bool,
     pub device_link: Option<String>,
+    pub video_profiles: BTreeMap<String, VideoPreference>,
     pub appearance: crate::theme::Appearance,
     pub software_focus: SoftwareFocusSettings,
     pub ink_pressure: u8,
@@ -59,6 +77,43 @@ impl SoftwareFocusSettings {
     }
 }
 
+impl Settings {
+    pub fn video_for(&self, path: &str) -> VideoPreference {
+        let key = crate::layout::device_instance(path);
+        self.video_profiles.get(&key).copied().unwrap_or_else(|| {
+            if self.video_profiles.is_empty()
+                && self.device_link.as_ref().map_or_else(
+                    || crate::camera::presenter(path).is_some(),
+                    |old| crate::layout::device_instance(old) == key,
+                )
+            {
+                VideoPreference {
+                    resolution: self.resolution,
+                    high: self.prefer_high_frame_rate,
+                }
+            } else {
+                VideoPreference::default()
+            }
+        })
+    }
+
+    /// 旧版只有一份分辨率和帧率。首次切换前仅迁移给上次选中的展台。
+    pub fn migrate_video(&mut self) {
+        if self.video_profiles.is_empty()
+            && let Some(path) = &self.device_link
+        {
+            self.video_profiles
+                .insert(crate::layout::device_instance(path), self.video_for(path));
+        }
+    }
+
+    pub fn set_video(&mut self, path: &str, pref: VideoPreference) {
+        self.migrate_video();
+        self.video_profiles
+            .insert(crate::layout::device_instance(path), pref);
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -67,6 +122,7 @@ impl Default for Settings {
             resolution: None,
             prefer_high_frame_rate: true,
             device_link: None,
+            video_profiles: Default::default(),
             appearance: crate::theme::Appearance::default(),
             software_focus: SoftwareFocusSettings::default(),
             ink_pressure: 100,
@@ -797,8 +853,16 @@ fn validate_settings(settings: &Settings) -> io::Result<()> {
             "photo directory must be an absolute path",
         ));
     }
-    if let Some((width, height)) = settings.resolution
-        && (width == 0 || height == 0 || width > 16_384 || height > 16_384)
+    if settings
+        .resolution
+        .into_iter()
+        .chain(
+            settings
+                .video_profiles
+                .values()
+                .filter_map(|p| p.resolution),
+        )
+        .any(|(width, height)| width == 0 || height == 0 || width > 16_384 || height > 16_384)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2078,6 +2142,34 @@ fn lock_error<T>(_: std::sync::PoisonError<T>) -> io::Error {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn video_preferences_follow_instances_and_migrate_only_once() {
+        let a = "usb#vid_1ff7&pid_0f51#A#{a}";
+        let b = "usb#vid_1ff7&pid_0f51#B#{b}";
+        let mut settings = Settings {
+            device_link: Some(a.into()),
+            resolution: Some((1280, 720)),
+            prefer_high_frame_rate: false,
+            ..Settings::default()
+        };
+        let old = settings.video_for(a);
+        assert!(!old.high);
+        assert_eq!(settings.video_for(b), VideoPreference::default());
+        let pref = VideoPreference {
+            resolution: Some((1920, 1080)),
+            high: true,
+        };
+        settings.set_video(b, pref);
+        settings.device_link = Some(b.into());
+        let stored = serde_json::to_vec(&settings).unwrap();
+        let mut restored: Settings = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(restored.video_for(&a.to_uppercase()), old);
+        assert_eq!(restored.video_for(b), pref);
+        restored.set_video(b, VideoPreference::default());
+        assert_eq!(restored.video_for(a), old);
+        assert_eq!(restored.video_for(b).resolution, None);
+    }
 
     #[test]
     fn focus_calibration_is_opt_in_and_uses_the_device_instance() {
