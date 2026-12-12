@@ -20,8 +20,8 @@ use crate::platform::DeviceCommand;
 use crate::render_canvas::{D2dCanvas, GdiCanvas, TextFormats};
 use crate::resident::Msg;
 use crate::session::{
-    Area, INK_TOLERANCE, Instance, Point, Session, Source, Stroke, ViewTransform, ink_taper_factor,
-    ink_taper_width,
+    Area, INK_TOLERANCE, Instance, Point, Session, Source, Stroke, StrokeBounds, ViewTransform,
+    ink_taper_factor, ink_taper_width,
 };
 use crate::state::Event;
 use crate::storage::{Pixels, Recovery, SavedPhoto, Settings, Store};
@@ -4677,6 +4677,35 @@ impl<'a> InkView<'a> {
             scale: (r.w / rw).min(r.h / rh) * t.zoom,
         }
     }
+    /// 以窗口像素保守包围整笔轮廓，含平滑、压感、连接处和抗锯齿。
+    fn coverage(&self, bounds: StrokeBounds) -> Option<Rect> {
+        let (w, h, r) = (self.image.0, self.image.1, self.r);
+        // 视图只做正交旋转、镜像、等比缩放和平移。与实际绘制使用同一坐标转换。
+        let project = |p| self.t.image_to_screen(w, h, r.w, r.h, p);
+        let (a, b) = (project(bounds.min), project(bounds.max));
+        let (dx, dy) = ((a.x - b.x).abs(), (a.y - b.y).abs());
+        // Catmull-Rom 对应的贝塞尔控制点最多超出采样范围的 1/6。
+        // 半径也随曲线插值，轮廓法线最长再放大 1.25 倍，合计用 1.5 倍覆盖。
+        let pad = bounds.radius * self.scale * 1.5 + 2.0;
+        let (px, py) = (dx / 6.0 + pad, dy / 6.0 + pad);
+        let x = (r.x + a.x.min(b.x) - px).floor();
+        let y = (r.y + a.y.min(b.y) - py).floor();
+        let right = (r.x + a.x.max(b.x) + px).ceil();
+        let bottom = (r.y + a.y.max(b.y) + py).ceil();
+        // 极端坐标的浮点误差可能超过抗锯齿边距，回退到完整绘制。
+        [x, y, right, bottom]
+            .iter()
+            .all(|v| v.abs() < 1.0e6)
+            .then(|| Rect::new(x, y, right - x, bottom - y))
+    }
+
+    fn touches_clip(&self, i: &Instance, index: usize, clip: Rect) -> bool {
+        i.strokes
+            .bounds_at(index)
+            .and_then(|b| self.coverage(b))
+            .is_none_or(|cover| overlap(clip, cover).is_some())
+    }
+
     /// 绘制随压感变化的笔画，从尖起笔过渡到正常笔宽。
     fn stroke(&self, c: &mut dyn Canvas, s: &Stroke, tip: Option<Point>) {
         let points: Vec<_> = (0..s.points.len()).map(|i| self.sample(s, i)).collect();
@@ -5152,6 +5181,13 @@ fn ink_layer_area(
     }
 }
 
+#[derive(Clone, Copy)]
+enum InkUpdate {
+    Full,
+    Append(usize),
+    Erase(Rect),
+}
+
 impl InkLayer {
     fn area(&self) -> Rect {
         Rect::new(
@@ -5161,6 +5197,57 @@ impl InkLayer {
             self.size.1 as f32,
         )
     }
+    /// 擦除时按整数像素裁剪、清空，再按原叠放次序重画与该区相交的所有笔画。
+    /// 已完成笔画之外的临时墨迹仍由主场景独立绘制。
+    unsafe fn paint(
+        &self,
+        c: &mut D2dCanvas,
+        target: Option<&ID2D1Bitmap1>,
+        i: &Instance,
+        update: InkUpdate,
+    ) -> Result<()> {
+        let (_, region, (w, h)) = self.view;
+        let view = InkView::new(i, region, w, h);
+        let start = if let InkUpdate::Append(n) = update {
+            n
+        } else {
+            0
+        };
+        unsafe {
+            c.ctx.SetTarget(&self.bitmap);
+            c.ctx.BeginDraw();
+            c.ctx
+                .SetTransform(&Matrix3x2::translation(-self.origin.0, -self.origin.1));
+            if let InkUpdate::Erase(clip) = update {
+                c.ctx.PushAxisAlignedClip(
+                    &crate::render_canvas::rect(clip),
+                    D2D1_ANTIALIAS_MODE_ALIASED,
+                );
+            }
+            if !matches!(update, InkUpdate::Append(_)) {
+                c.ctx.Clear(Some(&D2D1_COLOR_F::default()));
+            }
+            for (k, stroke) in i.strokes.iter().enumerate().skip(start) {
+                if let InkUpdate::Erase(clip) = update
+                    && !view.touches_clip(i, k, clip)
+                {
+                    continue;
+                }
+                view.stroke(c, stroke, None);
+            }
+            if matches!(update, InkUpdate::Erase(_)) {
+                c.ctx.PopAxisAlignedClip();
+            }
+            let done = c.ctx.EndDraw(None, None);
+            c.ctx.SetTransform(&identity());
+            match target {
+                Some(t) => c.ctx.SetTarget(t),
+                None => c.ctx.SetTarget(None::<&ID2D1Image>),
+            }
+            done
+        }
+    }
+
     /// How to draw this layer now that a gesture moved `i`, if it still holds
     /// all the ink in sight: `Some(None)` when it has not moved.
     fn follow(
@@ -5193,11 +5280,8 @@ impl InkLayer {
     }
 }
 impl InkLayers {
-    /// Bring the layer of `i`, shown in `r`, up to date. Strokes added since
-    /// are drawn onto it; any other change (undo, erase, a new view) redraws
-    /// it, except that while a gesture is `moving` the picture, the layer
-    /// moves along as long as it holds all the ink in sight. Call outside a
-    /// frame; `c.ctx` is left drawing to `target`.
+    /// 更新已完成笔画的位图。视图不变时追加新笔画或局部重画擦除区域；
+    /// 平移缩放期间尽量沿用原位图，无法验证缓存时重新绘制。须在帧外调用。
     unsafe fn update(
         &mut self,
         c: &mut D2dCanvas,
@@ -5208,28 +5292,40 @@ impl InkLayers {
         moving: bool,
     ) -> Result<()> {
         let view = (i.transform, r, image);
-        let old = self.0.get(&i.id);
         if i.strokes.is_empty() {
             self.0.remove(&i.id);
             return Ok(());
         }
         let now = transform_matrix(i, r, image.0, image.1);
-        if moving
-            && let Some(l) = old
-            && let Some(moved) = l.follow(i, r, image, &now)
-        {
-            if let Some(l) = self.0.get_mut(&i.id) {
+        let mut prefix = None;
+        if let Some(l) = self.0.get_mut(&i.id) {
+            if moving && let Some(moved) = l.follow(i, r, image, &now) {
                 l.moved = moved;
+                return Ok(());
             }
-            return Ok(());
+            if l.view == view && l.moved.is_none() {
+                if i.ink_prefix(l.drawn) == l.prefix {
+                    if l.drawn == i.strokes.len() {
+                        return Ok(());
+                    }
+                    prefix = Some(l.drawn);
+                } else if !moving
+                    && let Some(bounds) = l.prefix.and_then(|key| i.strokes.erased_since(key))
+                    && let Some(area) = InkView::new(i, r, image.0, image.1).coverage(bounds)
+                {
+                    // 只有擦除时旧位图仍足够大，保留其原点和大小。视口外的改动只更新标记。
+                    if let Some(clip) = overlap(l.area(), area) {
+                        unsafe {
+                            l.paint(c, target, i, InkUpdate::Erase(clip))?;
+                        }
+                    }
+                    l.drawn = i.strokes.len();
+                    l.prefix = i.ink_prefix(l.drawn);
+                    return Ok(());
+                }
+            }
         }
-        // 只有新增笔画仍落在原位图内时才追加，否则从全部笔画重建。
-        let prefix = old
-            .filter(|l| l.view == view && l.moved.is_none() && i.ink_prefix(l.drawn) == l.prefix)
-            .map(|l| l.drawn);
-        if prefix == Some(i.strokes.len()) {
-            return Ok(());
-        }
+        let old = self.0.get(&i.id);
         let ink = match (old, prefix) {
             (Some(l), Some(n)) => union(l.ink, ink_box(&i.strokes[n..])),
             _ => ink_box(&i.strokes),
@@ -5274,38 +5370,24 @@ impl InkLayers {
                     },
                 )?,
             };
-            c.ctx.SetTarget(&bitmap);
-            c.ctx.BeginDraw();
-            c.ctx
-                .SetTransform(&Matrix3x2::translation(-origin.0, -origin.1));
-            if kept.is_none() {
-                c.ctx.Clear(Some(&D2D1_COLOR_F::default()));
-            }
-            let v = InkView::new(i, r, image.0, image.1);
-            for s in &i.strokes[kept.unwrap_or(0)..] {
-                v.stroke(c, s, None);
-            }
-            let done = c.ctx.EndDraw(None, None);
-            c.ctx.SetTransform(&identity());
-            match target {
-                Some(t) => c.ctx.SetTarget(t),
-                None => c.ctx.SetTarget(None::<&ID2D1Image>),
-            }
-            done?;
-            self.0.insert(
-                i.id,
-                InkLayer {
-                    bitmap,
-                    origin,
-                    size,
-                    view,
-                    matrix: now,
-                    drawn: i.strokes.len(),
-                    prefix: i.ink_prefix(i.strokes.len()),
-                    ink,
-                    moved: None,
-                },
-            );
+            let layer = InkLayer {
+                bitmap,
+                origin,
+                size,
+                view,
+                matrix: now,
+                drawn: i.strokes.len(),
+                prefix: i.ink_prefix(i.strokes.len()),
+                ink,
+                moved: None,
+            };
+            layer.paint(
+                c,
+                target,
+                i,
+                kept.map_or(InkUpdate::Full, InkUpdate::Append),
+            )?;
+            self.0.insert(i.id, layer);
         }
         Ok(())
     }
@@ -6790,6 +6872,109 @@ mod d2d_tests {
             check(&s, "zoomed out");
             s.current_mut().clear();
             assert_eq!(check(&s, "cleared"), blank);
+        }
+    }
+
+    #[test]
+    fn local_erase_skips_distant_ink_on_a_full_board() {
+        let mut session = Session::new();
+        let i = session.current_mut();
+        for k in 0..2000 {
+            let x = 24.0 + (k % 50) as f32 * 38.0;
+            let y = 20.0 + (k / 50) as f32 * 26.0;
+            i.pen_begin(1, Point { x, y }, 0xFF102030, 4.0, Some(0.1));
+            i.pen_append(
+                1,
+                Point {
+                    x: x + 5.0,
+                    y: y + 14.0,
+                },
+                Some(1.0),
+            );
+            i.pen_append(1, Point { x: x + 20.0, y }, Some(0.2));
+            i.pen_end(1);
+        }
+        let previous = i.ink_prefix(i.strokes.len()).unwrap();
+        let center = Point { x: 960.0, y: 540.0 };
+        assert!(i.erase(center, center, (48.0, 72.0), false) > 0);
+        let bounds = i.strokes.erased_since(previous).unwrap();
+        let r = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let view = InkView::new(i, r, r.w, r.h);
+        let clip = view.coverage(bounds).unwrap();
+        let redraw = (0..i.strokes.len())
+            .filter(|&k| view.touches_clip(i, k, clip))
+            .count();
+        assert!(redraw > 0 && redraw < 100, "重画 {redraw} 笔");
+    }
+
+    /// 局部多次清空、叠画后须与整层重画等价，尤其是穿过裁剪边缘的半透明线。
+    #[test]
+    fn erased_layers_match_full_redraw_with_overlapping_translucent_ink() {
+        unsafe {
+            let size = (400, 300);
+            let mut o = offscreen(D3D_DRIVER_TYPE_WARP, size.0, size.1);
+            let r = Rect::new(13.5, 7.25, 360.0, 270.0);
+            let mut layers = InkLayers::default();
+            let mut s = Session::new();
+            let i = s.current_mut();
+            for k in 0..10 {
+                let y = 60.0 + k as f32 * 40.0;
+                i.pen_begin(1, Point { x: 60.0, y }, 0x904498C3, 12.0, None);
+                i.pen_append(1, Point { x: 520.0, y }, None);
+                i.pen_end(1);
+            }
+            // 短线交叠、压感和急弯。长线穿过局部重画区，但不一定被切断。
+            for k in 0..16 {
+                let x = 100.0 + (k % 4) as f32 * 110.0;
+                let y = 100.0 + (k / 4) as f32 * 80.0;
+                i.pen_begin(1, Point { x, y }, 0x9FE12838, 11.0, Some(0.2));
+                for (dx, dy, p) in [(5.0, 24.0, 1.0), (24.0, 25.0, 0.8), (34.0, -10.0, 0.2)] {
+                    i.pen_append(
+                        1,
+                        Point {
+                            x: x + dx,
+                            y: y + dy,
+                        },
+                        Some(p),
+                    );
+                }
+                i.pen_end(1);
+            }
+            let edge = Point { x: 600.0, y: 240.0 };
+            i.pen_begin(1, edge, 0xFF102030, 8.0, None);
+            i.pen_end(1);
+
+            for turn in 0..4 {
+                i.transform.quarter_turns = turn;
+                i.transform.mirror = turn >= 2;
+                i.transform.set_zoom(1.05);
+                let before = ink_frame(&mut o, Some(&mut layers), i, r, size);
+                let bitmap = layers.0[&i.id].bitmap.clone();
+                let hit = Point { x: 234.0, y: 205.0 };
+                assert!(i.erase(hit, hit, (4.0, 3.0), false) > 0);
+                for k in 1..=4 {
+                    let a = Point {
+                        x: hit.x + k as f32 * 2.0,
+                        ..hit
+                    };
+                    i.erase(hit, a, (4.0, 3.0), true);
+                    let actual = ink_frame(&mut o, Some(&mut layers), i, r, size);
+                    let expected = ink_frame(&mut o, None, i, r, size);
+                    assert!(
+                        max_difference(&actual, &expected) <= 3,
+                        "旋转 {turn}，第 {k} 步"
+                    );
+                    assert!(max_difference(&actual, &before) > 20);
+                }
+                // 擦掉决定外框的独立点后，仍复用原位图，外框之外的墨迹不能丢。
+                assert_eq!(i.erase(edge, edge, (6.0, 6.0), true), 1);
+                let actual = ink_frame(&mut o, Some(&mut layers), i, r, size);
+                assert_eq!(layers.0[&i.id].bitmap, bitmap);
+                let direct = ink_frame(&mut o, None, i, r, size);
+                assert!(max_difference(&actual, &direct) <= 3);
+                assert!(i.undo());
+                assert_eq!(ink_frame(&mut o, Some(&mut layers), i, r, size), before);
+            }
         }
     }
 

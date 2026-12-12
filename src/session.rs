@@ -443,11 +443,7 @@ impl Instance {
             *sweep = None;
         }
         match edit {
-            Edit::Added => {
-                self.strokes.epoch = stroke_id();
-                self.strokes.items.pop();
-                self.strokes.bounds.pop();
-            }
+            Edit::Added => self.strokes.pop_finished(),
             Edit::Erased(erased) => self.strokes.restore(erased, vec![]),
             Edit::Cleared(mut all) => {
                 all.append(&mut self.strokes.items);
@@ -1417,6 +1413,54 @@ mod tests {
         assert_ne!(i.ink_prefix(1), restored);
         i.clear();
         assert_eq!(i.ink_prefix(1), None);
+    }
+
+    #[test]
+    fn erase_damage_uses_full_strokes_and_requires_uninterrupted_history() {
+        let mut i = Instance::new(1, Source::Live);
+        for x in [0.0, 50.0, 100.0] {
+            stroke(&mut i, x);
+        }
+        let first = i.ink_prefix(i.strokes.len()).unwrap();
+        assert_eq!(erase_at(&mut i, 5.0, 0.0, 1.0, false), 1);
+        let second = i.ink_prefix(i.strokes.len()).unwrap();
+        assert_eq!(erase_at(&mut i, 55.0, 0.0, 1.0, false), 1);
+        let both = i.strokes.erased_since(first).unwrap();
+        assert_eq!((both.min.x, both.max.x), (0.0, 60.0));
+        let last = i.strokes.erased_since(second).unwrap();
+        assert_eq!((last.min.x, last.max.x), (50.0, 60.0));
+
+        // 缓存不写入恢复文件，也不能跨过外部编辑、撤销、加笔或清屏。
+        let saved = serde_json::to_string(&i).unwrap();
+        assert!(!saved.contains("damage") && !saved.contains("bounds"));
+        let restored: Instance = serde_json::from_str(&saved).unwrap();
+        assert!(restored.strokes.erased_since(first).is_none());
+        let mut external = i.clone();
+        external.strokes[0].points[0].y = 5.0;
+        assert!(external.strokes.erased_since(first).is_none());
+        let mut appended = i.clone();
+        stroke(&mut appended, 500.0);
+        assert!(appended.strokes.erased_since(first).is_none());
+        let mut cleared = i.clone();
+        cleared.clear();
+        assert!(cleared.strokes.erased_since(first).is_none());
+        assert!(i.undo());
+        assert!(i.strokes.erased_since(first).is_none());
+    }
+
+    #[test]
+    fn long_gaps_between_ink_frames_fall_back_to_full_redraw() {
+        let mut i = Instance::new(1, Source::Live);
+        for k in 0..100 {
+            stroke(&mut i, k as f32 * 20.0);
+        }
+        let first = i.ink_prefix(i.strokes.len()).unwrap();
+        for k in 0..80 {
+            let previous = i.ink_prefix(i.strokes.len()).unwrap();
+            assert_eq!(erase_at(&mut i, k as f32 * 20.0 + 5.0, 0.0, 1.0, true), 1);
+            assert!(i.strokes.erased_since(previous).is_some());
+        }
+        assert!(i.strokes.erased_since(first).is_none());
     }
 
     #[test]

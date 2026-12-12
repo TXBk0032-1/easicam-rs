@@ -2,7 +2,28 @@
 
 use super::{Stroke, StrokeBounds, stroke_id};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
+
+/// 只保留最近若干次命中。渲染落后更多时直接重画。
+const DAMAGE_LIMIT: usize = 32;
+
+impl StrokeBounds {
+    fn union(self, other: Self) -> Self {
+        use super::Point;
+        Self {
+            min: Point {
+                x: self.min.x.min(other.min.x),
+                y: self.min.y.min(other.min.y),
+            },
+            max: Point {
+                x: self.max.x.max(other.max.x),
+                y: self.max.y.max(other.max.y),
+            },
+            radius: self.radius.max(other.radius),
+        }
+    }
+}
 
 /// 保持会话文件中的笔画数组格式。每个边界都对应同一位置的笔画。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -14,14 +35,59 @@ pub struct Strokes {
     /// 只有改变已完成笔画前缀的操作才更新，供渲染器验证缓存。
     #[serde(skip)]
     pub(super) epoch: u64,
+    /// 擦除之前的前缀和被切原笔画的范围。独立于撤销记录，一帧可合并多个触点。
+    #[serde(skip)]
+    damage: VecDeque<((u64, u64), StrokeBounds)>,
 }
 
 impl Strokes {
+    #[cfg(windows)]
+    pub(crate) fn bounds_at(&self, index: usize) -> Option<StrokeBounds> {
+        self.bounds.get(index).copied().flatten()
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn erased_since(&self, prefix: (u64, u64)) -> Option<StrokeBounds> {
+        self.damage
+            .iter()
+            .skip_while(|(key, _)| *key != prefix)
+            .map(|(_, area)| *area)
+            .reduce(StrokeBounds::union)
+    }
+
+    fn track_erasure(&mut self, cuts: &[(usize, Vec<Stroke>)]) {
+        // 片段的点都来自原笔画或其线段上的插值点。记录整笔，覆盖切断后
+        // 重新拟合的曲线、线宽和端帽变化；不能只清除橡皮经过的矩形。
+        let mut area = None;
+        for &(index, _) in cuts {
+            let Some(bounds) = self.bounds[index] else {
+                self.damage.clear();
+                return;
+            };
+            area = Some(area.map_or(bounds, |old: StrokeBounds| old.union(bounds)));
+        }
+        if let (Some(area), Some(last)) = (area, self.last()) {
+            let prefix = (self.epoch, last.id);
+            if self.damage.len() == DAMAGE_LIMIT {
+                self.damage.pop_front();
+            }
+            self.damage.push_back((prefix, area));
+        }
+    }
+
+    pub(super) fn pop_finished(&mut self) {
+        self.damage.clear();
+        self.epoch = stroke_id();
+        self.items.pop();
+        self.bounds.pop();
+    }
+
     /// 返回被替换的原笔画、原位置和替换它的片段数，供合并撤销记录。
     pub(super) fn replace_cuts(
         &mut self,
         cuts: Vec<(usize, Vec<Stroke>)>,
     ) -> Vec<(usize, Stroke, usize)> {
+        self.track_erasure(&cuts);
         self.epoch = stroke_id();
         let mut replaced = Vec::with_capacity(cuts.len());
         // 连续擦过笔画末端通常只是缩短已有片段，不搬动其余笔画。
@@ -94,6 +160,7 @@ impl Strokes {
     }
 
     pub(super) fn push_finished(&mut self, stroke: Stroke) {
+        self.damage.clear();
         self.ensure_bounds();
         self.bounds.push(stroke.bounds());
         self.items.push(stroke);
@@ -111,6 +178,7 @@ impl Deref for Strokes {
 impl DerefMut for Strokes {
     fn deref_mut(&mut self) -> &mut Self::Target {
         // 即使只改了中间一个坐标，笔画 ID 和点数也可能都没变。
+        self.damage.clear();
         self.bounds.clear();
         self.epoch = stroke_id();
         &mut self.items
