@@ -82,6 +82,22 @@ fn sample(data: &[u8], width: usize, height: usize) -> Option<Sample> {
                 } else {
                     (luma(x, y - fine_radius) - luma(x, y + fine_radius)).abs()
                 };
+                // 极细的横线可能只落在宽采样的一端。检查端点相邻像素，避免把白纸上
+                // 的单像素黑线当作宽渐变。低对比度噪声不参与这项补偿。
+                let narrow = if narrow < 8 && wide >= 70 {
+                    let near = if bh >= bv {
+                        (left - luma(x - radius + 1, y))
+                            .abs()
+                            .max((right - luma(x + radius - 1, y)).abs())
+                    } else {
+                        (top - luma(x, y - radius + 1))
+                            .abs()
+                            .max((bottom - luma(x, y + radius - 1)).abs())
+                    };
+                    if near * 4 >= wide * 3 { near } else { narrow }
+                } else {
+                    narrow
+                };
                 fine += narrow.min(wide).pow(2);
                 broad += wide.pow(2);
                 edges += 1;
@@ -165,7 +181,7 @@ impl Search {
         })
     }
 
-    /// 在同一页上不反复试探。冷却后换页可以重新爬山，严重失焦随时交给自动。
+    /// 冷却后换页或同一页明显变糊都可以重新爬山，严重失焦随时交给自动。
     pub(crate) fn monitor(mut self, value: i32, now: Instant) -> Self {
         self.last_peak = self.peak.take();
         self.jump = false;
@@ -594,6 +610,10 @@ mod tests {
                 for y in (offset..1080).step_by(gap) {
                     data[y * 7680..(y + 1) * 7680].fill(40);
                 }
+                assert!(
+                    sample(&data, 1920, 1080).is_none_or(|s| !s.severe && s.sharpness >= BLUR),
+                    "gap={gap}, offset={offset}"
+                );
                 let mut burst = Burst::default();
                 assert!(
                     (0..3).any(|_| burst.observe(&data, 1920, 1080, true).1),
