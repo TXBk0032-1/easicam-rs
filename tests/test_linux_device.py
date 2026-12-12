@@ -22,6 +22,13 @@ class CaptureFormats(unittest.TestCase):
         self.assertEqual(device.choose_format(modes, (1920, 1080)), modes[0])
         self.assertEqual(device.choose_format(modes, prefer_high_frame_rate=False), modes[0])
 
+    def test_high_resolution_only_prefers_live_stream(self):
+        for size in [(2400, 2096), (3264, 2448), (2560, 1440)]:
+            modes = [camera_format(4224, 3120, 5), camera_format(*size, 20)]
+            for high in (True, False):
+                self.assertEqual(device.choose_format(modes, None, high), modes[1])
+                self.assertEqual(device.choose_format(modes, (4224, 3120), high), modes[0])
+
     def test_preview_and_explicit_preferences(self):
         formats = [
             camera_format(2592, 1944, 20),

@@ -237,12 +237,14 @@ pub const MIN_PREVIEW_MILLIFPS: u64 = 24_000;
 /// Largest preview frame. Bigger formats are for photos and cost decode time.
 pub const MAX_PREVIEW_AREA: u64 = 1920 * 1080;
 
-/// Presenter resolutions in the order preferred by the original application.
+/// 原版预留尺寸和 SC07E、SC07F 的实际采集尺寸，仅在驱动枚举到时使用。
 pub const RESERVED_RESOLUTIONS: &[(u32, u32)] = &[
+    (4224, 3120),
     (4208, 3120),
     (3840, 2160),
     (3264, 2448),
     (2592, 1944),
+    (2400, 2096),
     (1920, 1080),
 ];
 
@@ -315,47 +317,45 @@ pub fn choose_format_with_settings(
                 .map(|f| (f.width, f.height))
         })
         .flatten();
+    let rate = if prefer_high_frame_rate {
+        HIGH_FRAME_RATE
+    } else {
+        LOW_FRAME_RATE
+    };
     let target = remembered.or(preview).or_else(|| {
-        RESERVED_RESOLUTIONS
-            .iter()
-            .copied()
-            .find(|&size| at_size(size))
-    });
-    if let Some((w, h)) = target {
-        let rate = if prefer_high_frame_rate {
-            HIGH_FRAME_RATE
-        } else {
-            LOW_FRAME_RATE
-        };
-        let wanted = FRAME_INTERVAL_UNITS / rate as u64;
-        return formats
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| {
-                f.is_usable()
-                    && (f.width, f.height) == (w, h)
-                    && (preview.is_none() || live_rate(f))
-            })
-            .max_by_key(|(_, f)| {
-                (
-                    speed(f),
-                    f.subtype == Subtype::Mjpeg,
-                    std::cmp::Reverse(f.interval().abs_diff(wanted)),
-                    f.millifps(),
-                )
-            })
-            .map(|(i, _)| i);
-    }
-    if prefer_high_frame_rate {
+        // 只有高清流时也要先保证流畅，不能让 5 fps 的抓拍尺寸压过 20 fps 的直播。
         formats
             .iter()
-            .enumerate()
-            .filter(|(_, f)| f.is_usable())
-            .max_by_key(|(_, f)| (f.millifps(), f.subtype == Subtype::Mjpeg, f.area()))
-            .map(|(i, _)| i)
-    } else {
-        choose_format(formats)
-    }
+            .filter(|f| f.is_usable())
+            .max_by_key(|f| {
+                let size = (f.width, f.height);
+                let priority = RESERVED_RESOLUTIONS.iter().rev().position(|&s| s == size);
+                (
+                    f.millifps().min(u64::from(rate) * 1000),
+                    priority,
+                    f.area(),
+                    f.width,
+                )
+            })
+            .map(|f| (f.width, f.height))
+    })?;
+    let (w, h) = target;
+    let wanted = FRAME_INTERVAL_UNITS / rate as u64;
+    formats
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            f.is_usable() && (f.width, f.height) == (w, h) && (preview.is_none() || live_rate(f))
+        })
+        .max_by_key(|(_, f)| {
+            (
+                speed(f),
+                f.subtype == Subtype::Mjpeg,
+                std::cmp::Reverse(f.interval().abs_diff(wanted)),
+                f.millifps(),
+            )
+        })
+        .map(|(i, _)| i)
 }
 
 /// 设备公布的媒体类型未必都能启用。优先试未发生首帧超时的档位，
@@ -441,6 +441,20 @@ mod tests {
             Some(0)
         );
         assert_eq!(choose_format_with_settings(&formats, None, true), Some(2));
+    }
+
+    #[test]
+    fn high_resolution_only_uses_a_live_stream_before_a_slow_capture_size() {
+        for (w, h) in [(2400, 2096), (3264, 2448), (2560, 1440)] {
+            let modes = [fmt(Mjpeg, 4224, 3120, 5), fmt(Mjpeg, w, h, 20)];
+            for high in [true, false] {
+                assert_eq!(choose_format_with_settings(&modes, None, high), Some(1));
+                assert_eq!(
+                    choose_format_with_settings(&modes, Some((4224, 3120)), high),
+                    Some(0)
+                );
+            }
+        }
     }
 
     #[test]

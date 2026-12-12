@@ -766,6 +766,19 @@ impl Capture {
             cam.width,
             cam.height
         );
+        if self.shared.logging_enabled()
+            && let Some(profile) = cam.presenter
+        {
+            let (vid, pid) = profile.video;
+            crate::diagnostic!(
+                "camera {} usb={vid:04X}:{pid:04X} resolution={:?} high={} dynamic={} formats={:?}",
+                profile.name,
+                pref.resolution,
+                pref.high,
+                is_dynamic(self.picture_mode),
+                cam.formats
+            );
+        }
         let mut sizes = cam
             .formats
             .iter()
@@ -1007,7 +1020,7 @@ impl Capture {
         let focus = self.focus_search.as_mut().and_then(|search| {
             search.observe(&frame.data, frame.width, frame.height, Instant::now())
         });
-        // 对焦和 A4 标定永远观察原始图像。自动扫描另行按纸张裁剪，避免二次插值或识别出黑边。
+        // 对焦和 A4 标定永远观察原始图像。自动扫描另行按纸张裁剪，避免二次插值或误识别填充边缘。
         let scanning = self.shared.scanning.load(Ordering::Acquire);
         if let Some(reference) = self.measuring.as_mut() {
             let picture = crate::storage::Pixels {

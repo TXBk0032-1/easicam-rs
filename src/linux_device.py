@@ -19,8 +19,8 @@ BACKLIGHT = 0x0098091C
 VIDEO_CLASS = Path("/sys/class/video4linux")
 HIDRAW_CLASS = Path("/sys/class/hidraw")
 MAX_PREVIEW_AREA = 1920 * 1080
-RESERVED_RESOLUTIONS = ((4208, 3120), (3840, 2160), (3264, 2448),
-                        (2592, 1944), (1920, 1080))
+RESERVED_RESOLUTIONS = ((4224, 3120), (4208, 3120), (3840, 2160), (3264, 2448),
+                        (2592, 1944), (2400, 2096), (1920, 1080))
 
 
 def usb_device(node):
@@ -125,11 +125,10 @@ def choose_format(formats, resolution=None, prefer_high_frame_rate=True, dynamic
             size = max(live, key=lambda item: (speed(item), item.area, item.width)).resolution
             candidates = [item for item in live if item.resolution == size]
         else:
-            size = next((size for size in RESERVED_RESOLUTIONS if size in available), None)
-            if size is None:
-                return max(formats, key=lambda item: (item.rate, item.subtype == b"MJPG",
-                                                       item.area if prefer_high_frame_rate else -item.area,
-                                                       item.width))
+            priority = {size: i for i, size in enumerate(reversed(RESERVED_RESOLUTIONS))}
+            target = 20 if prefer_high_frame_rate else 10
+            size = max(formats, key=lambda item: (min(item.rate, target),
+                       priority.get(item.resolution, -1), item.area, item.width)).resolution
             candidates = [item for item in formats if item.resolution == size]
     wanted = Fraction(1, 20 if prefer_high_frame_rate else 10)
     return max(candidates, key=lambda item: (speed(item), item.subtype == b"MJPG",
