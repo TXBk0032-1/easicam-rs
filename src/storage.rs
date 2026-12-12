@@ -72,7 +72,9 @@ pub struct FocusPoint {
     pub cm: u16,
     pub value: i32,
     pub step: i32,
-    pub curvature: u16,
+    /// 清晰位置的模糊量与相邻一步的增量，单位为千分之一。
+    #[serde(default)]
+    pub spread: [u16; 2],
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2747,13 +2749,13 @@ mod tests {
                     cm: 60,
                     value: 20,
                     step: 5,
-                    curvature: 80,
+                    spread: [0; 2],
                 },
                 FocusPoint {
                     cm: 20,
                     value: 80,
                     step: 5,
-                    curvature: 90,
+                    spread: [0; 2],
                 },
             ],
         );

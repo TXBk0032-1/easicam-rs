@@ -355,8 +355,14 @@ impl Search {
     }
 }
 
-/// 近峰值处近似 ln(细边缘能量) = 常数 - k × 距离最佳位置的步数²。
-/// 由同场景两个已知镜头位置消去常数。最多跨四格，超出标定范围时继续爬山。
+// 轻度高斯模糊下，细宽梯度比减去 1 的倒数近似随边缘扩散方差线性变化。
+// 比值太接近 1 时，噪声会被倒数放大，放弃估算。
+fn spread(s: Sample) -> Option<f32> {
+    (s.sharpness >= 1.03 && !s.severe).then(|| 1. / (s.sharpness - 1.))
+}
+
+/// 设起点距峰值 d 步，模糊量为 base + k*d²，试探一步后为 base + k*(d-1)²。
+/// 用差值求有符号距离，用两帧的绝对模糊量和细节能量交叉验证。
 fn predict(prior: FocusPoint, origin: i32, delta: i32, a: Sample, b: Sample) -> Option<i32> {
     if delta == 0
         || prior.step != delta.abs()
@@ -366,7 +372,7 @@ fn predict(prior: FocusPoint, origin: i32, delta: i32, a: Sample, b: Sample) -> 
         || !a.same_scene(b)
         || a.energy <= 0.
         || b.energy <= 0.
-        || !(15..=1250).contains(&prior.curvature)
+        || !(15..=16000).contains(&prior.spread[1])
     {
         return None;
     }
@@ -374,11 +380,23 @@ fn predict(prior: FocusPoint, origin: i32, delta: i32, a: Sample, b: Sample) -> 
     if !(0.08..=1.6).contains(&change.abs()) {
         return None;
     }
-    let steps = 0.5 * (1. + change * 1000. / prior.curvature as f32);
-    if !(1.5..=4.4).contains(&steps.abs()) {
+    let [base, k] = prior.spread.map(|v| f32::from(v) / 1000.);
+    let (u, v) = (spread(a)?, spread(b)?);
+    let steps = 0.5 * (1. + (u - v) / k);
+    let from_a = ((u - base).max(0.) / k).sqrt();
+    let from_b = ((v - base).max(0.) / k).sqrt();
+    if !(1.5..=4.4).contains(&steps.abs())
+        || change.signum() != steps.signum()
+        || (steps.abs() - from_a).abs() > 0.65
+        || ((steps - 1.).abs() - from_b).abs() > 0.65
+    {
         return None;
     }
-    origin.checked_add(delta.checked_mul(steps.round() as i32)?)
+    let estimate = (steps + steps.signum() * from_a + 1. + steps.signum() * from_b) / 3.;
+    if !(1.5..=4.4).contains(&estimate.abs()) {
+        return None;
+    }
+    origin.checked_add(delta.checked_mul(estimate.round() as i32)?)
 }
 
 /// 在用户已调清的中心位置和两个相邻位置，各取两帧稳定图像。只保留响应参数。
@@ -405,7 +423,7 @@ impl CalibrationRun {
                 cm,
                 value,
                 step,
-                curvature: 0,
+                spread: [0; 2],
             },
             center: None,
             left: None,
@@ -434,11 +452,18 @@ impl CalibrationRun {
             return done;
         };
         let a = self.prev.replace(s)?;
-        if !s.same_scene(a) || (s.energy / a.energy - 1.).abs() > 0.12 {
+        if !s.same_scene(a)
+            || (s.energy / a.energy - 1.).abs() > 0.12
+            || (s.sharpness - a.sharpness).abs() > s.sharpness * 0.05
+        {
             return done;
         }
         self.prev = None;
         let energy = (s.energy + a.energy) * 0.5;
+        let s = Sample {
+            sharpness: (s.sharpness + a.sharpness) * 0.5,
+            ..s
+        };
         let Some(center) = self.center else {
             if s.sharpness < BLUR {
                 return done;
@@ -453,12 +478,22 @@ impl CalibrationRun {
         if !(0.015..=1.25).contains(&loss) {
             return done;
         }
+        let (Some(base), Some(side)) = (spread(center), spread(s)) else {
+            return done;
+        };
+        let increase = side - base;
+        if !(0.015..=16.).contains(&increase) {
+            return done;
+        }
         let Some(left) = self.left else {
-            self.left = Some(loss);
+            self.left = Some(increase);
             return Some(Decision::Probe(self.origin() + self.point.step));
         };
-        if left.max(loss) <= left.min(loss) * 3. {
-            self.point.curvature = ((left + loss) * 500.).round() as u16;
+        if left.max(increase) <= left.min(increase) * 2. {
+            self.point.spread = [
+                (base * 1000.).round() as u16,
+                ((left + increase) * 500.).round() as u16,
+            ];
             self.result = Some(self.point);
         }
         done
@@ -636,11 +671,28 @@ mod tests {
         let now = Instant::now();
         let mut run = CalibrationRun::new(35, 50, 0, 100, 5, now).unwrap();
         assert!(CalibrationRun::new(35, 0, 0, 100, 5, now).is_none());
-        let s = sample(&chart(1), 640, 360).unwrap();
-        let flank = Sample {
-            energy: s.energy * (-0.1f32).exp(),
-            ..s
+        // 生成不同镜头位置对应的模糊条纹，经过真实像素采样后再拟合。
+        let image = |steps: f64| {
+            let sigma = 0.85f64.hypot(steps * 1.25);
+            let row = (0usize..1920)
+                .flat_map(|i| {
+                    let (mut l, mut sum) = (0., 0.);
+                    for k in 0..51 {
+                        let weight = (-0.5 * ((k as f64 - 25.) / sigma).powi(2)).exp();
+                        l += weight
+                            * if (i + 65 + k - 25) % 65 < 32 {
+                                30.
+                            } else {
+                                225.
+                            };
+                        sum += weight;
+                    }
+                    [(l / sum).round() as u8; 4]
+                })
+                .collect::<Vec<_>>();
+            sample(&row.repeat(1080), 1920, 1080).unwrap()
         };
+        let (s, flank) = (image(0.), image(1.));
         for (v, expected) in [
             (s, Decision::Probe(45)),
             (flank, Decision::Probe(55)),
@@ -650,18 +702,25 @@ mod tests {
             assert_eq!(run.consider(Some(v)), Some(expected));
         }
         let model = run.result.unwrap();
-        assert_eq!(model.curvature, 100);
+        assert!(model.spread[1] > 0);
         let mut search = Search::new(65, 0, 100, 5, now).unwrap();
         search.prior = Some(model);
-        let baseline = Sample {
-            sharpness: 1.,
-            energy: s.energy * (-0.9f32).exp(),
-            ..s
-        };
-        let next = Sample {
-            energy: s.energy * (-0.4f32).exp(),
-            ..baseline
-        };
+        let baseline = image(3.);
+        let next = image(2.);
+        assert_eq!(predict(model, 65, 5, baseline, image(4.)), Some(50));
+        assert_eq!(
+            predict(
+                model,
+                65,
+                -5,
+                baseline,
+                Sample {
+                    energy: baseline.energy * 0.85,
+                    ..next
+                }
+            ),
+            None
+        );
         for _ in 0..2 {
             assert_eq!(search.consider(Some(baseline), now), None);
         }
