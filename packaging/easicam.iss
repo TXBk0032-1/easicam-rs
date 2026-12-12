@@ -50,6 +50,8 @@ Name: "chinesesimp"; MessagesFile: "ChineseSimplified.isl"
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "快捷方式："
 Name: "autostart"; Description: "登录 Windows 时在后台启动（打开展台更快）"; GroupDescription: "启动："; Flags: unchecked
 
+Name: "whiteboard"; Description: "让希沃白板 5 的「展台」打开 EasiCam（影响所有用户）"; GroupDescription: "白板联动："; Flags: unchecked; Check: IsAdminInstallMode
+
 [Files]
 Source: "{#AppSource}"; DestDir: "{app}"; Flags: ignoreversion uninsrestartdelete
 
@@ -73,6 +75,87 @@ Filename: "{app}\{#AppExe}"; Description: "启动 {#AppName}"; Flags: nowait pos
 Filename: "{app}\{#AppExe}"; Parameters: "quit"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "QuitResident"
 
 [Code]
+const
+  // 白板 5.2.4.12240 是 32 位程序，只读取机器级 ExePath。
+  CameraKey = 'Software\Seewo\EasiCamera';
+  BackupKey = 'Software\EasiCam\Whiteboard';
+
+function LinkWhiteboard: Boolean;
+var
+  Target, Previous, Owner: String;
+begin
+  Result := False;
+  Target := ExpandConstant('{app}\{#AppExe}');
+  if not FileExists(Target) then Exit;
+  Previous := '';
+  if RegValueExists(HKLM32, CameraKey, 'ExePath') then
+  begin
+    if not RegQueryStringValue(HKLM32, CameraKey, 'ExePath', Previous) then Exit;
+    if CompareText(Previous, Target) = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+
+  // 原版重新安装后，下一次主动接管以最新的路径为准。升级移目录时保留最初备份。
+  if not RegQueryStringValue(HKLM64, BackupKey, 'Owner', Owner) or
+     (CompareText(Owner, Previous) <> 0) then
+    if not RegWriteStringValue(HKLM64, BackupKey, 'Previous', Previous) then Exit;
+  if not RegWriteStringValue(HKLM64, BackupKey, 'Owner', Target) then Exit;
+  Result := RegWriteStringValue(HKLM32, CameraKey, 'ExePath', Target);
+end;
+
+function UnlinkWhiteboard: Boolean;
+var
+  Owner, Current, Previous: String;
+begin
+  Result := True;
+  if not RegQueryStringValue(HKLM64, BackupKey, 'Owner', Owner) then Exit;
+  if CompareText(Owner, ExpandConstant('{app}\{#AppExe}')) <> 0 then Exit;
+
+  // 只撤销本安装程序写入且仍指向本程序的关联。
+  if RegQueryStringValue(HKLM32, CameraKey, 'ExePath', Current) and
+     (CompareText(Current, Owner) = 0) then
+  begin
+    Result := False;
+    if not RegQueryStringValue(HKLM64, BackupKey, 'Previous', Previous) then Exit;
+    if Previous <> '' then
+      Result := RegWriteStringValue(HKLM32, CameraKey, 'ExePath', Previous)
+    else
+    begin
+      Result := RegDeleteValue(HKLM32, CameraKey, 'ExePath');
+      RegDeleteKeyIfEmpty(HKLM32, CameraKey);
+    end;
+  end;
+  if Result then
+  begin
+    RegDeleteValue(HKLM64, BackupKey, 'Owner');
+    RegDeleteValue(HKLM64, BackupKey, 'Previous');
+    RegDeleteKeyIfEmpty(HKLM64, BackupKey);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Done: Boolean;
+begin
+  if (CurStep <> ssPostInstall) or not IsAdminInstallMode then Exit;
+  if WizardIsTaskSelected('whiteboard') then
+    Done := LinkWhiteboard
+  else
+    Done := UnlinkWhiteboard;
+  if not Done then
+    SuppressibleMsgBox('无法更新希沃白板的展台入口，请检查系统注册表权限。', mbError, MB_OK, IDOK);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if (CurUninstallStep <> usUninstall) or not IsAdminInstallMode then Exit;
+  if not UnlinkWhiteboard then
+    SuppressibleMsgBox('无法恢复原展台入口，请检查系统注册表权限。', mbError, MB_OK, IDOK);
+end;
+
 function InitializeSetup: Boolean;
 var
   MessageText: String;
