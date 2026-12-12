@@ -21,7 +21,6 @@ use windows::Win32::Media::KernelStreaming::{
     KSPROPERTY_VIDEOPROCAMP_POWERLINE_FREQUENCY, KSPROPERTY_VIDEOPROCAMP_S,
     PROPSETID_VIDCAP_VIDEOPROCAMP,
 };
-use windows::Win32::Media::MediaFoundation::IMFMediaSource;
 use windows::core::{Error, HRESULT, Interface, PCWSTR, Result};
 
 #[derive(Clone, Copy)]
@@ -31,7 +30,7 @@ pub enum PictureMode {
     Dynamic,
 }
 
-pub fn brightness(source: &IMFMediaSource, step: i32) -> Result<()> {
+pub fn brightness(source: &impl Interface, step: i32) -> Result<()> {
     unsafe {
         let amp: IAMVideoProcAmp = source.cast()?;
         let (mut min, mut max, mut delta, mut value, mut flags) = (0, 0, 0, 0, 0);
@@ -135,7 +134,7 @@ fn focus_range(control: &IAMCameraControl) -> Result<FocusRange> {
     })
 }
 
-pub fn read_focus(source: &IMFMediaSource) -> Result<FocusState> {
+pub fn read_focus(source: &impl Interface) -> Result<FocusState> {
     let control: IAMCameraControl = source.cast()?;
     let (mut value, mut flags) = (0, 0);
     unsafe {
@@ -155,7 +154,7 @@ pub fn read_focus(source: &IMFMediaSource) -> Result<FocusState> {
     })
 }
 
-pub fn focus(source: &IMFMediaSource, command: FocusCommand) -> Result<()> {
+pub fn focus(source: &impl Interface, command: FocusCommand) -> Result<()> {
     let control: IAMCameraControl = source.cast()?;
     let (value, flags) = match command {
         FocusCommand::Read => return Ok(()),
@@ -196,7 +195,7 @@ unsafe fn procamp_default(amp: &IAMVideoProcAmp, property: VideoProcAmpProperty)
     }
 }
 
-pub fn auto_brightness(source: &IMFMediaSource) -> Result<()> {
+pub fn auto_brightness(source: &impl Interface) -> Result<()> {
     unsafe { procamp_default(&source.cast()?, VideoProcAmp_Brightness) }
 }
 
@@ -204,7 +203,7 @@ pub fn auto_brightness(source: &IMFMediaSource) -> Result<()> {
 /// power line frequency): auto exposure and focus, picture settings at their
 /// defaults, 50 Hz anti-flicker. Each setting is tried on its own; the names of
 /// the ones the device refused come back.
-pub fn start_preview(source: &IMFMediaSource, saved_focus: Option<i32>) -> Vec<&'static str> {
+pub fn start_preview(source: &impl Interface, saved_focus: Option<i32>) -> Vec<&'static str> {
     let mut failed = Vec::new();
     unsafe {
         match source.cast::<IAMCameraControl>() {
@@ -259,7 +258,7 @@ pub fn start_preview(source: &IMFMediaSource, saved_focus: Option<i32>) -> Vec<&
 
 /// KSPROPERTY_VIDEOPROCAMP_POWERLINE_FREQUENCY = 1 (50 Hz), as 4419's
 /// VideoCapturePlayer.SetFreq sends with the default PowerlineFrequency of 50.
-unsafe fn powerline_50hz(source: &IMFMediaSource) -> Result<()> {
+unsafe fn powerline_50hz(source: &impl Interface) -> Result<()> {
     unsafe {
         let ks: IKsControl = source.cast()?;
         let mut s = KSPROPERTY_VIDEOPROCAMP_S {
@@ -284,7 +283,7 @@ unsafe fn powerline_50hz(source: &IMFMediaSource) -> Result<()> {
 }
 
 /// 4419 Sc05CameraController 使用视频属性 8 控灯，仅由 SC05 的视频实例调用。
-pub(crate) fn sc05_lamp(source: &IMFMediaSource, ensure_on: bool) -> Result<bool> {
+pub(crate) fn sc05_lamp(source: &impl Interface, ensure_on: bool) -> Result<bool> {
     use windows::Win32::Media::DirectShow::VideoProcAmp_BacklightCompensation;
     let amp: IAMVideoProcAmp = source.cast()?;
     let (mut value, mut flags) = (0, 0);
@@ -320,7 +319,7 @@ fn text_value(amp: &IAMVideoProcAmp, property: VideoProcAmpProperty, value: i32)
     Ok(align_control(value, min, max, step))
 }
 
-pub fn picture_mode(source: &IMFMediaSource, preset: (i32, i32), mode: PictureMode) -> Result<()> {
+pub fn picture_mode(source: &impl Interface, preset: (i32, i32), mode: PictureMode) -> Result<()> {
     unsafe {
         let amp: IAMVideoProcAmp = source.cast()?;
         match mode {

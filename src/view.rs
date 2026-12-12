@@ -24,6 +24,7 @@ use crate::session::{
     ink_taper_factor, ink_taper_width,
 };
 use crate::state::Event;
+use crate::still::{self, Calibration, Correction};
 use crate::storage::{Pixels, Recovery, SavedPhoto, Settings, Store};
 use crate::touch::{Device, Region, Role, Sample, Tool, Touches};
 use crate::ui::{Command, InfoDialog, Mode, Model};
@@ -166,6 +167,7 @@ pub struct OpenCamera {
     pub desk_key: Option<String>,
     pub desk_status: &'static str,
     pub measuring: bool,
+    pub still_size: Option<(u32, u32)>,
 }
 
 pub struct SignalSource {
@@ -177,7 +179,7 @@ pub struct SignalSource {
 pub struct DeskSample {
     pub device: Arc<crate::device_control::LightState>,
     pub key: String,
-    pub corners: crate::doc_scan::desk::Corners,
+    pub corners: Calibration,
 }
 
 #[derive(Default)]
@@ -262,6 +264,7 @@ struct SavedSession {
 }
 enum Job {
     Save(u64, PhotoOrigin, Pixels, u8, bool),
+    Still(u64, PhotoOrigin, Pixels, Correction, Pixels, u8, bool),
     Import(u64, Vec<PathBuf>),
     Load(u64, SavedPhoto),
     Thumbnail(u64, SavedPhoto),
@@ -350,7 +353,7 @@ enum SettingChange {
     Prediction(crate::ink_predict::PredictionSettings),
     SoftwareFocus(bool),
     FocusCalibration(String, i32),
-    Desk(String, Option<crate::doc_scan::desk::Corners>),
+    Desk(String, Option<Calibration>),
     Retention(Option<u32>),
     DetailedLogging(bool),
     PhotoFolder(PathBuf),
@@ -374,12 +377,7 @@ impl SettingChange {
                     .positions
                     .insert(device.clone(), *value);
             }
-            Self::Desk(key, Some(corners)) => {
-                settings.desk_calibration.insert(key.clone(), *corners);
-            }
-            Self::Desk(key, None) => {
-                settings.desk_calibration.remove(key);
-            }
+            Self::Desk(key, pair) => still::save(&mut settings.desk_calibration, key, *pair),
             Self::DetailedLogging(value) => settings.detailed_logging = *value,
             Self::Retention(days) => settings.retention_days = *days,
             Self::PhotoFolder(path) => settings.photo_dir = path.clone(),
@@ -594,18 +592,29 @@ impl Worker {
                     p[WorkClass::Load as usize].fetch_sub(1, Ordering::Relaxed);
                     continue;
                 }
+                let save = |generation, origin, pixels, turns, mirror| {
+                    let photo = if origin == PhotoOrigin::Whiteboard {
+                        crate::whiteboard::check_available().and_then(|()| {
+                            store.save_photo_after_confirmation(pixels, turns, mirror, |path| {
+                                crate::whiteboard::send_and_return(&[path.to_path_buf()])
+                            })
+                        })
+                    } else {
+                        store.save_photo(pixels, turns, mirror)
+                    };
+                    Some(WorkResult::Photo(generation, origin, photo))
+                };
                 let result = match job {
                     Job::Save(generation, origin, pixels, turns, mirror) => {
-                        let photo = if origin == PhotoOrigin::Whiteboard {
-                            crate::whiteboard::check_available().and_then(|()| {
-                                store.save_photo_after_confirmation(pixels, turns, mirror, |path| {
-                                    crate::whiteboard::send_and_return(&[path.to_path_buf()])
-                                })
-                            })
-                        } else {
-                            store.save_photo(pixels, turns, mirror)
-                        };
-                        Some(WorkResult::Photo(generation, origin, photo))
+                        save(generation, origin, pixels, turns, mirror)
+                    }
+                    Job::Still(generation, origin, photo, mode, backup, turns, mirror) => {
+                        // 高清照片只做一次独立矫正，随后复用普通拍照的旋转、镜像和白板确认流程。
+                        let pixels = still::correct(photo, mode).unwrap_or_else(|| {
+                            crate::diagnostic!("高清校正不可用，保存快门时的预览");
+                            backup
+                        });
+                        save(generation, origin, pixels, turns, mirror)
                     }
                     Job::Import(generation, paths) => {
                         // Each picture or video joins the list as soon as it
@@ -835,6 +844,16 @@ impl PendingSamples {
     }
 }
 
+struct PendingPhoto {
+    device: Arc<crate::device_control::LightState>,
+    reply: std::sync::mpsc::Receiver<(Pixels, Correction)>,
+    at: Instant,
+    backup: Pixels,
+    origin: PhotoOrigin,
+    turns: u8,
+    mirror: bool,
+}
+
 struct Ui {
     handle: ViewHandle,
     inbox: Sender<Msg>,
@@ -845,6 +864,7 @@ struct Ui {
     camera_session: usize,
     model: Model,
     whiteboard_busy: bool,
+    pending_photo: Option<PendingPhoto>,
     panel_timer_running: bool,
     session: Session,
     store: Store,
@@ -1028,6 +1048,7 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
             visible: false,
             model,
             whiteboard_busy: false,
+            pending_photo: None,
             panel_timer_running: false,
             session: Session::new(),
             store,
@@ -1885,6 +1906,7 @@ impl Ui {
         self.fresh.clear();
         self.media_pointer = None;
         self.whiteboard_busy = false;
+        self.pending_photo = None;
         self.session = Session::new();
         self.generation += 1;
         self.model = Model::new(self.model.metrics);
@@ -2633,6 +2655,7 @@ impl Ui {
         if !self.visible {
             return;
         }
+        self.poll_photo(hwnd);
         // ShowWindow 也会重入窗口过程，借用 Ui 时可能错过同步的 WM_SIZE。
         let iconic = unsafe { IsIconic(hwnd) }.as_bool();
         if iconic != self.minimized {
@@ -2781,7 +2804,57 @@ impl Ui {
         // One more frame after a flash ends clears its last state.
         self.invalidate(hwnd);
     }
+    fn poll_photo(&mut self, hwnd: HWND) {
+        let Some(pending) = self.pending_photo.as_ref() else {
+            return;
+        };
+        let result = pending.reply.try_recv();
+        if matches!(result, Err(std::sync::mpsc::TryRecvError::Empty))
+            && pending.at.elapsed() < still::TIMEOUT + Duration::from_millis(800)
+        {
+            return;
+        }
+        let p = self.pending_photo.take().unwrap();
+        let current = self
+            .shared
+            .link
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(&c.light, &p.device));
+        if !current {
+            if p.origin == PhotoOrigin::Whiteboard {
+                self.whiteboard_busy = false;
+            }
+            self.toast(hwnd, "展台已切换，已取消本次高清拍照");
+            return;
+        }
+        let job = if let Ok((photo, mode)) = result {
+            Job::Still(
+                self.generation,
+                p.origin,
+                photo,
+                mode,
+                p.backup,
+                p.turns,
+                p.mirror,
+            )
+        } else {
+            self.toast(hwnd, "高清抓拍不可用，使用按下快门时的画面");
+            Job::Save(self.generation, p.origin, p.backup, p.turns, p.mirror)
+        };
+        if !self.worker.submit(job) {
+            if p.origin == PhotoOrigin::Whiteboard {
+                self.whiteboard_busy = false;
+            }
+            self.toast(hwnd, "暂时无法拍照，请稍后重试");
+        }
+    }
     fn capture(&mut self, hwnd: HWND, origin: PhotoOrigin) {
+        if self.pending_photo.is_some() {
+            self.toast(hwnd, "正在高清拍照，请稍候");
+            return;
+        }
         if self.session.current().source != Source::Live {
             self.model.remind_return_to_live();
             self.animate(hwnd);
@@ -2799,6 +2872,29 @@ impl Ui {
             width: frame.width,
             height: frame.height,
         };
+        let active = self.shared.link.lock().unwrap().clone();
+        if !self.frozen
+            && self.scan.is_none()
+            && let Some(c) = active.filter(|c| {
+                c.still_size.is_some() && !c.measuring && Arc::ptr_eq(&frame.device, &c.light)
+            })
+        {
+            let (tx, reply) = channel();
+            self.pending_photo = Some(PendingPhoto {
+                device: c.light.clone(),
+                reply,
+                at: Instant::now(),
+                backup: pixels,
+                origin,
+                turns: t.quarter_turns,
+                mirror: t.mirror,
+            });
+            if origin == PhotoOrigin::Whiteboard {
+                self.whiteboard_busy = true;
+            }
+            self.control(DeviceCommand::Still(c.light, tx));
+            return;
+        }
         if !self.worker.submit(Job::Save(
             self.generation,
             origin,
@@ -6052,6 +6148,35 @@ mod import_tests {
         let decoded = Store::load_pixels(&photo.path).unwrap();
         assert_eq!((decoded.width, decoded.height), (1, 2));
 
+        let corners = [(35., 20.), (317., 20.), (355., 250.), (18., 250.)];
+        for (mode, expected) in [
+            (Correction::Apply(corners), (300, 400)),
+            (Correction::Apply([(0., 0.); 4]), (2, 1)),
+        ] {
+            let large = Pixels {
+                width: 400,
+                height: 300,
+                data: vec![220; 400 * 300 * 4],
+            };
+            assert!(worker.submit(Job::Still(
+                8,
+                PhotoOrigin::Capture,
+                large,
+                mode,
+                decoded.clone(),
+                1,
+                true
+            )));
+            let WorkResult::Photo(8, PhotoOrigin::Capture, Ok(p)) = next(&worker) else {
+                panic!("高清照片未保存")
+            };
+            let saved = Store::load_pixels(&p.path).unwrap();
+            assert_eq!((saved.width, saved.height), expected);
+            if saved.width == 300 {
+                assert!(saved.data[0].abs_diff(51) < 12);
+                assert!(saved.data[4 * (200 * 300 + 150)].abs_diff(220) < 12);
+            }
+        }
         drop(worker);
         std::fs::remove_dir_all(root).unwrap();
     }

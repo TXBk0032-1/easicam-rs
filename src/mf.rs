@@ -8,6 +8,7 @@
 //!
 //! Source Reader 异步返回样本，解码及设备控制仍在采集线程进行。
 
+mod dual;
 use crate::camera::{self, Format, Subtype};
 use crate::device_control::{self, LightState, PictureMode};
 use std::cell::Cell;
@@ -134,20 +135,30 @@ pub enum Read {
 
 /// 已打开、可采集 BGRA 画面的展台。
 pub struct Camera {
-    events: ReaderEvents,
-    reader: IMFSourceReader,
-    source: ActiveSource,
-    pending_read: Cell<bool>,
-    waiting_since: Cell<Option<Instant>>,
+    backend: Backend,
     /// 设备正在使用的原生格式。
     pub native: Format,
     pub formats: Vec<Format>,
     pub width: u32,
     pub height: u32,
-    output: Output,
     pub presenter: Option<&'static camera::Presenter>,
     /// 与处理设备上报的 HID 会话共享灯的状态。
     light: Arc<LightState>,
+}
+
+enum Backend {
+    Reader(Box<Reader>),
+    Dual(Box<dual::Dual>),
+}
+struct Reader {
+    events: ReaderEvents,
+    reader: IMFSourceReader,
+    source: ActiveSource,
+    pending_read: Cell<bool>,
+    waiting_since: Cell<Option<Instant>>,
+    width: u32,
+    height: u32,
+    output: Output,
 }
 
 const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -317,6 +328,32 @@ impl Camera {
             if apartment != APTTYPE_MTA {
                 return Err(RPC_E_CHANGED_MODE.into());
             }
+            // 首帧失败后的重连只走原有 MF 路径，避免坏的静态引脚拖垮预览。
+            if avoid.is_empty()
+                && let Some(model) = camera::presenter(&dev.link).filter(|p| p.still_trigger)
+            {
+                match dual::Dual::open(dev, model, &choose_format) {
+                    Ok((dual, formats, native)) => {
+                        let refused = device_control::start_preview(&dual.source, saved_focus);
+                        if !refused.is_empty() {
+                            crate::diagnostic!("DirectShow 初始化未支持 {refused:?}");
+                        }
+                        return Ok(Self {
+                            backend: Backend::Dual(Box::new(dual)),
+                            formats,
+                            native,
+                            width: native.width,
+                            height: native.height,
+                            presenter: Some(model),
+                            light: Arc::default(),
+                        });
+                    }
+                    Err(e) => crate::diagnostic!(
+                        "{} 独立抓拍引脚不可用，改用 MF 预览取帧 {e}",
+                        model.name
+                    ),
+                }
+            }
             let source = ActiveSource {
                 media: dev.activate.ActivateObject()?,
                 activate: dev.activate.clone(),
@@ -398,36 +435,82 @@ impl Camera {
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
             reader.SetStreamSelection(STREAM, true)?;
             Ok(Self {
-                events,
-                reader,
-                source,
-                pending_read: Cell::new(false),
-                waiting_since: Cell::new(None),
+                backend: Backend::Reader(Box::new(Reader {
+                    events,
+                    reader,
+                    source,
+                    pending_read: Cell::new(false),
+                    waiting_since: Cell::new(None),
+                    output,
+                    width,
+                    height,
+                })),
                 native: *native,
                 formats,
                 width,
                 height,
-                output,
                 presenter: camera::presenter(&dev.link),
                 light: Arc::default(),
             })
         }
     }
 
+    fn controls(&self) -> Result<windows::core::IUnknown> {
+        match &self.backend {
+            Backend::Reader(r) => r.source.media.cast(),
+            Backend::Dual(d) => d.source.cast(),
+        }
+    }
+    pub(crate) fn still_size(&self) -> Option<(u32, u32)> {
+        match &self.backend {
+            Backend::Dual(d) if d.available() => Some((d.still.width, d.still.height)),
+            _ => None,
+        }
+    }
+    pub(crate) fn trigger(&self) -> Result<()> {
+        match &self.backend {
+            Backend::Dual(d) => d.trigger(),
+            _ => Err(MF_E_INVALIDREQUEST.into()),
+        }
+    }
+    pub(crate) fn poll_still(&self) -> Option<Result<crate::storage::Pixels>> {
+        match &self.backend {
+            Backend::Dual(d) => d.poll(),
+            _ => Some(Err(MF_E_INVALIDREQUEST.into())),
+        }
+    }
+    pub fn pause(&self) -> Result<()> {
+        match &self.backend {
+            Backend::Dual(d) => d.pause(),
+            Backend::Reader(r) => r.pause(),
+        }
+    }
+    pub fn resume(&self) -> Result<()> {
+        match &self.backend {
+            Backend::Dual(d) => d.resume(),
+            Backend::Reader(r) => r.resume(),
+        }
+    }
+    pub fn read(&self, out: &mut [u8], cost: Option<&mut Duration>) -> Read {
+        match &self.backend {
+            Backend::Dual(d) => d.read(out, cost),
+            Backend::Reader(r) => r.read(out, cost),
+        }
+    }
     pub fn set_brightness(&self, step: i32) -> Result<()> {
-        device_control::brightness(&self.source.media, step)
+        device_control::brightness(&self.controls()?, step)
     }
 
     pub fn read_focus(&self) -> Result<device_control::FocusState> {
-        device_control::read_focus(&self.source.media)
+        device_control::read_focus(&self.controls()?)
     }
 
     pub fn set_focus(&self, command: device_control::FocusCommand) -> Result<()> {
-        device_control::focus(&self.source.media, command)
+        device_control::focus(&self.controls()?, command)
     }
 
     pub fn set_auto_brightness(&self) -> Result<()> {
-        device_control::auto_brightness(&self.source.media)
+        device_control::auto_brightness(&self.controls()?)
     }
 
     /// 使用 HID 会话同步的展台灯状态。
@@ -447,7 +530,7 @@ impl Camera {
         {
             return Err(windows::Win32::Foundation::E_INVALIDARG.into());
         }
-        let on = device_control::sc05_lamp(&self.source.media, ensure_on)?;
+        let on = device_control::sc05_lamp(&self.controls()?, ensure_on)?;
         self.light.update(on, None);
         Ok(())
     }
@@ -457,14 +540,15 @@ impl Camera {
             .presenter
             .and_then(|p| p.text)
             .ok_or(windows::Win32::Foundation::E_INVALIDARG)?;
-        device_control::picture_mode(&self.source.media, preset, mode)
+        device_control::picture_mode(&self.controls()?, preset, mode)
     }
 
     /// 一帧输出的字节数（自顶向下 BGRA，无填充）。
     pub fn frame_len(&self) -> usize {
         self.width as usize * self.height as usize * 4
     }
-
+}
+impl Reader {
     /// 短时间等待下一帧，并写入长度为 [`Self::frame_len`] 的 `out`。
     pub fn read(&self, out: &mut [u8], convert_time: Option<&mut Duration>) -> Read {
         let since = self.waiting_since.get().unwrap_or_else(Instant::now);

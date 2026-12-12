@@ -19,9 +19,8 @@ pub struct Reference {
 /// 连续三张新画面四角都稳定才接受。任何一次失败都保留先前校正。
 impl Reference {
     pub fn observe(&mut self, picture: &Pixels) -> Result<Option<Corners>, &'static str> {
-        let q = detect(picture).ok_or("未找到纸张四边，请将整张 A4 平放在深色桌面上")?;
+        let q = Quad(measure(picture)?);
         let (w, h) = (picture.width, picture.height);
-        geometry(w, h, q.0).ok_or("请将 A4 横放或竖放，四边留空，纸张占画面至少 15%")?;
         let first = self.first.get_or_insert(q);
         let tolerance = (w.min(h) as f32 * 0.006).max(2.);
         if q.0
@@ -34,6 +33,14 @@ impl Reference {
         self.count = self.count.saturating_add(1);
         Ok((self.count == 3).then_some(q.0))
     }
+}
+
+/// 预览连续稳定后，静态引脚的原图还要独立检测，不能按分辨率缩放预览四角。
+pub fn measure(picture: &Pixels) -> Result<Corners, &'static str> {
+    let q = detect(picture).ok_or("未找到纸张四边，请将整张 A4 平放在深色桌面上")?;
+    geometry(picture.width, picture.height, q.0)
+        .ok_or("请将 A4 横放或竖放，四边留空，纸张占画面至少 15%")?;
+    Ok(q.0)
 }
 
 fn geometry(width: u32, height: u32, corners: Corners) -> Option<Homography> {

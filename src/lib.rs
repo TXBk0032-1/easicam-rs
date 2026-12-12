@@ -25,6 +25,8 @@ pub mod session;
 #[cfg(any(windows, test))]
 mod software_focus;
 pub mod state;
+#[cfg(any(windows, test))]
+pub mod still;
 pub mod storage;
 pub mod theme;
 pub mod touch;
