@@ -153,20 +153,35 @@ pub(crate) fn correction(
         .map_or(Correction::PreviewOnly, Correction::Apply)
 }
 
-pub(crate) fn correct(mut photo: Pixels, mode: Correction) -> Option<Pixels> {
-    match mode {
-        Correction::Raw => (),
-        Correction::PreviewOnly => return None,
-        Correction::Apply(corners) => {
-            if u64::from(photo.width) * u64::from(photo.height) != (photo.data.len() / 4) as u64
-                || !photo.data.len().is_multiple_of(4)
-            {
-                return None;
+#[derive(Default)]
+pub(crate) struct MapCache(Option<(u32, u32, Corners, DeskMap)>);
+impl MapCache {
+    pub(crate) fn correct(&mut self, mut photo: Pixels, mode: Correction) -> Option<Pixels> {
+        match mode {
+            Correction::Raw => (),
+            Correction::PreviewOnly => return None,
+            Correction::Apply(corners) => {
+                if u64::from(photo.width) * u64::from(photo.height) != (photo.data.len() / 4) as u64
+                    || !photo.data.len().is_multiple_of(4)
+                {
+                    return None;
+                }
+                if self
+                    .0
+                    .as_ref()
+                    .is_none_or(|(w, h, q, _)| (*w, *h, *q) != (photo.width, photo.height, corners))
+                {
+                    self.0 = None;
+                    let map = DeskMap::build(photo.width, photo.height, corners)?;
+                    self.0 = Some((photo.width, photo.height, corners, map));
+                }
+                let map = &mut self.0.as_mut()?.3;
+                map.apply(&mut photo.data);
+                map.clear_source();
             }
-            DeskMap::build(photo.width, photo.height, corners)?.apply(&mut photo.data);
         }
+        Some(photo)
     }
-    Some(photo)
 }
 
 #[cfg(test)]
@@ -264,8 +279,15 @@ mod tests {
             height: 300,
             data: vec![205; 400 * 300 * 4],
         };
-        assert!(correct(photo.clone(), Correction::Apply(preview)).is_none());
-        let photo = correct(photo, mode).unwrap();
+        let mut cache = MapCache::default();
+        let repeated = cache.correct(photo.clone(), mode).unwrap();
+        assert!(
+            cache
+                .correct(photo.clone(), Correction::Apply(preview))
+                .is_none()
+        );
+        let photo = cache.correct(photo, mode).unwrap();
+        assert_eq!(photo, repeated);
         assert_eq!(&photo.data[..4], &[51, 51, 51, 255]);
         save(
             &mut maps,

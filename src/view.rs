@@ -589,7 +589,27 @@ impl Worker {
             let _mf = crate::mf::MfThread::init()
                 .map_err(|e| crate::diagnostic!("worker media foundation: {e}"))
                 .ok();
-            for job in rx {
+            let mut maps = still::MapCache::default();
+            let mut expires = None::<Instant>;
+            loop {
+                let job = if let Some(deadline) = expires {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        maps = Default::default();
+                        expires = None;
+                        continue;
+                    }
+                    match rx.recv_timeout(deadline - now) {
+                        Ok(job) => job,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(_) => break,
+                    }
+                } else if let Ok(job) = rx.recv() {
+                    job
+                } else {
+                    break;
+                };
+
                 let class = job.work_class();
                 if closing.load(Ordering::Relaxed)
                     && matches!(job, Job::Load(..) | Job::Thumbnail(..))
@@ -618,10 +638,11 @@ impl Worker {
                             crate::denoise::spatial(&mut photo);
                         }
                         // 高清照片只做一次独立矫正，随后复用普通拍照的旋转、镜像和白板确认流程。
-                        let pixels = still::correct(photo, mode).unwrap_or_else(|| {
+                        let pixels = maps.correct(photo, mode).unwrap_or_else(|| {
                             crate::diagnostic!("高清校正不可用，保存快门时的预览");
                             backup
                         });
+                        expires = Some(Instant::now() + Duration::from_secs(15));
                         save(generation, origin, pixels, turns, mirror)
                     }
                     Job::Import(generation, paths) => {

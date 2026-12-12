@@ -153,6 +153,12 @@ impl DeskMap {
         })
     }
 
+    /// 高清连拍只保留映射表，避免把上一次原图留在缓存中。
+    #[cfg(any(windows, test))]
+    pub(crate) fn clear_source(&mut self) {
+        self.scratch.fill(0);
+    }
+
     pub fn apply(&mut self, data: &mut Vec<u8>) {
         if data.len() != self.scratch.len() {
             return;
