@@ -60,6 +60,8 @@ pub struct Processor {
     exposure: Option<f32>,
     previous: Vec<i32>,
     luma: Vec<u8>,
+    tone: Vec<i8>,
+    tone_settings: Option<(bool, bool, bool)>,
 }
 
 fn grey([b, g, r, _]: [u8; 4]) -> i32 {
@@ -143,6 +145,28 @@ impl Processor {
         if gains == [256; 3] && !(opt.paper || opt.shadow || opt.contrast || opt.sharpen) {
             return;
         }
+        // 三种局部增益只依赖纸色和原始亮度。配置变化时生成查表，省去逐像素除法。
+        let key = (opt.paper, opt.shadow, opt.contrast);
+        if self.tone_settings != Some(key) {
+            self.tone.resize(256 * 256, 0);
+            for bg in 80i32..=255 {
+                let mut lift = 0;
+                if opt.paper {
+                    lift += ((231 - bg) * 2 / 3).clamp(-8, 30);
+                }
+                if opt.shadow {
+                    lift += ((212 - bg) / 2).clamp(0, 36);
+                }
+                for l in 0..=255 {
+                    let mut d = lift.min(52) * l.min(bg) / bg;
+                    if opt.contrast {
+                        d -= ((bg - l - 8) / 5).clamp(0, 22);
+                    }
+                    self.tone[(bg * 256 + l) as usize] = d as i8;
+                }
+            }
+            self.tone_settings = Some(key);
+        }
         if opt.sharpen {
             self.luma.clear();
             self.luma.extend(pixels.iter().map(|p| grey(*p) as u8));
@@ -169,20 +193,7 @@ impl Processor {
                 let dx = ((x + N / 2) % N) as i32;
                 let bg = (left * (64 - dx) + right * dx + 2048) >> 12;
                 let l = grey(*pixel);
-                let mut d = 0;
-                if bg >= 80 {
-                    let mut lift = 0;
-                    if opt.paper {
-                        lift += ((231 - bg) * 2 / 3).clamp(-8, 30);
-                    }
-                    if opt.shadow {
-                        lift += ((212 - bg) / 2).clamp(0, 36);
-                    }
-                    d += lift.min(52) * l.min(bg) / bg;
-                    if opt.contrast {
-                        d -= ((bg - l - 8) / 5).clamp(0, 22);
-                    }
-                }
+                let mut d = i32::from(self.tone[(bg * 256 + l) as usize]);
                 if opt.sharpen && x > 0 && x + 1 < w && y > 0 && y + 1 < h {
                     let i = y * w + x;
                     let at = |i: usize| i32::from(self.luma[i]);
