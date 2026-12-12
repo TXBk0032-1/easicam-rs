@@ -1180,6 +1180,87 @@ mod tests {
         assert!(s.current().strokes.is_empty());
     }
 
+    /// cargo test --release --lib eraser_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn eraser_cost() {
+        let mut board = Session::new();
+        let region = Region {
+            id: board.current().id,
+            rect: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            image: (1920.0, 1080.0),
+        };
+        // 20 万点，一半有压感，分布在 10 列 200 行。
+        for k in 0..2000 {
+            let i = board.current_mut();
+            for j in 0..100 {
+                let f = j as f32 / 99.0;
+                let point = Point {
+                    x: 50.0 + (k % 10) as f32 * 180.0 + 99.0 * f,
+                    y: 90.0
+                        + (k / 10) as f32 * 780.0 / 200.0
+                        + 4.0 * (f * 9.9 + k as f32 * 0.01).sin(),
+                };
+                let pressure = (k % 2 == 0).then_some(1.0 - f);
+                if j == 0 {
+                    i.pen_begin(1, point, 0x80332211, 4.0, pressure);
+                } else {
+                    i.pen_append(1, point, pressure);
+                }
+            }
+            i.pen_end(1);
+        }
+        for (mode, step) in [("空白", 1), ("板书", 1), ("快速", 9), ("手掌", 3)] {
+            let mut batches = vec![];
+            let settings = Settings {
+                tool: if mode == "手掌" {
+                    Tool::Pen
+                } else {
+                    Tool::Eraser
+                },
+                eraser: (96.0, 144.0),
+                palm: Some((32.0, 45.0)),
+                palm_boost: 1.2,
+                ..PEN
+            };
+            for _ in 0..3 {
+                let mut s = board.clone();
+                let mut t = Touches::default();
+                let mut down = at(20.0, if mode == "空白" { 1010.0 } else { 510.0 }, 0.0);
+                if mode == "手掌" {
+                    down.contact = Some((60.0, 90.0));
+                }
+                t.down(&mut s, &settings, region, 1, Device::Touch, down);
+                for batch in 0..1824 / (8 * step) {
+                    let start = Instant::now();
+                    for k in 1..=8 {
+                        let n = batch * 8 + k;
+                        let x = 20.0 + (n * step) as f32;
+                        let y = if mode == "空白" {
+                            1010.0
+                        } else {
+                            510.0 + 21.0 * (x * 0.01).sin()
+                        };
+                        t.moved(&mut s, &settings, 1, at(x, y, n as f64 * 4.0));
+                    }
+                    batches.push(start.elapsed());
+                }
+                t.up(&mut s, 1, false);
+                if mode != "空白" {
+                    assert_ne!(s.current().strokes, board.current().strokes);
+                    assert!(s.current_mut().undo());
+                }
+                assert_eq!(s.current().strokes, board.current().strokes);
+            }
+            batches.sort_unstable();
+            println!(
+                "{mode}，每 8 个采样的中位耗时 {:?}，P95 {:?}",
+                batches[batches.len() / 2],
+                batches[batches.len() * 95 / 100]
+            );
+        }
+    }
+
     #[test]
     fn every_finger_erases_in_the_eraser_mode_and_one_sweep_is_one_step() {
         let (mut s, r) = board();
