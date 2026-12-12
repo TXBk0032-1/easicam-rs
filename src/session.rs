@@ -444,32 +444,16 @@ impl Instance {
         }
         match edit {
             Edit::Added => {
-                self.strokes.pop();
+                self.strokes.epoch = stroke_id();
+                self.strokes.items.pop();
+                self.strokes.bounds.pop();
             }
-            // Ascending positions put every stroke back where it was.
-            Edit::Erased(erased) => {
-                for (at, s) in erased {
-                    let at = at.min(self.strokes.len());
-                    self.strokes.insert(at, s);
-                }
-            }
+            Edit::Erased(erased) => self.strokes.restore(erased, vec![]),
             Edit::Cleared(mut all) => {
-                all.append(&mut self.strokes);
+                all.append(&mut self.strokes.items);
                 self.strokes = all.into();
             }
-            // Without the pieces the rest is as it was, less what was cut.
-            Edit::Cut { removed, added, .. } => {
-                let mut added = added.into_iter().peekable();
-                let mut at = 0;
-                self.strokes.retain(|_| {
-                    at += 1;
-                    added.next_if_eq(&(at - 1)).is_none()
-                });
-                for (at, s) in removed {
-                    let at = at.min(self.strokes.len());
-                    self.strokes.insert(at, s);
-                }
-            }
+            Edit::Cut { removed, added, .. } => self.strokes.restore(removed, added),
         }
         true
     }
@@ -529,53 +513,43 @@ impl Instance {
         let last = self.history.pop_if(|e| {
             more && matches!(e, Edit::Cut { sweep: previous, .. } if *previous == sweep)
         });
-        let (mut removed, before) = match last {
+        let (mut removed, mut before) = match last {
             Some(Edit::Cut { removed, added, .. }) => (removed, added),
             _ => (vec![], vec![]),
         };
-        let mut before = before.into_iter().peekable();
-        let mut cuts_left = cuts.into_iter().peekable();
-        let (mut taken, mut added) = (Vec::new(), Vec::new());
-        let mut kept = Strokes {
-            items: Vec::with_capacity(self.strokes.len() + n),
-            bounds: Vec::with_capacity(self.strokes.len() + n),
-            epoch: stroke_id(),
-        };
-        let mut pieces_before = 0;
-        let old = std::mem::take(&mut self.strokes);
-        for (at, (s, bounds)) in old.items.into_iter().zip(old.bounds).enumerate() {
-            let piece = before.next_if_eq(&at).is_some();
-            match cuts_left.next_if(|(k, _)| *k == at) {
-                None => {
-                    if piece {
-                        added.push(kept.len());
-                    }
-                    kept.items.push(s);
-                    kept.bounds.push(bounds);
-                }
-                Some((_, pieces)) => {
-                    // A piece of the cut before goes for good; anything else is
-                    // put back where it was before that cut.
-                    if !piece {
-                        let mut was = at - pieces_before;
-                        for (r, _) in &removed {
-                            if *r <= was {
-                                was += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        taken.push((was, s));
-                    }
-                    for p in pieces {
-                        added.push(kept.len());
-                        kept.push_finished(p);
-                    }
-                }
-            }
-            pieces_before += usize::from(piece);
+        // 损坏的恢复记录中，首个乱序或越界位置之后的片段无法与现有笔画对应。
+        if let Some(at) = before.windows(2).position(|pair| pair[0] >= pair[1]) {
+            before.truncate(at + 1);
         }
-        self.strokes = kept;
+        before.truncate(before.partition_point(|at| *at < self.strokes.len()));
+        // 沿着先前的片段和原笔画位置各走一遍。再次切到同一步产生的片段时，
+        // 只替换片段位置，不重复保存已经被切过的原笔画。
+        let mut taken = Vec::new();
+        let mut added = Vec::with_capacity(before.len() + n);
+        let mut previous = 0;
+        let mut missing = 0;
+        let mut inserted = 0;
+        let changes = self.strokes.replace_cuts(cuts);
+        for (index, (at, stroke, count)) in changes.into_iter().enumerate() {
+            while previous < before.len() && before[previous] < at {
+                added.push(before[previous] - index + inserted);
+                previous += 1;
+            }
+            if before.get(previous) == Some(&at) {
+                previous += 1;
+            } else {
+                let mut original = at - previous + missing;
+                while missing < removed.len() && removed[missing].0 <= original {
+                    missing += 1;
+                    original += 1;
+                }
+                taken.push((original, stroke));
+            }
+            let pos = at - index + inserted;
+            added.extend(pos..pos + count);
+            inserted += count;
+        }
+        added.extend(before[previous..].iter().map(|at| at - n + inserted));
         if !taken.is_empty() {
             removed.extend(taken);
             removed.sort_by_key(|(at, _)| *at);
@@ -1642,6 +1616,23 @@ mod tests {
         i.clear();
         assert!(i.undo());
         assert_eq!(i.strokes.len(), 1);
+    }
+
+    #[test]
+    fn invalid_piece_positions_in_recovery_do_not_break_a_continued_cut() {
+        let mut i = Instance::new(1, Source::Live);
+        for x in [0.0, 20.0, 40.0] {
+            i.pen_begin(0, at(x, 0.0), 0xff00ff00, 2.0, None);
+            i.pen_end(0);
+        }
+        i.record(Edit::Cut {
+            removed: vec![],
+            added: vec![1, 0, usize::MAX],
+            sweep: None,
+        });
+        assert_eq!(erase_at(&mut i, 0.0, 0.0, 1.0, true), 1);
+        assert!(i.undo());
+        assert_eq!(spans(&i), [(0.0, 0.0), (40.0, 40.0)]);
     }
 
     #[test]
