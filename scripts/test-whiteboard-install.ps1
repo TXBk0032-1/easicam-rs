@@ -22,8 +22,12 @@ function Install-Camera([string] $Tasks) {
 }
 function Assert-Entry([string] $Expected) {
     $camera = $machine.OpenSubKey($key)
-    $actual = $camera?.GetValue('ExePath')
-    $camera?.Dispose()
+    if ($null -eq $camera) { throw '找不到展台注册表项' }
+    try {
+        $actual = $camera.GetValue('ExePath')
+    } finally {
+        $camera.Dispose()
+    }
     if ($actual -ne $Expected) { throw "白板入口应为 $Expected，实际为 $actual" }
 }
 function Set-Entry([string] $Value) {
