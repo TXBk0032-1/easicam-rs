@@ -154,7 +154,8 @@ impl DeskMap {
         let output = self.scratch.as_chunks_mut::<4>().0;
         for (&entry, pixel) in self.table.iter().zip(output) {
             if entry == u32::MAX {
-                *pixel = [0, 0, 0, 255];
+                // 与原版校正资源的 padding_color 一致。
+                *pixel = [51, 51, 51, 255];
                 continue;
             }
             let i = (entry & 0xffffff) as usize;
@@ -223,7 +224,7 @@ mod tests {
         let corners = reference.observe(&frame).unwrap().unwrap();
         let mut map = DeskMap::build(640, 480, corners).unwrap();
         map.apply(&mut frame.data);
-        // 直接测量成像的白纸边缘。扫描从未重采样的原始帧取纸，避免把黑边识别成纸边。
+        // 直接测量成像的白纸边缘。扫描从未重采样的原始帧取纸，避免把填充边识别成纸边。
         let span = |points: Vec<usize>| {
             (
                 *points.first().unwrap() as i32,
@@ -252,6 +253,7 @@ mod tests {
         assert!((t - t2).abs() < 3 && (b - b2).abs() < 3);
         assert!(((r - l) as f32 / (b - t) as f32 - 297. / 210.).abs() < 0.035);
         assert!(l > 20 && b < 460);
+        assert_eq!(&frame.data[..4], &[51, 51, 51, 255]);
         assert!(frame.data.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
         let mut moved = Reference::default();
         moved
@@ -263,6 +265,33 @@ mod tests {
                 .observe(&synth::picture(640, 480, &other, 20))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn original_camera_sizes_keep_the_whole_desk_and_a4_proportions() {
+        for (w, h) in [
+            (2400, 2096),
+            (3264, 2448),
+            (4224, 3120),
+            (4208, 3120),
+            (1920, 1080),
+        ] {
+            let (x, y) = (w as f64, h as f64);
+            let corners = [(0.22, 0.19), (0.78, 0.19), (0.83, 0.8), (0.17, 0.8)]
+                .map(|(u, v)| ((u * x) as f32, (v * y) as f32));
+            let inverse = geometry(w, h, corners).unwrap();
+            let desk = [(0., 0.), (x, 0.), (x, y), (0., y)];
+            let forward =
+                Homography::between(desk.map(|(u, v)| inverse.apply(u, v)), desk).unwrap();
+            for (u, v) in desk {
+                let (a, b) = forward.apply(u, v);
+                assert!((-0.01..=x + 0.01).contains(&a) && (-0.01..=y + 0.01).contains(&b));
+            }
+            let [a, b, c, d] = corners.map(|(u, v)| forward.apply(u as f64, v as f64));
+            assert!((a.1 - b.1).abs() < 0.01 && (c.0 - b.0).abs() < 0.01);
+            assert!((a.0 - d.0).abs() < 0.01 && (c.1 - d.1).abs() < 0.01);
+            assert!(((b.0 - a.0) / (d.1 - a.1) - 297. / 210.).abs() < 0.001);
+        }
     }
 
     #[test]
