@@ -1854,9 +1854,16 @@ impl Ui {
             if response == IDYES {
                 self.session = saved.payload.session;
                 let mut missing = 0;
+                // 便携目录移动后快照中的绝对路径可能已指向别的副本，按登记 ID 恢复。
+                let mut registered: BTreeMap<_, _> = self
+                    .store
+                    .list_photos()
+                    .into_iter()
+                    .map(|p| (p.id, p))
+                    .collect();
                 for photo in saved.payload.photos {
-                    if photo.path.is_file() {
-                        self.photos.push(photo);
+                    if let Some(current) = registered.remove(&photo.id) {
+                        self.photos.push(current);
                     } else {
                         self.session.forget_photo(photo.id);
                         missing += 1;

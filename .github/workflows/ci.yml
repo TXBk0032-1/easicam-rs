@@ -46,7 +46,6 @@ jobs:
           name: EasiCam-Portable-Windows-x64
           path: |
             dist/portable/easicam.exe
-            dist/portable/easicam.portable
             dist/portable/quit.cmd
             dist/portable/使用说明.txt
           if-no-files-found: error

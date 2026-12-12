@@ -38,6 +38,17 @@ function Set-Entry([string] $Value) {
 
 Set-Entry $original
 Install-Camera 'desktopicon'
+# 从同一个工作目录启动安装版和解压副本，验证识别使用 EXE 路径和安装记录。
+$copy = Join-Path $env:RUNNER_TEMP 'EasiCam Portable Check'
+New-Item -ItemType Directory -Path $copy | Out-Null
+Copy-Item -LiteralPath $exe -Destination "$copy/easicam.exe"
+foreach ($app in @($exe, "$copy/easicam.exe")) {
+    $process = Start-Process -FilePath $app -ArgumentList 'status' -WorkingDirectory $copy -Wait -PassThru
+    if ($process.ExitCode -ne 0) { throw "启动检查失败 $app" }
+}
+if ((Test-Path "$target/Data/logs/current.log") -or !(Test-Path "$copy/Data/logs/current.log")) {
+    throw '安装目录和便携副本未正确区分'
+}
 Assert-Entry $original
 Install-Camera 'whiteboard'
 Assert-Entry $exe

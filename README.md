@@ -41,7 +41,7 @@
 
 ## 安装
 
-**Windows x64 便携版**可从[发布页](https://github.com/TXBk0032-1/easicam-rs/releases)下载 `EasiCam-Portable-<版本>-x64.zip`，也可从 [Windows CI](https://github.com/TXBk0032-1/easicam-rs/actions/workflows/ci.yml) 的构建结果下载 `EasiCam-Portable-Windows-x64`。完整解压，退出已有常驻进程后打开 `easicam.exe`。保留 `easicam.portable`，程序将使用同目录下的 `Data` 存放配置、日志和默认照片。运行 `quit.cmd` 彻底退出。便携版不会注册白板入口。移动目录后旧照片登记可能需要重新导入。
+**Windows x64 便携版**可从[发布页](https://github.com/TXBk0032-1/easicam-rs/releases)下载 `EasiCam-Portable-<版本>-x64.zip`，也可从 [Windows CI](https://github.com/TXBk0032-1/easicam-rs/actions/workflows/ci.yml) 的构建结果下载 `EasiCam-Portable-Windows-x64`。完整解压，退出已有常驻进程后打开 `easicam.exe`。程序核对 EXE 所在目录和系统安装记录，解压版在同目录的 `Data` 保存设置和日志。照片与导入的视频共用照片目录，旧版已有的 `Data/photos` 继续保留。运行 `quit.cmd` 彻底退出。便携版不会注册白板入口。移动目录后，随包照片的路径会更新，旧外部照片仅移除登记。
 
 Windows 安装包面向可运行 x64 应用的 Windows 10 和 Windows 11。从 [发布页](https://github.com/TXBk0032-1/easicam-rs/releases) 下载 `EasiCam-Setup-<版本>.exe` 运行即可。默认为所有用户安装到 `Program Files\EasiCam`，需要管理员权限；也可在命令行加 `/CURRENTUSER`，只为当前用户安装。安装时可选择创建桌面快捷方式和登录时在后台启动。
 

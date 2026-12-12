@@ -234,12 +234,51 @@ impl ManagedPhoto {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Registry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    portable_home: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    detached: Vec<u64>,
     photos: Vec<ManagedPhoto>,
     last_cleanup_day: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rebuild_pending: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_observed_day: Option<String>,
+}
+
+impl Registry {
+    /// 旧版把默认照片根目录写成绝对路径。迁移前先改为当前副本，不能先访问、清理旧盘。
+    fn relocate(&mut self, root: &Path) -> bool {
+        if self.portable_home.as_deref() == Some(root) {
+            return false;
+        }
+        let old = self.portable_home.replace(root.to_owned());
+        let local = root.join("photos");
+        let legacy = |p: &Path| {
+            old.as_ref().map_or_else(
+                || p.ends_with("Data/photos"),
+                |base| p == base.join("photos"),
+            )
+        };
+        for photo in &mut self.photos {
+            if legacy(&photo.photo_root) {
+                photo.photo_root = local.clone();
+            } else if photo.photo_root != local {
+                // 无法证明迁移后外部目录仍属于当前副本，只允许浏览和解除登记。
+                photo.inferred = true;
+                self.detached.push(photo.id);
+            }
+        }
+        self.detached.sort_unstable();
+        self.detached.dedup();
+        self.rebuild_pending.retain_mut(|path| {
+            if legacy(path) {
+                *path = local.clone();
+            }
+            *path == local
+        });
+        true
+    }
 }
 
 struct StoreState {
@@ -319,7 +358,9 @@ impl Store {
             }
             registry => (registry?.unwrap_or_default(), false),
         };
-        let registry_needs_save = if rebuild_pending(&mut registry) || damaged {
+        let relocated =
+            portable_root().as_deref() == Some(root.as_path()) && registry.relocate(&root);
+        let registry_needs_save = if rebuild_pending(&mut registry) || damaged || relocated {
             persist_registry(&root, &registry).is_err_and(|e| {
                 if !cfg!(test) {
                     crate::diagnostic!("照片登记表恢复结果未保存：{e}");
@@ -631,6 +672,12 @@ impl Store {
         let Some(index) = registry.photos.iter().position(|entry| entry.id == id) else {
             return Ok(false);
         };
+        if let Ok(at) = registry.detached.binary_search(&id) {
+            registry.detached.remove(at);
+            registry.photos.remove(index);
+            self.publish_registry(registry, false)?;
+            return Ok(true);
+        }
         let entry = &registry.photos[index];
         match validated_managed_path(&entry.photo_root, &entry.relative_path)? {
             Managed::File(path) => fs::remove_file(path)?,
@@ -774,6 +821,7 @@ impl Store {
         let photo_roots: HashSet<_> = registry
             .photos
             .iter()
+            .filter(|photo| registry.detached.binary_search(&photo.id).is_err())
             .map(|photo| photo.photo_root.as_path())
             .chain(registry.rebuild_pending.iter().map(PathBuf::as_path))
             .chain([settings.photo_dir.as_path()])
@@ -923,17 +971,68 @@ fn user_pictures_dir() -> PathBuf {
         .join("Pictures")
 }
 
-/// 只有显式带标记的便携包使用独立数据目录。不可写时不迁移或改写安装版配置。
-pub(crate) fn portable_root() -> Option<PathBuf> {
-    if !cfg!(windows) {
-        return None;
+/// 以可执行文件的位置为准，避免从快捷方式、白板或命令行启动时误用工作目录。
+#[cfg(any(windows, test))]
+fn installed_at(exe: &Path, location: &Path) -> bool {
+    let Some(parent) = exe.parent() else {
+        return false;
+    };
+    if location.as_os_str().is_empty() || !location.is_absolute() {
+        return false;
     }
-    let exe = std::env::current_exe().ok()?;
-    let parent = exe.parent()?;
-    parent
-        .join("easicam.portable")
-        .is_file()
-        .then(|| parent.join("Data"))
+    parent == location
+        || matches!((parent.canonicalize(),location.canonicalize()),(Ok(a),Ok(b)) if a==b)
+}
+
+#[cfg(windows)]
+fn installed(exe: &Path) -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let key = wide(
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{4E63AD2D-6F1C-48C0-A0A7-3E5BE70723E0}_is1",
+    );
+    let name = wide("InstallLocation");
+    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let mut data = vec![0u16; 32768];
+        let mut size = (data.len() * 2) as u32;
+        // 安全性：键和值以零结尾，容量按字节传递，只读 Inno Setup 写入的安装目录。
+        let result = unsafe {
+            RegGetValueW(
+                hive,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+                std::ptr::null_mut(),
+                data.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if result == 0
+            && let Some(end) = data.iter().position(|v| *v == 0)
+            && let Ok(path) = String::from_utf16(&data[..end])
+            && installed_at(exe, Path::new(&path))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn portable_root() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        ROOT.get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            if cfg!(test) || installed(&exe) {
+                return None;
+            }
+            Some(exe.parent()?.join("Data"))
+        })
+        .clone()
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 fn config_dir() -> io::Result<PathBuf> {
@@ -1210,7 +1309,7 @@ fn startup_at(root: &Path, portable: bool) -> io::Result<Settings> {
     let mut settings = Settings::default();
     // A fixed D: drive is not necessarily writable by a normal user.
     // Only choose a default photo location after checking actual write access.
-    let candidates = if cfg!(test) || portable {
+    let candidates = if cfg!(test) || (portable && root.join("photos").is_dir()) {
         // Tests start from damaged settings too; they must not create
         // folders in the real photo locations.
         vec![root.join("photos")]
@@ -2326,6 +2425,51 @@ mod tests {
         assert!(photos.iter().any(|photo| photo.id == sent.id));
         assert!(sent.path.is_file());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn portable_copy_rebases_legacy_photos_without_deleting_the_original() {
+        let (_, base) = temp_store();
+        let old = base.join("old/Data");
+        let new = base.join("new/Data");
+        assert!(installed_at(&old.join("easicam.exe"), &old));
+        assert!(!installed_at(&new.join("easicam.exe"), &old));
+        let settings = |root: &Path| Settings {
+            photo_dir: root.join("photos"),
+            ..Settings::default()
+        };
+        let store = Store::at(&old, settings(&old)).unwrap();
+        let photo = || Pixels {
+            width: 3,
+            height: 3,
+            data: vec![50; 36],
+        };
+        let a = store.save_photo(photo(), 0, false).unwrap();
+        let mut custom = settings(&old);
+        custom.photo_dir = base.join("shared");
+        store.save_settings(custom).unwrap();
+        let b = store.save_photo(photo(), 0, false).unwrap();
+        let copy = new.join(a.path.strip_prefix(&old).unwrap());
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        fs::copy(&a.path, &copy).unwrap();
+        let mut registry = store.state.lock().unwrap().registry.clone();
+        assert!(registry.relocate(&new));
+        assert!(!registry.relocate(&new));
+        persist_registry(&new, &registry).unwrap();
+        let copied = Store::at(&new, settings(&new)).unwrap();
+        assert_eq!(
+            copied
+                .list_photos()
+                .iter()
+                .find(|x| x.id == a.id)
+                .unwrap()
+                .path,
+            copy
+        );
+        copied.delete_photo(a.id).unwrap();
+        copied.delete_photo(b.id).unwrap();
+        assert!(a.path.exists() && b.path.exists() && !copy.exists());
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

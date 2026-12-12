@@ -113,13 +113,12 @@ New-Item -ItemType Directory -Force -Path $portable | Out-Null
 Copy-Item -LiteralPath $appSource -Destination "$portable/easicam.exe" -Force
 Copy-Item -LiteralPath 'packaging/quit.cmd' -Destination "$portable/quit.cmd" -Force
 Copy-Item -LiteralPath 'packaging/portable.txt' -Destination "$portable/使用说明.txt" -Force
-Set-Content -LiteralPath "$portable/easicam.portable" -Value $version -Encoding ascii
 $probe = Start-Process -FilePath "$portable/easicam.exe" -ArgumentList 'status' -Wait -PassThru
 if ($probe.ExitCode -ne 0) { throw "Portable startup failed (exit $($probe.ExitCode))" }
 Write-Host "Portable EXE SHA-256: $((Get-FileHash "$portable/easicam.exe" -Algorithm SHA256).Hash)"
 # 只打包指定文件，排除启动检查产生的日志和本地试用数据。
 $zip = Join-Path $root "dist/EasiCam-Portable-$version-x64.zip"
-$files = @('easicam.exe', 'easicam.portable', 'quit.cmd', '使用说明.txt')
+$files = @('easicam.exe', 'quit.cmd', '使用说明.txt')
 $paths = @($files | ForEach-Object { Join-Path $portable $_ })
 Compress-Archive -LiteralPath $paths -DestinationPath $zip -Force
 $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)

@@ -19,7 +19,7 @@ windows = { version = "0.62.2", features = ["Foundation_Numerics", "Win32_Founda
 # `windows::core::implement` names this crate; already part of `windows`.
 windows-core = "0.62.2"
 windows-numerics = "0.3.1"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_Threading"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Threading"] }
 
 [patch.crates-io]
 windows-link = { path = "vendor/windows-link" }
