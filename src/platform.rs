@@ -116,6 +116,7 @@ impl LivePlatform {
         settings: crate::storage::Settings,
     ) -> io::Result<Self> {
         let shared = Arc::new(Shared::default());
+        *shared.enhancement.lock().unwrap() = settings.enhancement;
         shared
             .auto_denoise
             .store(settings.auto_denoise, Ordering::Release);
@@ -198,6 +199,7 @@ impl LivePlatform {
                     exposure: None,
                     lens: Default::default(),
                     denoise: Default::default(),
+                    enhancer: Default::default(),
                     shutter: None,
                     software_focus: settings.software_focus,
                     focus_managed: false,
@@ -427,6 +429,7 @@ struct Capture {
     shutter: Option<Shutter>,
     lens: Lens,
     denoise: crate::denoise::Temporal,
+    enhancer: crate::enhance::Processor,
     software_focus: SoftwareFocusSettings,
     focus_managed: bool,
     focus_search: Option<Search>,
@@ -1064,6 +1067,7 @@ impl Capture {
     }
 
     fn clear_frames(&mut self) {
+        self.enhancer = Default::default();
         self.denoise = Default::default();
         self.pool = None;
         self.shared.frame.lock().unwrap().take();
@@ -1260,6 +1264,17 @@ impl Capture {
             }
         } else {
             self.denoise = Default::default();
+        }
+        let options = *self.shared.enhancement.lock().unwrap();
+        if !scanning && options.enabled {
+            let start = self.perf.start_timing();
+            self.enhancer
+                .apply(&mut frame.frame.data, cam.width as usize, options);
+            if let Some(t) = start {
+                self.perf.add("enhance", t.elapsed());
+            }
+        } else {
+            self.enhancer = Default::default();
         }
         if !scanning && let Some(map) = self.desk_map.as_mut() {
             let started = self.perf.start_timing();

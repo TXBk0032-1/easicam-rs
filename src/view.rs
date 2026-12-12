@@ -196,6 +196,7 @@ pub struct Shared {
     pub perf_logging: AtomicBool,
     pub detailed_logging: AtomicBool,
     pub auto_denoise: AtomicBool,
+    pub enhancement: Mutex<crate::enhance::Options>,
     pub link: Mutex<Option<OpenCamera>>,
     pub controls: Mutex<Option<Sender<(usize, DeviceCommand)>>>,
     pub devices: Mutex<Vec<SignalSource>>,
@@ -367,6 +368,7 @@ enum SettingChange {
     Retention(Option<u32>),
     DetailedLogging(bool),
     JpegQuality(u8),
+    Enhance(crate::enhance::Feature, bool),
     AutoDenoise(bool),
     PhotoFolder(PathBuf),
 }
@@ -404,6 +406,7 @@ impl SettingChange {
             }
             Self::Desk(key, pair) => still::save(&mut settings.desk_calibration, key, *pair),
             Self::JpegQuality(value) => settings.jpeg_quality = *value,
+            Self::Enhance(f, on) => *settings.enhancement.switch(*f) = *on,
             Self::AutoDenoise(value) => settings.auto_denoise = *value,
             Self::DetailedLogging(value) => settings.detailed_logging = *value,
             Self::Retention(days) => settings.retention_days = *days,
@@ -658,6 +661,14 @@ impl Worker {
                     Job::Still(generation, origin, mut photo, mode, backup, turns, mirror) => {
                         if store.settings().auto_denoise {
                             crate::denoise::spatial(&mut photo);
+                        }
+                        let options = store.settings().enhancement;
+                        if options.enabled {
+                            crate::enhance::Processor::default().apply(
+                                &mut photo.data,
+                                photo.width as usize,
+                                options,
+                            );
                         }
                         // 高清照片只做一次独立矫正，随后复用普通拍照的旋转、镜像和白板确认流程。
                         let pixels = maps.correct(photo, mode).unwrap_or_else(|| {
@@ -1553,6 +1564,10 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                                 ui.save_setting(hwnd, SettingChange::Prediction(value));
                                 ui.sync_settings();
                                 ui.invalidate(hwnd);
+                            }
+                            settings_window::Action::Enhance(f, on) => {
+                                ui.save_setting(hwnd, SettingChange::Enhance(f, on));
+                                ui.sync_settings_window();
                             }
                             settings_window::Action::SteadyInk(on) => {
                                 ui.save_setting(hwnd, SettingChange::SteadyInk(on));
@@ -2731,6 +2746,11 @@ impl Ui {
                                 self.camera_session,
                                 DeviceCommand::Desk(key.clone(), *corners),
                             ));
+                        }
+                        if written.is_ok()
+                            && let SettingChange::Enhance(f, on) = &change
+                        {
+                            *self.shared.enhancement.lock().unwrap().switch(*f) = *on;
                         }
                         if written.is_ok()
                             && let SettingChange::AutoDenoise(enabled) = &change

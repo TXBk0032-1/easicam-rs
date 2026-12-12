@@ -1,0 +1,274 @@
+//! 在对焦和标定取样之后处理 BGRA，保留原始图像的几何位置与透明度。
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Options {
+    pub enabled: bool,
+    pub balance: bool,
+    pub paper: bool,
+    pub contrast: bool,
+    pub sharpen: bool,
+    pub flicker: bool,
+    pub shadow: bool,
+    pub protect: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            balance: true,
+            paper: true,
+            contrast: false,
+            sharpen: false,
+            flicker: false,
+            shadow: false,
+            protect: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Feature {
+    Master,
+    Balance,
+    Paper,
+    Contrast,
+    Sharpen,
+    Flicker,
+    Shadow,
+    Protect,
+}
+impl Options {
+    pub fn switch(&mut self, f: Feature) -> &mut bool {
+        match f {
+            Feature::Master => &mut self.enabled,
+            Feature::Balance => &mut self.balance,
+            Feature::Paper => &mut self.paper,
+            Feature::Contrast => &mut self.contrast,
+            Feature::Sharpen => &mut self.sharpen,
+            Feature::Flicker => &mut self.flicker,
+            Feature::Shadow => &mut self.shadow,
+            Feature::Protect => &mut self.protect,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Processor {
+    exposure: Option<f32>,
+    previous: Vec<i32>,
+    luma: Vec<u8>,
+}
+
+fn grey([b, g, r, _]: [u8; 4]) -> i32 {
+    (i32::from(b) + 2 * i32::from(g) + i32::from(r)) >> 2
+}
+
+impl Processor {
+    pub fn apply(&mut self, data: &mut [u8], w: usize, opt: Options) {
+        let (pixels, rem) = data.as_chunks_mut::<4>();
+        if !opt.enabled
+            || w < 8
+            || !rem.is_empty()
+            || !pixels.len().is_multiple_of(w)
+            || pixels.len() / w < 8
+        {
+            self.exposure = None;
+            return;
+        }
+        let h = pixels.len() / w;
+        // 每格只读 64 个样本，用亮度的 80 分位估计纸色，抑制文字和反光的影响。
+        const N: usize = 64;
+        let cols = w.div_ceil(N);
+        let rows = h.div_ceil(N);
+        let mut paper = Vec::with_capacity(cols * rows);
+        let mut sum = [0u64; 3];
+        let mut count = 0;
+        for y in 0..rows {
+            for x in 0..cols {
+                let mut tile = [0; 64];
+                for (k, l) in tile.iter_mut().enumerate() {
+                    let at = |i: usize, j: usize, n: usize| {
+                        i * N + ((2 * j + 1) * (n - i * N).min(N) / 16)
+                    };
+                    let p = pixels[at(y, k / 8, h) * w + at(x, k % 8, w)];
+                    *l = grey(p);
+                    let [b, g, r, _] = p;
+                    if opt.balance
+                        && *l >= 142
+                        && b.max(g).max(r) < 253
+                        && b.max(g).max(r) - b.min(g).min(r) <= 46
+                    {
+                        for i in 0..3 {
+                            sum[i] += u64::from(p[i]);
+                        }
+                        count += 1;
+                    }
+                }
+                paper.push(*tile.select_nth_unstable(51).1);
+            }
+        }
+        let level = paper.iter().sum::<i32>() as f32 / paper.len() as f32;
+        // 只平滑同一场景的小幅全局亮度波动。翻页或大幅光变时立即重置。
+        let mut light = 256;
+        if opt.flicker {
+            let similar = self.previous.len() == paper.len()
+                && self
+                    .previous
+                    .iter()
+                    .zip(&paper)
+                    .filter(|(a, b)| a.abs_diff(**b) > 24)
+                    .count()
+                    * 8
+                    <= paper.len();
+            let avg = self
+                .exposure
+                .filter(|v| similar && (v - level).abs() < 20.)
+                .map_or(level, |v| v * 0.8 + level * 0.2);
+            self.exposure = Some(avg);
+            self.previous.clone_from(&paper);
+            if level > 64. {
+                light = (256. * avg / level).round().clamp(236., 276.) as i32;
+            }
+        } else {
+            self.exposure = None;
+        }
+        let mut gains = [light; 3];
+        if count >= paper.len() * 4 {
+            let mean = sum.iter().sum::<u64>() / 3;
+            gains = sum.map(|s| ((mean * light as u64 + s / 2) / s).clamp(216, 300) as i32);
+        }
+        if gains == [256; 3] && !(opt.paper || opt.shadow || opt.contrast || opt.sharpen) {
+            return;
+        }
+        if opt.sharpen {
+            self.luma.clear();
+            self.luma.extend(pixels.iter().map(|p| grey(*p) as u8));
+        }
+        // 在网格中心之间做双线性插值，避免分块边界出现在照片上。
+        for (y, row) in pixels.chunks_exact_mut(w).enumerate() {
+            let v = y.saturating_sub(N / 2);
+            let top = v / N;
+            let bottom = (top + 1).min(rows - 1);
+            let dy = (v % N) as i32;
+            let vertical =
+                |x: usize| paper[top * cols + x] * (64 - dy) + paper[bottom * cols + x] * dy;
+            let mut left = vertical(0);
+            let mut right = left;
+            for (x, pixel) in row.iter_mut().enumerate() {
+                if x % N == N / 2 {
+                    left = right;
+                    right = vertical((x / N + 1).min(cols - 1));
+                }
+                let [b, g, r, a] = *pixel;
+                if opt.protect && b.max(g).max(r) - b.min(g).min(r) > 48 {
+                    continue;
+                }
+                let dx = ((x + N / 2) % N) as i32;
+                let bg = (left * (64 - dx) + right * dx + 2048) >> 12;
+                let l = grey(*pixel);
+                let mut d = 0;
+                if bg >= 80 {
+                    let mut lift = 0;
+                    if opt.paper {
+                        lift += ((231 - bg) * 2 / 3).clamp(-8, 30);
+                    }
+                    if opt.shadow {
+                        lift += ((212 - bg) / 2).clamp(0, 36);
+                    }
+                    d += lift.min(52) * l.min(bg) / bg;
+                    if opt.contrast {
+                        d -= ((bg - l - 8) / 5).clamp(0, 22);
+                    }
+                }
+                if opt.sharpen && x > 0 && x + 1 < w && y > 0 && y + 1 < h {
+                    let i = y * w + x;
+                    let at = |i: usize| i32::from(self.luma[i]);
+                    let edge = 4 * l - at(i - 1) - at(i + 1) - at(i - w) - at(i + w);
+                    if edge.abs() > 16 {
+                        d += (edge / 8).clamp(-16, 16);
+                    }
+                }
+                let adjust =
+                    |c: u8, gain: i32| (((i32::from(c) * gain + 128) >> 8) + d).clamp(0, 255) as u8;
+                *pixel = [
+                    adjust(b, gains[0]),
+                    adjust(g, gains[1]),
+                    adjust(r, gains[2]),
+                    a,
+                ];
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn defaults_and_disabled_switch_keep_original_pixels() {
+        let mut o: Options = serde_json::from_str("{}").unwrap();
+        let mut p = [180, 194, 210, 13].repeat(129 * 97);
+        let old = p.clone();
+        Processor::default().apply(&mut p, 129, o);
+        assert_eq!(p, old);
+        *o.switch(Feature::Master) = true;
+        o.paper = false;
+        p[..4].copy_from_slice(&[10, 40, 230, 50]);
+        Processor::default().apply(&mut p, 129, o);
+        assert_eq!(&p[..4], &[10, 40, 230, 50]);
+        assert!(p[4].abs_diff(p[6]) <= 2);
+        assert_eq!(p[7], 13);
+        assert_eq!(
+            serde_json::from_str::<Options>(&serde_json::to_string(&o).unwrap()).unwrap(),
+            o
+        );
+    }
+    #[test]
+    fn background_text_and_edge_controls_are_independent() {
+        for f in [
+            Feature::Shadow,
+            Feature::Paper,
+            Feature::Contrast,
+            Feature::Sharpen,
+        ] {
+            let mut o = Options {
+                enabled: true,
+                balance: false,
+                paper: false,
+                ..Default::default()
+            };
+            *o.switch(f) = true;
+            let mut p = vec![165; 128 * 100 * 4];
+            let i = 4 * (128 * 20 + 23);
+            p[i..i + 4].fill(90);
+            Processor::default().apply(&mut p, 128, o);
+            if matches!(f, Feature::Shadow | Feature::Paper) {
+                assert!(p[0] > 165);
+            } else {
+                assert!(p[i] < 90);
+            }
+        }
+    }
+    #[test]
+    fn global_flicker_is_damped_but_scene_cut_is_immediate() {
+        let o = Options {
+            enabled: true,
+            balance: false,
+            paper: false,
+            flicker: true,
+            ..Default::default()
+        };
+        let mut proc = Processor::default();
+        let mut run = |v| {
+            let mut p = vec![v; 320 * 240 * 4];
+            proc.apply(&mut p, 320, o);
+            p[0]
+        };
+        assert_eq!(run(190), 190);
+        assert!((190..200).contains(&run(200)));
+        assert_eq!(run(110), 110);
+    }
+}

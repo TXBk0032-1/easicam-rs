@@ -1,6 +1,7 @@
 //! 展台主窗口拥有的非模态设置窗口。
 
 use crate::device_control::{FocusCommand, FocusMode, FocusState};
+use crate::enhance::Feature;
 use crate::ink_predict::{PredictionMode, PredictionSettings};
 use crate::theme::Appearance;
 use crate::ui::{ComboId, Command, Model};
@@ -47,7 +48,7 @@ impl Page {
     fn height(self) -> i32 {
         match self {
             Self::Camera => 1050,
-            Self::Capture => 350,
+            Self::Capture => 390,
             Self::Display => 355,
             Self::Prediction => 470,
             Self::Files => 438,
@@ -67,6 +68,7 @@ pub(super) enum Action {
     Desk(bool),
     InkPressure(u8),
     SteadyInk(bool),
+    Enhance(Feature, bool),
     Prediction(PredictionSettings),
 }
 
@@ -123,6 +125,14 @@ enum Id {
     LogLevel,
     Quality,
     Denoise,
+    Enhance,
+    Balance,
+    Paper,
+    Contrast,
+    Sharpen,
+    Flicker,
+    Shadow,
+    Protect,
     Adaptive,
     Fixed,
     Off,
@@ -143,6 +153,16 @@ enum Id {
     FilesTab,
 }
 
+const FEATURES: [(Id, Feature, &str); 8] = [
+    (Id::Enhance, Feature::Master, "图像增强（实验性）"),
+    (Id::Balance, Feature::Balance, "自动白平衡"),
+    (Id::Paper, Feature::Paper, "纸面亮度均衡"),
+    (Id::Contrast, Feature::Contrast, "增强文字对比度"),
+    (Id::Sharpen, Feature::Sharpen, "轻度锐化"),
+    (Id::Flicker, Feature::Flicker, "减轻亮度闪烁（直播）"),
+    (Id::Shadow, Feature::Shadow, "提亮阴影"),
+    (Id::Protect, Feature::Protect, "保护彩色笔迹"),
+];
 const TABS: [Id; Page::ALL.len()] = [
     Id::CameraTab,
     Id::CaptureTab,
@@ -244,6 +264,7 @@ struct Window {
     focus: Option<FocusDisplay>,
     ink_pressure: Option<u8>,
     prediction: Option<PredictionSettings>,
+    enhancement_open: bool,
     camera_open: bool,
 }
 
@@ -506,6 +527,14 @@ pub(super) fn sync(
             Id::ResetFit,
             focus.calibration_available && !distances.is_empty(),
         );
+        let mut options = settings.enhancement;
+        for (id, feature, _) in FEATURES {
+            window.send(id, BM_SETCHECK, usize::from(*options.switch(feature)), 0);
+        }
+        if window.enhancement_open != options.enabled {
+            window.enhancement_open = options.enabled;
+            window.layout();
+        }
         window.update_focus(focus);
         window.update_pressure(model.ink_pressure);
         window.update_prediction(model.prediction);
@@ -537,6 +566,7 @@ impl Window {
             focus: None,
             ink_pressure: None,
             prediction: None,
+            enhancement_open: false,
             camera_open: false,
         };
 
@@ -782,6 +812,19 @@ impl Window {
         ] {
             window.add(instance, page, (kind, id, text, pos))?;
         }
+        for (i, (id, _, label)) in FEATURES.into_iter().enumerate() {
+            let indent = if i == 0 { 0 } else { 24 };
+            window.add(
+                instance,
+                capture,
+                (
+                    CheckBox,
+                    Some(id),
+                    label,
+                    [x + indent, 350 + i as i32 * 36, 0, 30],
+                ),
+            )?;
+        }
         window.add_prediction_controls(instance)?;
         window.fonts();
         window.send(Id::Pressure, TBM_SETRANGEMAX, 1, 100);
@@ -936,7 +979,12 @@ impl Window {
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut client);
         }
-        let content = self.px(self.page.height() + 18);
+        let extra = if self.page == Page::Capture && self.enhancement_open {
+            7 * 36
+        } else {
+            0
+        };
+        let content = self.px(self.page.height() + extra + 18);
         self.scroll = self.scroll.clamp(0, (content - client.bottom).max(0));
         let scroll = SCROLLINFO {
             cbSize: size_of::<SCROLLINFO>() as u32,
@@ -970,7 +1018,9 @@ impl Window {
                     0
                 };
             unsafe {
-                let show = widget.page.is_none_or(|page| page == self.page);
+                let show = widget.page.is_none_or(|page| page == self.page)
+                    && (self.enhancement_open
+                        || !FEATURES[1..].iter().any(|(id, ..)| widget.id == Some(*id)));
                 let _ = SetWindowPos(
                     widget.hwnd,
                     None,
@@ -1247,6 +1297,14 @@ impl Window {
         }
         if notification != BN_CLICKED as u16 {
             return None;
+        }
+        for (key, feature, _) in FEATURES {
+            if id == key as u16 {
+                return Some(Action::Enhance(
+                    feature,
+                    self.send(key, BM_GETCHECK, 0, 0) != 0,
+                ));
+            }
         }
         for (button, mode, _) in MODES {
             if id == button as u16 {

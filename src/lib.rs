@@ -24,6 +24,7 @@ pub mod canvas;
 mod denoise;
 pub mod diagnostics;
 pub mod doc_scan;
+pub mod enhance;
 pub mod icons;
 pub mod ink_predict;
 pub mod ipc;

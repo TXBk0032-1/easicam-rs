@@ -64,6 +64,7 @@ pub struct Settings {
     pub detailed_logging: bool,
     pub jpeg_quality: u8,
     pub auto_denoise: bool,
+    pub enhancement: crate::enhance::Options,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +172,7 @@ impl Default for Settings {
             detailed_logging: false,
             jpeg_quality: 95,
             auto_denoise: true,
+            enhancement: Default::default(),
         }
     }
 }
