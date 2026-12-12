@@ -283,17 +283,20 @@ pub fn choose_format(formats: &[Format]) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-/// Choose a native camera format using persisted resolution and frame-rate preference.
-/// 手动选择的尺寸优先。默认取不超过 1080p 像素数且至少 10 fps 的最大尺寸，
-/// 设备没有合适的预览档时再沿用原版的保留分辨率。
-/// At that size MJPEG comes before YUY2, then the rate whose interval is nearest the
-/// one 4419 asks for ([`HIGH_FRAME_RATE`] or [`LOW_FRAME_RATE`]), the faster on a tie,
-/// so the choice does not depend on the order the device lists its formats in.
+/// 手选尺寸优先。自动档限制在 1080p 像素量以内，高帧率先争取 20 fps，
+/// 无法达到时优先较快的档位，再比较面积。低帧率沿用 4419 的 10 fps 目标。
 pub fn choose_format_with_settings(
     formats: &[Format],
     resolution: Option<(u32, u32)>,
     prefer_high_frame_rate: bool,
 ) -> Option<usize> {
+    let speed = |f: &Format| {
+        if prefer_high_frame_rate {
+            f.millifps().min(u64::from(HIGH_FRAME_RATE) * 1000)
+        } else {
+            0
+        }
+    };
     let at_size = |(w, h)| {
         formats
             .iter()
@@ -308,7 +311,7 @@ pub fn choose_format_with_settings(
                 .iter()
                 .filter(|f| f.is_usable())
                 .filter(|f| f.area() <= MAX_PREVIEW_AREA && live_rate(f))
-                .max_by_key(|f| (f.area(), f.width))
+                .max_by_key(|f| (speed(f), f.area(), f.width))
                 .map(|f| (f.width, f.height))
         })
         .flatten();
@@ -335,6 +338,7 @@ pub fn choose_format_with_settings(
             })
             .max_by_key(|(_, f)| {
                 (
+                    speed(f),
                     f.subtype == Subtype::Mjpeg,
                     std::cmp::Reverse(f.interval().abs_diff(wanted)),
                     f.millifps(),
@@ -352,6 +356,44 @@ pub fn choose_format_with_settings(
     } else {
         choose_format(formats)
     }
+}
+
+/// 设备公布的媒体类型未必都能启用。优先试未发生首帧超时的档位，
+/// 每个原生媒体类型最多尝试一次。保留原下标，供驱动选择对应的媒体类型。
+#[cfg(any(test, windows))]
+pub(crate) fn negotiate<T, E>(
+    formats: &[Format],
+    avoid: &[Format],
+    choose: impl Fn(&[Format]) -> Option<usize>,
+    mut activate: impl FnMut(usize) -> Result<T, E>,
+) -> Result<Option<(usize, T)>, E> {
+    let mut pool = formats.to_vec();
+    for f in &mut pool {
+        if avoid.contains(f) {
+            f.subtype = Subtype::Other;
+        }
+    }
+    let mut failure = None;
+    for second_pass in [false, true] {
+        if second_pass {
+            if avoid.is_empty() {
+                break;
+            }
+            for (f, original) in pool.iter_mut().zip(formats) {
+                if avoid.contains(original) {
+                    *f = *original;
+                }
+            }
+        }
+        while let Some(i) = choose(&pool) {
+            match activate(i) {
+                Ok(output) => return Ok(Some((i, output))),
+                Err(error) => failure = Some(error),
+            }
+            pool[i].subtype = Subtype::Other;
+        }
+    }
+    failure.map_or(Ok(None), Err)
 }
 
 /// 动态模式优先选 720p，缺少时使用支持采集的最小分辨率。
@@ -377,6 +419,53 @@ mod tests {
             fps_num: fps,
             fps_den: 1,
         }
+    }
+
+    #[test]
+    fn fast_preview_prioritizes_motion_but_respects_manual_resolution() {
+        let formats = [
+            fmt(Mjpeg, 1920, 1080, 10),
+            fmt(Mjpeg, 1280, 720, 30),
+            fmt(Yuy2, 1920, 1080, 20),
+        ];
+        assert_eq!(
+            choose_format_with_settings(&formats[..2], None, true),
+            Some(1)
+        );
+        assert_eq!(
+            choose_format_with_settings(&formats[..2], None, false),
+            Some(0)
+        );
+        assert_eq!(
+            choose_format_with_settings(&formats[..2], Some((1920, 1080)), true),
+            Some(0)
+        );
+        assert_eq!(choose_format_with_settings(&formats, None, true), Some(2));
+    }
+
+    #[test]
+    fn negotiation_skips_stalled_formats_and_never_repeats_a_refusal() {
+        let f = [
+            fmt(Mjpeg, 1920, 1080, 20),
+            fmt(Mjpeg, 1280, 720, 30),
+            fmt(Yuy2, 1280, 720, 20),
+        ];
+        let pick = |fs: &[Format]| choose_format_with_settings(fs, None, true);
+        let mut attempts = Vec::new();
+        let selected = negotiate(&f, &f[..1], pick, |i| {
+            attempts.push(i);
+            if i == 2 { Ok(42) } else { Err(i) }
+        });
+        assert_eq!(selected, Ok(Some((2, 42))));
+        assert_eq!(attempts, [1, 2]);
+        attempts.clear();
+        let result = negotiate(&f, &f[..1], pick, |i| {
+            attempts.push(i);
+            Err::<(), _>(i)
+        });
+        assert_eq!(result, Err(0));
+        assert_eq!(attempts, [1, 2, 0]);
+        assert_eq!(negotiate(&[], &[], pick, |_| Ok::<_, ()>(1)), Ok(None));
     }
 
     #[test]

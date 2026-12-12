@@ -16,6 +16,12 @@ def camera_format(width, height, fps, subtype=b"MJPG"):
 
 
 class CaptureFormats(unittest.TestCase):
+    def test_high_rate_skips_slow_1080p(self):
+        modes = [camera_format(1920, 1080, 10), camera_format(1280, 720, 30)]
+        self.assertEqual(device.choose_format(modes), modes[1])
+        self.assertEqual(device.choose_format(modes, (1920, 1080)), modes[0])
+        self.assertEqual(device.choose_format(modes, prefer_high_frame_rate=False), modes[0])
+
     def test_preview_and_explicit_preferences(self):
         formats = [
             camera_format(2592, 1944, 20),

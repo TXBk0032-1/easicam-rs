@@ -114,12 +114,15 @@ def choose_format(formats, resolution=None, prefer_high_frame_rate=True, dynamic
         explicit = min(available, key=lambda size: (size != (1280, 720),
                                                     size[0] * size[1], size[0]))
         prefer_high_frame_rate = True
+    def speed(item):
+        return min(item.rate, 20) if prefer_high_frame_rate else 0
+
     if explicit in available:
         candidates = [item for item in formats if item.resolution == explicit]
     else:
         live = [item for item in formats if item.area <= MAX_PREVIEW_AREA and item.rate >= 10]
         if live:
-            size = max(live, key=lambda item: (item.area, item.width)).resolution
+            size = max(live, key=lambda item: (speed(item), item.area, item.width)).resolution
             candidates = [item for item in live if item.resolution == size]
         else:
             size = next((size for size in RESERVED_RESOLUTIONS if size in available), None)
@@ -129,7 +132,7 @@ def choose_format(formats, resolution=None, prefer_high_frame_rate=True, dynamic
                                                        item.width))
             candidates = [item for item in formats if item.resolution == size]
     wanted = Fraction(1, 20 if prefer_high_frame_rate else 10)
-    return max(candidates, key=lambda item: (item.subtype == b"MJPG",
+    return max(candidates, key=lambda item: (speed(item), item.subtype == b"MJPG",
                                               -abs(1 / item.rate - wanted), item.rate))
 
 

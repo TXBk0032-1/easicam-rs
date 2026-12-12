@@ -44,6 +44,8 @@ class Presenter:
         self.photo_job = self.snapshot_job = None
         self.last_snapshot = self.last_probe = self.last_stats = time.monotonic()
         self.frames = 0
+        self.rejected_caps = None
+        self.active_caps = None
         self.device = None
         self.fullscreen = False
         self.window = Gtk.Window(title="EasiCam · 教学展台")
@@ -174,6 +176,10 @@ class Presenter:
             return
         caps = self.controls.capture_caps(cfg.get("resolution"), cfg.get("prefer_high_frame_rate", True)) if device else None
         source = "v4l2src name=camera" if device else "videotestsrc is-live=true pattern=ball"
+        if caps and (key, caps) == self.rejected_caps:
+            # 设备拒绝了明确指定的档位，交给 GStreamer 自行协商。
+            caps = None
+        self.active_caps = (key, caps) if caps else None
         if caps:
             source += " ! " + caps
         try:
@@ -190,11 +196,14 @@ class Presenter:
             if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
                 self.fail_stream("无法打开视频源，请检查占用和设备访问权限。")
                 return
+            self.first_deadline = time.monotonic() + 5
             self.feedback(device or "模拟画面")
         except GLib.Error as error:
             self.fail_stream(error)
 
     def fail_stream(self, error):
+        if self.last is None and self.active_caps:
+            self.rejected_caps = self.active_caps
         logging.warning("视频源：%s", error)
         self.scanner.stop()
         self.stop_stream()
@@ -381,6 +390,7 @@ class Presenter:
             self.media.refresh()
             if any(before.get(k) != after.get(k) for k in ("camera_device", "resolution",
                                                            "prefer_high_frame_rate")):
+                self.rejected_caps = None
                 self.restart()
 
     def recover(self):
@@ -401,7 +411,9 @@ class Presenter:
         now = time.monotonic()
         if self.sink is not None:
             pixbuf = self.sink.get_property("last-pixbuf")
-            if pixbuf is not None and pixbuf != self.last:
+            if pixbuf is None and self.last is None and now >= self.first_deadline:
+                self.fail_stream("展台未返回首帧，正在重新协商。")
+            elif pixbuf is not None and pixbuf != self.last:
                 self.last = pixbuf
                 self.serial += 1
                 self.frames += 1

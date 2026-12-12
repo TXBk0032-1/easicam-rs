@@ -279,7 +279,7 @@ impl Camera {
         resolution: Option<(u32, u32)>,
         prefer_high_frame_rate: bool,
     ) -> Result<Self> {
-        Self::open_preview(dev, resolution, prefer_high_frame_rate, None)
+        Self::open_preview(dev, resolution, prefer_high_frame_rate, None, &[])
     }
 
     pub(crate) fn open_preview(
@@ -287,21 +287,27 @@ impl Camera {
         resolution: Option<(u32, u32)>,
         prefer_high_frame_rate: bool,
         saved_focus: Option<i32>,
+        avoid: &[Format],
     ) -> Result<Self> {
-        Self::open_with_format(dev, saved_focus, |formats| {
+        Self::open_with_format(dev, saved_focus, avoid, |formats| {
             let high = camera::high_frame_rate_for(&dev.link, prefer_high_frame_rate);
             camera::choose_format_with_settings(formats, resolution, high)
         })
     }
 
-    pub(crate) fn open_dynamic(dev: &VideoDevice, saved_focus: Option<i32>) -> Result<Self> {
-        Self::open_with_format(dev, saved_focus, camera::choose_dynamic_format)
+    pub(crate) fn open_dynamic(
+        dev: &VideoDevice,
+        saved_focus: Option<i32>,
+        avoid: &[Format],
+    ) -> Result<Self> {
+        Self::open_with_format(dev, saved_focus, avoid, camera::choose_dynamic_format)
     }
 
     fn open_with_format(
         dev: &VideoDevice,
         saved_focus: Option<i32>,
-        choose_format: impl FnOnce(&[Format]) -> Option<usize>,
+        avoid: &[Format],
+        choose_format: impl Fn(&[Format]) -> Option<usize>,
     ) -> Result<Self> {
         unsafe {
             // CaptureSample 只允许在同一个 MTA 内传递。
@@ -315,7 +321,7 @@ impl Camera {
                 media: dev.activate.ActivateObject()?,
                 activate: dev.activate.clone(),
             };
-            Self::with_source(source, dev, saved_focus, choose_format)
+            Self::with_source(source, dev, saved_focus, avoid, choose_format)
         }
     }
 
@@ -323,7 +329,8 @@ impl Camera {
         source: ActiveSource,
         dev: &VideoDevice,
         saved_focus: Option<i32>,
-        choose_format: impl FnOnce(&[Format]) -> Option<usize>,
+        avoid: &[Format],
+        choose_format: impl Fn(&[Format]) -> Option<usize>,
     ) -> Result<Self> {
         unsafe {
             // 解码器保持默认启用，旧版色彩空间处理器保持关闭。
@@ -332,11 +339,28 @@ impl Camera {
 
             let natives = native_types(&reader)?;
             let formats: Vec<Format> = natives.iter().map(|(f, _)| *f).collect();
-            let Some(i) = choose_format(&formats) else {
-                return Err(MF_E_INVALIDMEDIATYPE.into());
-            };
-            let (native, native_type) = &natives[i];
-            reader.SetCurrentMediaType(STREAM, None, native_type)?;
+            let selected = camera::negotiate(&formats, avoid, choose_format, |i| {
+                let (f, t) = &natives[i];
+                let result = reader.SetCurrentMediaType(STREAM, None, t).and_then(|()| {
+                    let current = reader.GetCurrentMediaType(STREAM)?;
+                    let actual = describe(&current).ok_or(MF_E_INVALIDMEDIATYPE)?;
+                    if (f.width, f.height, f.subtype)
+                        != (actual.width, actual.height, actual.subtype)
+                    {
+                        return Err(MF_E_INVALIDMEDIATYPE.into());
+                    }
+                    if f.subtype == Subtype::Yuy2 {
+                        yuy2_layout(&current)?;
+                    }
+                    Ok(current)
+                });
+                if let Err(e) = &result {
+                    crate::diagnostic!("设备拒绝采集格式 {f:?}，尝试其他档位：{e}");
+                }
+                result
+            })?;
+            let (i, current) = selected.ok_or(MF_E_INVALIDMEDIATYPE)?;
+            let native = &formats[i];
             let refused = device_control::start_preview(&source.media, saved_focus);
             if !refused.is_empty() {
                 crate::diagnostic!("camera refused at start: {}", refused.join(", "));
@@ -355,7 +379,6 @@ impl Camera {
                 (native.width, native.height, output)
             } else {
                 // 已选中原生 YUY2，保留驱动报告的色彩矩阵、范围和步幅。
-                let current = reader.GetCurrentMediaType(STREAM)?;
                 let (width, height, stride) = yuy2_layout(&current)?;
                 let color = YuvColor::from_media_type(&current, width);
                 crate::diagnostic!(

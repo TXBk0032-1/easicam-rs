@@ -181,6 +181,7 @@ impl LivePlatform {
                     resolution: settings.resolution,
                     prefer_high_frame_rate: settings.prefer_high_frame_rate,
                     picture_mode: None,
+                    stalled: Default::default(),
                     software_focus: settings.software_focus,
                     focus_managed: false,
                     focus_search: None,
@@ -385,6 +386,7 @@ struct Capture {
     resolution: Option<(u32, u32)>,
     prefer_high_frame_rate: bool,
     picture_mode: Option<PictureMode>,
+    stalled: (String, Vec<crate::camera::Format>),
     software_focus: SoftwareFocusSettings,
     focus_managed: bool,
     focus_search: Option<Search>,
@@ -623,6 +625,7 @@ impl Capture {
                                     self.preview_started.elapsed()
                                 );
                             }
+                            self.stalled.1.clear();
                             self.send(Event::FirstFrame(self.epoch));
                             stability = Some(StreamStability::new(Instant::now()));
                         } else if stability
@@ -635,6 +638,9 @@ impl Capture {
                     }
                     Read::Nothing => {}
                     Read::Lost => {
+                        if awaiting_first {
+                            self.mark_stalled();
+                        }
                         preview.requested = false;
                         self.send(Event::DeviceLost(self.epoch));
                         self.update_status("展台已断开，正在重连…".into());
@@ -647,6 +653,16 @@ impl Capture {
             }
         }
         self.close();
+    }
+
+    fn mark_stalled(&mut self) {
+        if let Some(cam) = &self.cam {
+            if self.stalled.1.len() >= cam.formats.len() || self.stalled.1.contains(&cam.native) {
+                self.stalled.1.clear();
+            }
+            self.stalled.1.push(cam.native);
+            crate::diagnostic!("档位 {:?} 未取得首帧，下轮优先尝试其他档位", cam.native);
+        }
     }
 
     fn open(&mut self, epoch: u32) -> bool {
@@ -676,15 +692,19 @@ impl Capture {
             self.picture_mode = None;
         }
         let light = Arc::new(crate::device_control::LightState::default());
+        if !crate::camera::same_link(&dev.link, &self.stalled.0) {
+            self.stalled = (dev.link.clone(), Vec::new());
+        }
         let saved_focus = self.saved_focus(&dev.link);
         let opened = if is_dynamic(self.picture_mode) {
-            Camera::open_dynamic(&dev, saved_focus)
+            Camera::open_dynamic(&dev, saved_focus, &self.stalled.1)
         } else {
             Camera::open_preview(
                 &dev,
                 self.resolution,
                 self.prefer_high_frame_rate,
                 saved_focus,
+                &self.stalled.1,
             )
         };
         let cam = match opened.and_then(|cam| {
@@ -864,6 +884,7 @@ impl Capture {
         self.preview_started = Instant::now();
         if let Err(error) = self.cam.as_ref().unwrap().resume() {
             crate::diagnostic!("resume failed: {error}");
+            self.mark_stalled();
             self.send(Event::DeviceLost(self.epoch));
             return false;
         }
@@ -1246,6 +1267,7 @@ impl Capture {
     }
 
     fn reopen_with_current_stream(&mut self, streaming: &mut bool, awaiting_first: &mut bool) {
+        self.stalled.1.clear();
         let was_streaming = *streaming;
         *streaming = false;
         *awaiting_first = false;
@@ -1264,6 +1286,7 @@ impl Capture {
                 }
                 Err(e) => {
                     self.update_status(format!("无法恢复展台画面：{e}"));
+                    self.mark_stalled();
                     self.close();
                     self.send(Event::DeviceLost(epoch));
                 }
