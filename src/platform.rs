@@ -82,6 +82,7 @@ pub enum DeviceCommand {
     Focus(FocusCommand, Arc<LightState>),
     SoftwareFocus(SoftwareFocusSettings, Option<String>),
     MeasureDesk(Arc<LightState>),
+    CompareDesk(Arc<LightState>),
     Fit(Arc<LightState>, u16, i32),
     Desk(String, Option<Calibration>),
     Still(Arc<LightState>, Sender<Shot>),
@@ -196,6 +197,8 @@ impl LivePlatform {
                     stalled: Default::default(),
                     desk_map: None,
                     measuring: None,
+                    drift: Default::default(),
+                    compare_until: None,
                     exposure: None,
                     lens: Default::default(),
                     denoise: Default::default(),
@@ -403,7 +406,7 @@ struct Shutter {
 }
 enum Exposure {
     Photo(Sender<Shot>, Correction),
-    Calibrate(desk::Corners),
+    Calibrate(desk::Corners, desk::Reference),
 }
 
 struct Capture {
@@ -425,6 +428,8 @@ struct Capture {
     stalled: (String, Vec<crate::camera::Format>),
     desk_map: Option<desk::DeskMap>,
     measuring: Option<desk::Reference>,
+    drift: (f32, Option<f32>),
+    compare_until: Option<Instant>,
     exposure: Option<Exposure>,
     shutter: Option<Shutter>,
     lens: Lens,
@@ -902,7 +907,7 @@ impl Capture {
             c.desk_status = status;
             c.measuring = self.fit.is_some()
                 || self.measuring.is_some()
-                || matches!(self.exposure, Some(Exposure::Calibrate(_)));
+                || matches!(self.exposure, Some(Exposure::Calibrate(..)));
         }
         self.view.post(WM_APP_DEVICE);
     }
@@ -917,6 +922,7 @@ impl Capture {
                             device: c.light.clone(),
                             key,
                             corners,
+                            drift: self.drift,
                         });
                     }
                     "已检测到稳定纸张，正在保存。"
@@ -939,7 +945,7 @@ impl Capture {
         match result {
             Err(e) => {
                 crate::diagnostic!("独立抓拍超时或解码失败 {e}");
-                if matches!(purpose, Exposure::Calibrate(_)) {
+                if matches!(purpose, Exposure::Calibrate(..)) {
                     self.finish_measurement(Err("高清照片获取失败，保留原有校正。请重试。"));
                 }
                 if let Some(cam) = &self.cam
@@ -960,18 +966,31 @@ impl Capture {
                         );
                         let _ = tx.send(Shot::Full(pixels, mode));
                     }
-                    Exposure::Calibrate(preview) => {
+                    Exposure::Calibrate(preview, mut reference) => {
                         let result = if self.shared.scanning.load(Ordering::Acquire) {
                             Err("扫描已开始，取消本次标定。")
                         } else {
-                            desk::measure(&pixels)
-                                .map(|q| Calibration {
-                                    preview,
-                                    photo: Some((size, q)),
-                                })
-                                .map_err(
-                                    |_| "高清照片中未识别完整 A4，保留旧校正。请在画面中央重试。",
-                                )
+                            match reference.still(&pixels) {
+                                Ok(None)
+                                    if self
+                                        .cam
+                                        .as_ref()
+                                        .is_some_and(|cam| cam.trigger().is_ok()) =>
+                                {
+                                    self.exposure = Some(Exposure::Calibrate(preview, reference));
+                                    self.desk_status("正在复核第二张高清照片，请保持 A4 静止…");
+                                    return;
+                                }
+                                Ok(None) => Err("第二次高清抓拍失败，保留旧校正。"),
+                                Ok(Some(q)) => {
+                                    self.drift.1 = Some(reference.drift_percent());
+                                    Ok(Calibration {
+                                        preview,
+                                        photo: Some((size, q)),
+                                    })
+                                }
+                                Err(msg) => Err(msg),
+                            }
                         };
                         self.finish_measurement(result);
                     }
@@ -982,7 +1001,7 @@ impl Capture {
 
     fn stop_measuring(&mut self) {
         self.shutter = None;
-        let calibrating = matches!(self.exposure.take(), Some(Exposure::Calibrate(_)));
+        let calibrating = matches!(self.exposure.take(), Some(Exposure::Calibrate(..)));
         if self.measuring.take().is_some() || calibrating {
             self.desk_status("已取消标定，保留之前的设置。");
         }
@@ -993,6 +1012,7 @@ impl Capture {
         self.exposure = None;
         self.measuring = None;
         self.desk_map = None;
+        self.compare_until = None;
         self.cancel_focus_probe();
         self.focus_managed = false;
         self.focus_restore = None;
@@ -1230,6 +1250,7 @@ impl Capture {
             };
             frame.frame.data = picture.data;
             if !matches!(result, Ok(None)) {
+                self.drift = (reference.drift_percent(), None);
                 self.measuring = None;
                 match result {
                     Ok(Some(preview)) if cam.still_size().is_some() => {
@@ -1237,7 +1258,8 @@ impl Capture {
                             crate::diagnostic!("高清标定触发失败 {e}");
                             self.finish_measurement(Err("高清抓拍失败，保留旧校正。请重试。"));
                         } else {
-                            self.exposure = Some(Exposure::Calibrate(preview));
+                            self.exposure =
+                                Some(Exposure::Calibrate(preview, desk::Reference::default()));
                             self.desk_status("正在独立校正高清照片，请勿移动 A4 纸…");
                         }
                     }
@@ -1278,6 +1300,9 @@ impl Capture {
         }
         if !scanning && let Some(map) = self.desk_map.as_mut() {
             let started = self.perf.start_timing();
+            if let Some(until) = self.compare_until.filter(|t| *t > now) {
+                frame.comparison = Some((until, frame.frame.clone()));
+            }
             map.apply(&mut frame.frame.data);
             frame.corrected = true;
             if let Some(t) = started {
@@ -1469,6 +1494,17 @@ impl Capture {
                     });
                 }
             }
+            DeviceCommand::CompareDesk(device) => {
+                if *streaming
+                    && self.desk_map.is_some()
+                    && self
+                        .cam
+                        .as_ref()
+                        .is_some_and(|c| Arc::ptr_eq(c.light_state(), &device))
+                {
+                    self.compare_until = Some(Instant::now() + Duration::from_secs(3));
+                }
+            }
             DeviceCommand::MeasureDesk(device) => {
                 if *streaming
                     && self.focus_free()
@@ -1480,7 +1516,10 @@ impl Capture {
                     })
                 {
                     self.measuring = Some(desk::Reference::default());
+                    self.compare_until = None;
                     self.desk_status("正在检测 A4 纸，请保持静止…");
+                } else {
+                    self.update_status("请等镜头和拍照稳定后再进行 A4 校正".into());
                 }
             }
             DeviceCommand::Video(path, pref) => {

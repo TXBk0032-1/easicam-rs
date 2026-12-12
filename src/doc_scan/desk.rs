@@ -12,26 +12,60 @@ pub fn key(path: &str, width: u32, height: u32) -> String {
 
 #[derive(Default)]
 pub struct Reference {
-    first: Option<Quad>,
-    count: u8,
+    size: Option<(u32, u32)>,
+    samples: Vec<Corners>,
+    drift: f32,
 }
-
-/// 连续三张新画面四角都稳定才接受。任何一次失败都保留先前校正。
 impl Reference {
     pub fn observe(&mut self, picture: &Pixels) -> Result<Option<Corners>, &'static str> {
-        let q = Quad(measure(picture)?);
-        let (w, h) = (picture.width, picture.height);
-        let first = self.first.get_or_insert(q);
-        let tolerance = (w.min(h) as f32 * 0.006).max(2.);
-        if q.0
-            .into_iter()
-            .zip(first.0)
-            .any(|((x, y), (u, v))| (x - u).hypot(y - v) > tolerance)
-        {
-            return Err("纸张或镜头移动，请放稳后重试");
+        self.add((picture.width, picture.height), measure(picture)?, 3)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn still(&mut self, picture: &Pixels) -> Result<Option<Corners>, &'static str> {
+        let corners =
+            measure(picture).map_err(|_| "高清照片中未识别完整 A4，请在画面中央重试。")?;
+        self.add((picture.width, picture.height), corners, 2)
+    }
+
+    /// 任意两帧的最大角点位移占短边的百分比。两路分别计算，不假设视场相同。
+    pub fn drift_percent(&self) -> f32 {
+        self.drift
+    }
+    fn add(
+        &mut self,
+        size: (u32, u32),
+        q: Corners,
+        required: usize,
+    ) -> Result<Option<Corners>, &'static str> {
+        if *self.size.get_or_insert(size) != size {
+            return Err("采集尺寸变化，请重新校正");
         }
-        self.count = self.count.saturating_add(1);
-        Ok((self.count == 3).then_some(q.0))
+        let short = size.0.min(size.1) as f32;
+        for prev in &self.samples {
+            for ((x, y), &(u, v)) in q.into_iter().zip(prev) {
+                let d = (x - u).hypot(y - v);
+                if d > (short * 0.006).max(2.) {
+                    return Err("纸张或镜头移动，请放稳后重试");
+                }
+                self.drift = self.drift.max(d * 100. / short);
+            }
+        }
+        self.samples.push(q);
+        if self.samples.len() < required {
+            return Ok(None);
+        }
+        let mut mean = [(0., 0.); 4];
+        for sample in &self.samples {
+            for (p, (x, y)) in mean.iter_mut().zip(sample) {
+                p.0 += x;
+                p.1 += y;
+            }
+        }
+        let n = self.samples.len() as f32;
+        let mean = mean.map(|(x, y)| (x / n, y / n));
+        geometry(size.0, size.1, mean).ok_or("纸张边界不稳定，请重新校正")?;
+        Ok(Some(mean))
     }
 }
 
@@ -328,6 +362,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn separate_still_samples_are_averaged_and_require_pairwise_stability() {
+        let sheet = Sheet::upright(120., 100., 400., 280.);
+        let p = synth::picture(640, 480, &sheet, 18);
+        let mut hd = Reference::default();
+        assert!(hd.still(&p).unwrap().is_none());
+        let q = measure(&p).unwrap();
+        let shifted = |d: f32| q.map(|(x, y)| (x + d, y));
+        let avg = hd.add((640, 480), shifted(2.), 2).unwrap().unwrap();
+        assert!((avg[0].0 - q[0].0 - 1.).abs() < 0.001);
+        assert!((hd.drift_percent() - 0.4167).abs() < 0.001);
+        let mut r = Reference::default();
+        r.add((640, 480), q, 3).unwrap();
+        r.add((640, 480), shifted(-2.), 3).unwrap();
+        assert!(r.add((640, 480), shifted(2.), 3).is_err());
+        assert!(r.add((1280, 960), q, 3).is_err());
+    }
     #[test]
     fn invalid_calibration_never_allocates_a_map() {
         for corners in [

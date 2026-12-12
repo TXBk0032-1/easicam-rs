@@ -66,6 +66,7 @@ pub(super) enum Action {
     Recall(u16),
     SaveCalibration,
     Desk(bool),
+    CompareDesk,
     InkPressure(u8),
     SteadyInk(bool),
     Enhance(Feature, bool),
@@ -110,6 +111,7 @@ enum Id {
     CalibrationStatus,
     Desk,
     DeskReset,
+    CompareDesk,
     DeskStatus,
     Theme,
     Pressure,
@@ -695,6 +697,13 @@ impl Window {
                 "恢复原画",
                 [x + 137, 619, 96, 31],
             ),
+            (
+                camera,
+                Button,
+                Some(Id::CompareDesk),
+                "对比 3 秒",
+                [x + 241, 619, 86, 31],
+            ),
             (camera, Label, Some(Id::DeskStatus), "", [x, 660, 0, 52]),
             (
                 camera,
@@ -1212,6 +1221,10 @@ impl Window {
             editable && focus.experimental && focus.calibration_available && !focus.failed,
         );
         self.enable(Id::Recall, editable && focus.calibration_available);
+        self.enable(
+            Id::CompareDesk,
+            self.camera_open && focus.desk_enabled && focus.desk_saved,
+        );
         self.enable(Id::Desk, self.camera_open && focus.desk_enabled);
         self.enable(
             Id::DeskReset,
@@ -1333,6 +1346,7 @@ impl Window {
             id if id == Id::PredictFocus as u16 => {
                 Action::PredictFocus(self.send(Id::PredictFocus, BM_GETCHECK, 0, 0) != 0)
             }
+            id if id == Id::CompareDesk as u16 => Action::CompareDesk,
             id if id == Id::ResetFit as u16 => Action::Distance(None),
             id if id == Id::Fit as u16 || id == Id::Recall as u16 => {
                 let Some(cm) = read_text(self.child(Id::Distance))

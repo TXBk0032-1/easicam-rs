@@ -112,6 +112,7 @@ pub struct Frame {
 pub struct LiveFrame {
     pub(crate) frame: Frame,
     pub(crate) corrected: bool,
+    pub(crate) comparison: Option<(Instant, Frame)>,
     recycler: Sender<Vec<u8>>,
     session: usize,
     device: Arc<crate::device_control::LightState>,
@@ -119,6 +120,14 @@ pub struct LiveFrame {
 }
 
 impl LiveFrame {
+    // 只替换渲染输入。冻结、扫描、照片和白板发送仍使用各自的正式帧。
+    fn displayed(&self) -> &Frame {
+        self.comparison
+            .as_ref()
+            .filter(|(end, _)| *end > Instant::now())
+            .map_or(&self.frame, |(_, frame)| frame)
+    }
+
     pub(crate) fn new(
         data: Vec<u8>,
         width: u32,
@@ -129,6 +138,7 @@ impl LiveFrame {
     ) -> Self {
         Self {
             corrected: false,
+            comparison: None,
             frame: Frame {
                 data,
                 width,
@@ -185,6 +195,7 @@ pub struct DeskSample {
     pub device: Arc<crate::device_control::LightState>,
     pub key: String,
     pub corners: Calibration,
+    pub drift: (f32, Option<f32>),
 }
 
 #[derive(Default)]
@@ -1484,6 +1495,18 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                                 ui.save_setting(hwnd, SettingChange::SoftwareFocus(enabled));
                                 ui.sync_settings_window();
                             }
+                            settings_window::Action::CompareDesk => {
+                                let active = ui.shared.link.lock().unwrap().clone();
+                                if let Some(c) = active
+                                    && !c.measuring
+                                    && ui.model.is_live
+                                    && !ui.frozen
+                                    && ui.scan.is_none()
+                                {
+                                    ui.control(DeviceCommand::CompareDesk(c.light));
+                                    ui.toast(hwnd, "显示校正前画面 3 秒，拍照仍使用校正结果");
+                                }
+                            }
                             settings_window::Action::Desk(reset) => {
                                 let active = ui.shared.link.lock().unwrap().clone();
                                 if let Some(active) = active
@@ -2429,6 +2452,11 @@ impl Ui {
                 .as_ref()
                 .is_some_and(|c| Arc::ptr_eq(&sample.device, &c.light))
         {
+            let (preview, photo) = sample.drift;
+            let hd = photo.map_or_else(String::new, |v| format!("，高清 {v:.2}%"));
+            let text = format!("校正角点最大偏移占短边比例  预览 {preview:.2}%{hd}");
+            crate::diagnostic!("{text}");
+            self.toast(HWND(self.handle.0 as *mut _), text);
             self.save_setting(
                 HWND(self.handle.0 as *mut _),
                 SettingChange::Desk(sample.key, Some(sample.corners)),
@@ -3905,7 +3933,7 @@ impl Ui {
             .scan
             .as_ref()
             .and_then(|s| s.shown.as_ref())
-            .or(self.current.as_deref());
+            .or_else(|| self.current.as_ref().map(|f| f.displayed()));
         let live = live.filter(|_| self.countdown.is_some() || shows_live(&self.session));
         let Renderer::D2d(r) = &mut self.renderer else {
             return;
