@@ -686,22 +686,42 @@ fn cut(stroke: &Stroke, ground: &Swept, tolerance: f32) -> Option<Vec<Stroke>> {
         }
         _ => {}
     }
-    let finish =
-        |pieces: &mut Vec<Stroke>, piece: &mut Vec<(Point, Option<f32>)>, start_distance| {
-            let piece = std::mem::take(piece);
-            let length: f32 = piece.windows(2).map(|w| distance(w[0].0, w[1].0)).sum();
-            if piece.len() >= 2 && length >= SHORTEST_PIECE {
-                pieces.push(Stroke {
-                    points: piece.iter().map(|(p, _)| *p).collect(),
-                    pressure: piece.iter().filter_map(|(_, p)| *p).collect(),
-                    color: stroke.color,
-                    width: stroke.width,
-                    start_distance,
-                    id: stroke_id(),
-                });
+    // 只保存待保留点的范围和两个插值端点。没有实际命中时不分配临时点集。
+    let finish = |pieces: &mut Vec<Stroke>,
+                  range: std::ops::Range<usize>,
+                  head: Option<(Point, Option<f32>)>,
+                  tail: Option<(Point, Option<f32>)>,
+                  start_distance| {
+        let count = range.len() + usize::from(head.is_some()) + usize::from(tail.is_some());
+        if count < 2 {
+            return;
+        }
+        let mut kept = Vec::with_capacity(count);
+        kept.extend(head.map(|p| p.0));
+        kept.extend_from_slice(&points[range.clone()]);
+        kept.extend(tail.map(|p| p.0));
+        let length: f32 = kept.windows(2).map(|w| distance(w[0], w[1])).sum();
+        if length >= SHORTEST_PIECE {
+            let mut values = Vec::new();
+            if !stroke.pressure.is_empty() {
+                values.reserve(count);
+                values.extend(head.and_then(|p| p.1));
+                values.extend(range.filter_map(pressure));
+                values.extend(tail.and_then(|p| p.1));
             }
-        };
-    let (mut pieces, mut piece) = (Vec::new(), Vec::new());
+            pieces.push(Stroke {
+                points: kept,
+                pressure: values,
+                color: stroke.color,
+                width: stroke.width,
+                start_distance,
+                id: stroke_id(),
+            });
+        }
+    };
+    let mut pieces = Vec::new();
+    let mut first = 0;
+    let mut head = None;
     let mut traveled = stroke.start_distance;
     let mut piece_start = traveled;
     let taper = ink_taper_width(stroke.width, tolerance);
@@ -711,7 +731,6 @@ fn cut(stroke: &Stroke, ground: &Swept, tolerance: f32) -> Option<Vec<Stroke>> {
             .any(|&p| distance(points[0], p) > tolerance);
     // 损坏的恢复文件可能含有极端坐标，片段的起笔距离仍需可序列化。
     let advance = |distance: f32, segment: f32| (distance + segment).min(f32::MAX);
-    let mut touched = false;
     for k in 0..points.len() - 1 {
         let (a, b, pa, pb) = (points[k], points[k + 1], pressure(k), pressure(k + 1));
         let at = |t: f32| {
@@ -757,31 +776,23 @@ fn cut(stroke: &Stroke, ground: &Swept, tolerance: f32) -> Option<Vec<Stroke>> {
             let t1 = if (1.0 - t1) * len < GRAZE { 1.0 } else { t1 };
             ((t1 - t0) * len >= GRAZE).then_some((t0, t1))
         });
-        if piece.is_empty() && hit.is_none_or(|(t0, _)| t0 > 0.0) {
-            piece_start = traveled;
-            piece.push((a, pa));
-        }
-        match hit {
-            None => piece.push((b, pb)),
-            Some((t0, t1)) => {
-                touched = true;
-                if t0 > 0.0 {
-                    piece.push(at(t0));
-                }
-                finish(&mut pieces, &mut piece, piece_start);
-                if t1 < 1.0 {
-                    piece_start = advance(traveled, len * t1);
-                    piece.push(at(t1));
-                    piece.push((b, pb));
-                }
-            }
+        if let Some((t0, t1)) = hit {
+            let tail = (t0 > 0.0).then(|| at(t0));
+            finish(&mut pieces, first..k + 1, head, tail, piece_start);
+            first = k + 1;
+            head = (t1 < 1.0).then(|| at(t1));
+            piece_start = if head.is_some() {
+                advance(traveled, len * t1)
+            } else {
+                next
+            };
         }
         traveled = next;
     }
-    if !touched {
+    if first == 0 {
         return None;
     }
-    finish(&mut pieces, &mut piece, piece_start);
+    finish(&mut pieces, first..points.len(), head, None, piece_start);
     Some(pieces)
 }
 fn distance(a: Point, b: Point) -> f32 {
