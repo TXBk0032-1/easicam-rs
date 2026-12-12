@@ -383,7 +383,13 @@ impl Store {
     pub fn save_settings(&self, settings: Settings) -> io::Result<()> {
         validate_settings(&settings)?;
         let _writer = self.writers.settings.lock().map_err(lock_error)?;
-        write_json_atomic(&self.root.join("settings.json"), &settings)?;
+        let mut stored = settings.clone();
+        if portable_root().as_deref() == Some(self.root.as_path())
+            && settings.photo_dir == self.root.join("photos")
+        {
+            stored.photo_dir = "photos".into();
+        }
+        write_json_atomic(&self.root.join("settings.json"), &stored)?;
         self.state.lock().map_err(lock_error)?.settings = settings;
         Ok(())
     }
@@ -915,7 +921,24 @@ fn user_pictures_dir() -> PathBuf {
         .join("Pictures")
 }
 
+/// 只有显式带标记的便携包使用独立数据目录。不可写时不迁移或改写安装版配置。
+pub(crate) fn portable_root() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let parent = exe.parent()?;
+    parent
+        .join("easicam.portable")
+        .is_file()
+        .then(|| parent.join("Data"))
+}
+
 fn config_dir() -> io::Result<PathBuf> {
+    if let Some(root) = portable_root() {
+        writable_config(&root)?;
+        return Ok(root);
+    }
     let mut candidates = Vec::new();
     if let Some(path) = std::env::var_os("APPDATA") {
         candidates.push(PathBuf::from(path).join("easicam"));
@@ -1172,13 +1195,20 @@ fn merge_legacy_photos(
 }
 
 fn startup_settings(root: &Path) -> io::Result<Settings> {
-    if let Some(settings) = read_state_json::<Settings>(&root.join("settings.json"))? {
+    startup_at(root, portable_root().as_deref() == Some(root))
+}
+
+fn startup_at(root: &Path, portable: bool) -> io::Result<Settings> {
+    if let Some(mut settings) = read_state_json::<Settings>(&root.join("settings.json"))? {
+        if portable && settings.photo_dir == Path::new("photos") {
+            settings.photo_dir = root.join("photos");
+        }
         return Ok(settings);
     }
     let mut settings = Settings::default();
     // A fixed D: drive is not necessarily writable by a normal user.
     // Only choose a default photo location after checking actual write access.
-    let candidates = if cfg!(test) {
+    let candidates = if cfg!(test) || portable {
         // Tests start from damaged settings too; they must not create
         // folders in the real photo locations.
         vec![root.join("photos")]
@@ -2293,6 +2323,26 @@ mod tests {
         assert_eq!(photos.len(), 2);
         assert!(photos.iter().any(|photo| photo.id == sent.id));
         assert!(sent.path.is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn portable_default_follows_executable_but_custom_path_is_preserved() {
+        let (_, root) = temp_store();
+        let folder = root.join("Data");
+        let mut s = startup_at(&folder, true).unwrap();
+        assert_eq!(s.photo_dir, folder.join("photos"));
+        s.photo_dir = "photos".into();
+        write_json_atomic(&folder.join("settings.json"), &s).unwrap();
+        let new = root.join("Moved");
+        fs::rename(&folder, &new).unwrap();
+        assert_eq!(
+            startup_at(&new, true).unwrap().photo_dir,
+            new.join("photos")
+        );
+        s.photo_dir = root.join("other");
+        write_json_atomic(&new.join("settings.json"), &s).unwrap();
+        assert_eq!(startup_at(&new, true).unwrap().photo_dir, s.photo_dir);
         fs::remove_dir_all(root).unwrap();
     }
 

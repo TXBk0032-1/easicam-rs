@@ -44,6 +44,9 @@ pub fn install_panic_hook() {
 }
 
 fn directory() -> Option<PathBuf> {
+    if let Some(root) = crate::storage::portable_root() {
+        return Some(root.join("logs"));
+    }
     if let Some(appdata) = std::env::var_os("APPDATA") {
         return Some(PathBuf::from(appdata).join("easicam").join("logs"));
     }
