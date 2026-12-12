@@ -825,6 +825,18 @@ impl Capture {
 
     fn pause_preview(&mut self) -> bool {
         self.cancel_focus_probe();
+        // 只恢复软件管理的焦点，不覆盖用户手动选择或已经交给硬件的自动模式。
+        if self.focus_managed && self.focus_restore.is_none() {
+            self.focus_restore = self
+                .shared
+                .link
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|active| active.focus)
+                .filter(|state| state.matches_manual(state.value))
+                .map(|state| state.value);
+        }
         self.clear_frames();
         if let Some(cam) = &self.cam
             && let Err(error) = cam.pause()
@@ -1143,7 +1155,34 @@ impl Capture {
     }
 
     fn advance_focus(&mut self, decision: Decision) {
+        if self.shared.logging_enabled() {
+            crate::diagnostic!("camera software_focus={decision:?}");
+        }
         match decision {
+            Decision::Auto => {
+                let search = self.focus_search.take().unwrap();
+                // 场景稳定后才触发，驱动不支持自动时保留当前位置。
+                let supported = self
+                    .cam
+                    .as_ref()
+                    .and_then(|cam| cam.read_focus().ok())
+                    .and_then(|state| state.range)
+                    .is_some_and(|range| range.auto);
+                if !supported {
+                    crate::diagnostic!("严重失焦，无法确认自动对焦支持，保留当前焦点");
+                    return;
+                }
+                let (mut state, failed) = self.write_focus(FocusCommand::Auto);
+                if failed {
+                    state = self
+                        .write_focus(FocusCommand::Manual(search.origin))
+                        .0
+                        .or(state);
+                } else {
+                    self.focus_managed = false;
+                }
+                self.report_software_focus(state, failed);
+            }
             Decision::Probe(value) => {
                 if self.write_focus(FocusCommand::Manual(value)).1 {
                     let origin = self.focus_search.take().unwrap().origin;
@@ -1154,7 +1193,9 @@ impl Capture {
             Decision::Finish(value) => {
                 let search = self.focus_search.take().unwrap();
                 let (mut state, failed) = self.write_focus(FocusCommand::Manual(value));
-                if failed && value != search.origin {
+                if !failed {
+                    self.focus_search = Some(search.monitor(value, Instant::now()));
+                } else if value != search.origin {
                     state = self
                         .write_focus(FocusCommand::Manual(search.origin))
                         .0
