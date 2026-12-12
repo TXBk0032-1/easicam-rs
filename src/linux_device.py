@@ -114,8 +114,10 @@ def choose_format(formats, resolution=None, prefer_high_frame_rate=True, dynamic
         explicit = min(available, key=lambda size: (size != (1280, 720),
                                                     size[0] * size[1], size[0]))
         prefer_high_frame_rate = True
+    target = 20 if prefer_high_frame_rate else 10
+
     def speed(item):
-        return min(item.rate, 20) if prefer_high_frame_rate else 0
+        return min(item.rate, target)
 
     if explicit in available:
         candidates = [item for item in formats if item.resolution == explicit]
@@ -126,11 +128,10 @@ def choose_format(formats, resolution=None, prefer_high_frame_rate=True, dynamic
             candidates = [item for item in live if item.resolution == size]
         else:
             priority = {size: i for i, size in enumerate(reversed(RESERVED_RESOLUTIONS))}
-            target = 20 if prefer_high_frame_rate else 10
-            size = max(formats, key=lambda item: (min(item.rate, target),
+            size = max(formats, key=lambda item: (speed(item),
                        priority.get(item.resolution, -1), item.area, item.width)).resolution
             candidates = [item for item in formats if item.resolution == size]
-    wanted = Fraction(1, 20 if prefer_high_frame_rate else 10)
+    wanted = Fraction(1, target)
     return max(candidates, key=lambda item: (speed(item), item.subtype == b"MJPG",
                                               -abs(1 / item.rate - wanted), item.rate))
 

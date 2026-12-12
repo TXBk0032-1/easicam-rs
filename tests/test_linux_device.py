@@ -29,6 +29,11 @@ class CaptureFormats(unittest.TestCase):
                 self.assertEqual(device.choose_format(modes, None, high), modes[1])
                 self.assertEqual(device.choose_format(modes, (4224, 3120), high), modes[0])
 
+    def test_low_rate_still_avoids_stuttering_mjpeg(self):
+        modes = [camera_format(3264, 2448, 5), camera_format(3264, 2448, 10, b"YUYV")]
+        for size in (None, (3264, 2448)):
+            self.assertEqual(device.choose_format(modes, size, False), modes[1])
+
     def test_preview_and_explicit_preferences(self):
         formats = [
             camera_format(2592, 1944, 20),

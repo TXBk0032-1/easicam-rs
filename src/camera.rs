@@ -292,13 +292,13 @@ pub fn choose_format_with_settings(
     resolution: Option<(u32, u32)>,
     prefer_high_frame_rate: bool,
 ) -> Option<usize> {
-    let speed = |f: &Format| {
-        if prefer_high_frame_rate {
-            f.millifps().min(u64::from(HIGH_FRAME_RATE) * 1000)
-        } else {
-            0
-        }
+    let rate = if prefer_high_frame_rate {
+        HIGH_FRAME_RATE
+    } else {
+        LOW_FRAME_RATE
     };
+    // 低帧率也应尽量达到 10 fps，不能让同尺寸的 5 fps MJPEG 抢在实时流前。
+    let speed = |f: &Format| f.millifps().min(u64::from(rate) * 1000);
     let at_size = |(w, h)| {
         formats
             .iter()
@@ -317,11 +317,6 @@ pub fn choose_format_with_settings(
                 .map(|f| (f.width, f.height))
         })
         .flatten();
-    let rate = if prefer_high_frame_rate {
-        HIGH_FRAME_RATE
-    } else {
-        LOW_FRAME_RATE
-    };
     let target = remembered.or(preview).or_else(|| {
         // 只有高清流时也要先保证流畅，不能让 5 fps 的抓拍尺寸压过 20 fps 的直播。
         formats
@@ -330,12 +325,7 @@ pub fn choose_format_with_settings(
             .max_by_key(|f| {
                 let size = (f.width, f.height);
                 let priority = RESERVED_RESOLUTIONS.iter().rev().position(|&s| s == size);
-                (
-                    f.millifps().min(u64::from(rate) * 1000),
-                    priority,
-                    f.area(),
-                    f.width,
-                )
+                (speed(f), priority, f.area(), f.width)
             })
             .map(|f| (f.width, f.height))
     })?;
@@ -454,6 +444,14 @@ mod tests {
                     Some(0)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn low_rate_still_avoids_stuttering_mjpeg_at_the_selected_size() {
+        let modes = [fmt(Mjpeg, 3264, 2448, 5), fmt(Yuy2, 3264, 2448, 10)];
+        for size in [None, Some((3264, 2448))] {
+            assert_eq!(choose_format_with_settings(&modes, size, false), Some(1));
         }
     }
 
@@ -721,6 +719,10 @@ mod tests {
         for id in [
             "1ff7&pid_0f16",
             "1ff7&pid_0520",
+            "1bcf&pid_0002",
+            "1ff7&pid_0509",
+            "1ff7&pid_0500",
+            "1ff7&pid_0f65",
             "1ff7&pid_0f510",
             "1ff7&pid_0508",
             "1bcf&pid_2650",
