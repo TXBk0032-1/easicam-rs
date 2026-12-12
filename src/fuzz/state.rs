@@ -88,7 +88,7 @@ fn random_events_keep_machine_and_platform_in_step() {
                 1 => rng.below(5) as u32,
                 _ => m.epoch,
             };
-            let event = match rng.below(11) {
+            let event = match rng.below(12) {
                 0 => Event::Show,
                 1 => Event::Hide,
                 2 => Event::Release,
@@ -98,6 +98,7 @@ fn random_events_keep_machine_and_platform_in_step() {
                 6 => Event::DeviceLost(epoch),
                 7 => Event::CameraSelected,
                 8 => Event::CameraAvailable,
+                9 => Event::StreamStable(epoch),
                 // The timer fires only while a retry is pending.
                 _ if p.retry => {
                     p.retry = false;
@@ -144,6 +145,7 @@ fn random_events_keep_machine_and_platform_in_step() {
                 Event::DeviceReady(e)
                 | Event::DeviceFailed(e)
                 | Event::FirstFrame(e)
+                | Event::StreamStable(e)
                 | Event::DeviceLost(e) => e != before.epoch,
                 _ => false,
             };

@@ -37,8 +37,7 @@ pub enum Device {
 pub struct Machine {
     pub device: Device,
     pub window: bool,
-    /// Consecutive failed attempts; reset only when a frame is shown, so a device that
-    /// activates but never delivers frames still backs off.
+    /// 连续失败次数。只有稳定出流或主动释放设备才清零。
     pub attempt: u32,
     /// Epoch of the most recent activation. Device events with another epoch are stale.
     pub epoch: u32,
@@ -61,6 +60,8 @@ pub enum Event {
     DeviceFailed(u32),
     /// First frame decoded and rendered.
     FirstFrame(u32),
+    /// 当前设备持续输出有效帧。
+    StreamStable(u32),
     /// Device unplugged, removed (DEVICE_REMOVED / TDR) or taken by another app.
     DeviceLost(u32),
     /// 开窗后手动选择了信号源，允许立即结束重试退避。
@@ -194,6 +195,8 @@ impl Machine {
 
             (Event::FirstFrame(e), Starting) if e == epoch => {
                 self.device = Streaming;
+            }
+            (Event::StreamStable(e), Streaming) if e == epoch => {
                 self.attempt = 0;
             }
 
@@ -445,6 +448,35 @@ mod tests {
     }
 
     #[test]
+    fn single_frames_do_not_reset_reconnect_backoff() {
+        let mut m = Machine::default();
+        m.handle(Event::Show);
+        for delay in [500, 1000, 2000, 4000, 8000, 8000] {
+            let e = m.epoch;
+            m.handle(Event::DeviceReady(e));
+            m.handle(Event::FirstFrame(e));
+            assert_eq!(
+                m.handle(Event::DeviceLost(e)).last(),
+                Some(&ScheduleRetry(ms(delay)))
+            );
+            m.handle(Event::RetryTimer);
+        }
+        let e = m.epoch;
+        run(
+            &mut m,
+            &[
+                Event::DeviceReady(e),
+                Event::FirstFrame(e),
+                Event::StreamStable(e),
+            ],
+        );
+        assert_eq!(
+            m.handle(Event::DeviceLost(e)).last(),
+            Some(&ScheduleRetry(ms(500)))
+        );
+    }
+
+    #[test]
     fn device_lost_while_streaming_recovers() {
         let mut m = Machine::default();
         run(
@@ -469,6 +501,10 @@ mod tests {
         );
         assert_eq!(fx, vec![ActivateDevice(2), StartStream]);
         assert_eq!(m.device, Streaming);
+        assert_eq!(m.attempt, 1);
+        m.handle(Event::StreamStable(1));
+        assert_eq!(m.attempt, 1);
+        m.handle(Event::StreamStable(2));
         assert_eq!(m.attempt, 0);
     }
 

@@ -409,6 +409,39 @@ impl PreviewDemand {
     }
 }
 
+/// 暂停、重开和断流后的第一帧都会重建观察窗口，避免把暂停时间算作稳定出流。
+struct StreamStability {
+    start: Instant,
+    last: Instant,
+}
+
+impl StreamStability {
+    fn new(now: Instant) -> Self {
+        Self {
+            start: now,
+            last: now,
+        }
+    }
+
+    fn observe(&mut self, now: Instant) -> bool {
+        if now.duration_since(self.last) > Duration::from_secs(1) {
+            self.start = now;
+        }
+        self.last = now;
+        now.duration_since(self.start) >= Duration::from_secs(5)
+    }
+}
+
+#[test]
+fn long_frame_gap_restarts_stability_window() {
+    let t = Instant::now();
+    let mut s = StreamStability::new(t);
+    for second in [1, 2, 3, 4, 6, 7, 8, 9, 10] {
+        assert!(!s.observe(t + Duration::from_secs(second)));
+    }
+    assert!(s.observe(t + Duration::from_secs(11)));
+}
+
 impl Capture {
     fn send(&self, event: Event) {
         let _ = self.inbox.send(Msg::Event(event));
@@ -426,6 +459,7 @@ impl Capture {
         let mut preview = PreviewDemand::default();
         let mut streaming = false;
         let mut awaiting_first = false;
+        let mut stability = None;
         loop {
             // 空闲时等待命令，出流时在读帧的间隙处理命令。
             let cmd = if streaming {
@@ -569,6 +603,13 @@ impl Capture {
                     Read::Frame => {
                         if std::mem::take(&mut awaiting_first) {
                             self.send(Event::FirstFrame(self.epoch));
+                            stability = Some(StreamStability::new(Instant::now()));
+                        } else if stability
+                            .as_mut()
+                            .is_some_and(|s| s.observe(Instant::now()))
+                        {
+                            stability = None;
+                            self.send(Event::StreamStable(self.epoch));
                         }
                     }
                     Read::Nothing => {}
