@@ -1,7 +1,7 @@
 //! 固定机位的桌面梯形校正。A4 只用来标定桌面，随后不再跟踪纸张，也不裁掉桌面。
 //! 只保存原始四角，加载时按实际输入尺寸重新校验、构造逆向采样表。
 
-use super::{Pixels, Quad, detect, warp::Homography};
+use super::{Pixels, Quad, detect::detect_reference, warp::Homography};
 
 pub type Corners = [(f32, f32); 4];
 
@@ -37,7 +37,7 @@ impl Reference {
 
 /// 预览连续稳定后，静态引脚的原图还要独立检测，不能按分辨率缩放预览四角。
 pub fn measure(picture: &Pixels) -> Result<Corners, &'static str> {
-    let q = detect(picture).ok_or("未找到纸张四边，请将整张 A4 平放在深色桌面上")?;
+    let q = detect_reference(picture).ok_or("未找到纸张四边，请将整张 A4 平放在深色桌面上")?;
     geometry(picture.width, picture.height, q.0)
         .ok_or("请将 A4 横放或竖放，四边留空，纸张占画面至少 15%")?;
     Ok(q.0)
@@ -298,6 +298,27 @@ mod tests {
             assert!((a.1 - b.1).abs() < 0.01 && (c.0 - b.0).abs() < 0.01);
             assert!((a.0 - d.0).abs() < 0.01 && (c.1 - d.1).abs() < 0.01);
             assert!(((b.0 - a.0) / (d.1 - a.1) - 297. / 210.).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn sloping_still_images_keep_their_own_corners() {
+        // 同一张横放的 A4，两条侧边夹角约 24 度。缩小到两款静态引脚的四分之一。
+        for w in [1056, 1052] {
+            let cx = w as f32 / 2.;
+            let mut paper = Sheet::upright(0., 0., 700., 495.);
+            paper.corners = [
+                (cx - 297.5, 142.),
+                (cx + 297.5, 142.),
+                (cx + 402.5, 637.),
+                (cx - 402.5, 637.),
+            ];
+            let image = synth::picture(w, 780, &paper, 42);
+            let q = measure(&image).unwrap();
+            for ((x, y), (u, v)) in q.into_iter().zip(paper.corners) {
+                assert!((x - u).hypot(y - v) < 4.);
+            }
+            assert!(measure(&synth::desk(w, 780, 51)).is_err());
         }
     }
 

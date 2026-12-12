@@ -46,6 +46,16 @@ const LARGE_CANDIDATE_AREA: f32 = 0.55;
 /// The corners of the sheet in `picture`, clockwise from the top-left, in
 /// picture pixels; none when no sheet is in sight as a whole.
 pub fn detect(picture: &Pixels) -> Option<Quad> {
+    detect_with_angle(picture, PARALLEL)
+}
+
+/// 固定机位需要校正的正是透视较强的画面。保留原有候选优先级，
+/// 只在常规检测找不到四边形时允许对边夹角达到 30 度。
+pub(super) fn detect_reference(picture: &Pixels) -> Option<Quad> {
+    detect_with_angle(picture, 30.0_f32.to_radians())
+}
+
+fn detect_with_angle(picture: &Pixels, limit: f32) -> Option<Quad> {
     let (w, h) = (picture.width as usize, picture.height as usize);
     if w < 16 || h < 16 {
         return None;
@@ -59,7 +69,7 @@ pub fn detect(picture: &Pixels) -> Option<Quad> {
     let (_, quad) = {
         let edges = Edges::find(&small, 25.0);
         let lines = hough(&edges);
-        let normal = assemble(&lines, &edges);
+        let normal = assemble(&lines, &edges, PARALLEL);
         if normal.is_none()
             || normal
                 .as_ref()
@@ -67,10 +77,11 @@ pub fn detect(picture: &Pixels) -> Option<Quad> {
         {
             let edges = Edges::find(&small, MIN_EDGE_HIGH);
             let lines = hough(&edges);
-            match (normal, assemble(&lines, &edges)) {
+            match (normal, assemble(&lines, &edges, PARALLEL)) {
                 (Some(normal), Some(low)) if normal.0 >= low.0 => normal,
                 (_, Some(low)) => low,
                 (Some(normal), None) => normal,
+                (None, None) if limit > PARALLEL => assemble(&lines, &edges, limit)?,
                 (None, None) => return None,
             }
         } else {
@@ -402,14 +413,14 @@ fn hough(e: &Edges) -> Vec<Line> {
 }
 
 /// The best sheet four of `lines` make.
-fn assemble(lines: &[Line], e: &Edges) -> Option<(f32, Quad)> {
+fn assemble(lines: &[Line], e: &Edges, parallel: f32) -> Option<(f32, Quad)> {
     let (w, h) = (e.w as f32, e.h as f32);
     let centre = (w * 0.5, h * 0.5);
     let mut pairs = Vec::new();
     for i in 0..lines.len() {
         for j in i + 1..lines.len() {
             let (a, b) = (&lines[i], &lines[j]);
-            if a.angle_to(b) > PARALLEL {
+            if a.angle_to(b) > parallel {
                 continue;
             }
             let mut db = b.distance(centre);
