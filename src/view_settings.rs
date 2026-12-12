@@ -382,7 +382,7 @@ pub(super) fn sync(model: &Model, data_path: &str, focus: FocusDisplay, detailed
                     model.prefer_high_frame_rate,
                 ),
             ],
-            window.camera_open,
+            window.camera_open && model.presenter.is_some_and(|p| p.rate_setting),
             "未检测到设备",
         );
         window.combo(

@@ -668,10 +668,13 @@ impl Capture {
             self.update_status(if any_camera {
                 "未找到希沃展台，可在侧栏“展台”页选择摄像头".into()
             } else {
-                "未连接 SC06 展台，请检查 USB 连接".into()
+                "未连接展台，请检查 USB 连接".into()
             });
             return false;
         };
+        if !crate::camera::presenter(&dev.link).is_some_and(|p| p.text.is_some()) {
+            self.picture_mode = None;
+        }
         let light = Arc::new(crate::device_control::LightState::default());
         let saved_focus = self.saved_focus(&dev.link);
         let opened = if is_dynamic(self.picture_mode) {
@@ -733,7 +736,7 @@ impl Capture {
             focus_error: saved_focus.is_some() && !self.focus_managed,
         });
         if let Some(keys) = &self.keys
-            && dev.model.is_some()
+            && cam.presenter.is_some_and(|p| p.hid_pid.is_some())
         {
             keys.select(Some((&dev.link, light)));
         }
@@ -773,7 +776,10 @@ impl Capture {
                     .or_insert(next);
                 SignalSource {
                     id,
-                    name: d.name.clone(),
+                    name: d
+                        .model
+                        .filter(|m| !d.name.contains(m))
+                        .map_or_else(|| d.name.clone(), |m| format!("{m} · {}", d.name)),
                     link: d.link.clone(),
                 }
             })
@@ -1227,7 +1233,14 @@ impl Capture {
             PictureMode::Image => "图像模式",
             PictureMode::Dynamic => "动态模式",
         };
-        if self.apply_control(|cam| cam.set_picture_mode(mode), name) && is_dynamic(Some(mode)) {
+        if self.apply_control(|cam| cam.set_picture_mode(mode), name)
+            && is_dynamic(Some(mode))
+            && self
+                .cam
+                .as_ref()
+                .and_then(|cam| cam.presenter)
+                .is_some_and(|p| p.lamp != crate::camera::Lamp::None)
+        {
             self.light(LightAction::EnsureOn);
         }
     }
@@ -1282,6 +1295,22 @@ impl Capture {
     }
 
     fn light(&self, action: LightAction) {
+        match self
+            .cam
+            .as_ref()
+            .and_then(|cam| cam.presenter)
+            .map(|p| p.lamp)
+        {
+            Some(crate::camera::Lamp::VideoProperty) => {
+                self.apply_control(
+                    |cam| cam.video_lamp(action == LightAction::EnsureOn),
+                    "展台灯",
+                );
+                return;
+            }
+            Some(crate::camera::Lamp::Switch | crate::camera::Lamp::ThreeLevel) => {}
+            _ => return,
+        }
         if !self
             .cam
             .as_ref()

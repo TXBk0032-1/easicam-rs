@@ -1,5 +1,4 @@
-//! SC06 controls: DirectShow interfaces on the Media Foundation source, plus the
-//! lamp commands sent through the camera's vendor HID collection.
+//! 展台的视频属性和补光灯控制。
 
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -276,12 +275,26 @@ unsafe fn powerline_50hz(source: &IMFMediaSource) -> Result<()> {
     }
 }
 
-pub fn picture_mode(source: &IMFMediaSource, pid: u16, mode: PictureMode) -> Result<()> {
+/// 4419 Sc05CameraController 使用视频属性 8 控灯，仅由 SC05 的视频实例调用。
+pub(crate) fn sc05_lamp(source: &IMFMediaSource, ensure_on: bool) -> Result<bool> {
+    use windows::Win32::Media::DirectShow::VideoProcAmp_BacklightCompensation;
+    let amp: IAMVideoProcAmp = source.cast()?;
+    let (mut value, mut flags) = (0, 0);
+    let id = VideoProcAmp_BacklightCompensation.0;
+    unsafe {
+        amp.Get(id, &mut value, &mut flags)?;
+        let on = ensure_on || value == 0;
+        amp.Set(id, i32::from(on), VideoProcAmp_Flags_Manual.0)?;
+        Ok(on)
+    }
+}
+
+pub fn picture_mode(source: &IMFMediaSource, preset: (i32, i32), mode: PictureMode) -> Result<()> {
     unsafe {
         let amp: IAMVideoProcAmp = source.cast()?;
         match mode {
             PictureMode::Text => {
-                let (brightness, contrast) = if pid == 0x0F8D { (90, 80) } else { (20, 76) };
+                let (brightness, contrast) = preset;
                 amp.Set(
                     VideoProcAmp_Brightness.0,
                     brightness,
@@ -332,7 +345,7 @@ pub const HEARTBEAT_RESPONSE: [u8; 5] = [0xAA, 0xBB, 0xCC, 0x04, 0x00];
 
 /// 4419 未指定灯光档位时使用的亮度。
 pub(crate) const DEFAULT_LIGHT_LEVEL: u8 = 50;
-const THREE_LEVEL_LIGHT_PID: u16 = 0x0F8D;
+
 const LIGHT_ON: u16 = 1 << 8;
 
 /// CommonCommandSet 的开灯报文附带亮度字节，关灯报文使用零。
@@ -377,7 +390,10 @@ impl LightState {
     pub fn next_level(&self, pid: u16) -> u8 {
         let state = self.state.load(Ordering::Acquire);
         let on = state & LIGHT_ON != 0;
-        if pid == THREE_LEVEL_LIGHT_PID {
+        if crate::camera::PRESENTERS
+            .iter()
+            .any(|p| p.hid_pid == Some(pid) && p.lamp == crate::camera::Lamp::ThreeLevel)
+        {
             match (on, state as u8) {
                 (false, _) | (true, 0) => 25,
                 (true, 25) => 50,
@@ -409,9 +425,7 @@ pub(crate) fn output_report(command: &[u8], report_len: usize) -> Option<Vec<u8>
 }
 
 pub(crate) fn matching_hid_path(video_link: &str, pid: u16) -> Result<String> {
-    let (video_vid, video_pid) = crate::camera::usb_ids(video_link)
-        .ok_or_else(|| failure("Camera path has no USB VID/PID"))?;
-    if video_vid != crate::camera::SEEWO_VID || video_pid != pid {
+    if crate::camera::presenter(video_link).and_then(|p| p.hid_pid) != Some(pid) {
         return Err(failure(
             "Camera PID does not match its Media Foundation path",
         ));
@@ -420,17 +434,73 @@ pub(crate) fn matching_hid_path(video_link: &str, pid: u16) -> Result<String> {
         .ok_or_else(|| failure("Could not resolve camera device instance"))?;
     let hid_guid = unsafe { HidD_GetHidGuid() };
     let candidates = interface_chains(&hid_guid)?;
-    let Some(path) = select_hid_path(&candidates, &video_chain, pid) else {
+    let path = if pid == 0x0f16 {
+        let videos = interface_chains(&KSCATEGORY_VIDEO_CAMERA)?;
+        sc03_hid_path(&videos, &candidates, &video_chain)
+    } else {
+        select_hid_path(&candidates, &video_chain, pid)
+    };
+    let Some(path) = path else {
         crate::diagnostic!(
-            "SC06 HID not found: video={video_link}, video_chain={video_chain:?}, HID interfaces={candidates:?}"
+            "presenter HID not found: video={video_link}, video_chain={video_chain:?}, HID interfaces={candidates:?}"
         );
         return Err(failure(
-            "No matching SC06 HID collection belongs to this camera",
+            "No matching presenter HID collection belongs to this camera",
         ));
     };
 
-    crate::diagnostic!("SC06 HID selected: video={video_link}, HID={path}");
+    crate::diagnostic!("presenter HID selected: video={video_link}, HID={path}");
     Ok(path.to_owned())
+}
+
+/// SC03 视频和按键各占一个 USB 设备。只接受同一个非根集线器下唯一的一对，
+/// 不能仅按 VID/PID 选第一台，更不能把根集线器当作展台自身。
+fn sc03_hid_path<'a>(
+    videos: &[(String, Vec<String>)],
+    hids: &'a [(String, Vec<String>)],
+    video: &[String],
+) -> Option<&'a str> {
+    fn physical(chain: &[String], ids: (u16, u16)) -> Option<(&str, &str)> {
+        let index = chain
+            .iter()
+            .rposition(|node| crate::camera::usb_ids(node) == Some(ids))?;
+        let hub = chain.get(index + 1)?;
+        if !hub.to_ascii_uppercase().starts_with(r"USB\VID_") {
+            return None;
+        }
+        Some((&chain[index], hub))
+    }
+    let video_ids = (0x15aa, 0x1555);
+    let hid_ids = (crate::camera::SEEWO_VID, 0x0f16);
+    let (camera, hub) = physical(video, video_ids)?;
+    if videos.iter().any(|(_, chain)| {
+        physical(chain, video_ids).is_some_and(|(id, parent)| {
+            parent.eq_ignore_ascii_case(hub) && !id.eq_ignore_ascii_case(camera)
+        })
+    }) {
+        return None;
+    }
+    let mut matched = None;
+    let mut best = None;
+    for (path, chain) in hids {
+        if crate::camera::usb_ids(path) != Some(hid_ids) {
+            continue;
+        }
+        let Some((device, parent)) = physical(chain, hid_ids) else {
+            continue;
+        };
+        if !parent.eq_ignore_ascii_case(hub) {
+            continue;
+        }
+        if matched.is_some_and(|id: &str| !id.eq_ignore_ascii_case(device)) {
+            return None;
+        }
+        matched = Some(device);
+        if best.is_none() || path.to_ascii_lowercase().contains("&col01") {
+            best = Some(path.as_str());
+        }
+    }
+    best
 }
 
 fn select_hid_path<'a>(
@@ -588,6 +658,32 @@ mod tests {
             format!(r"\\?\hid#vid_1ff7&pid_0f51{collection}#{instance}"),
             chain(instance),
         )
+    }
+
+    #[test]
+    fn sc03_needs_one_pair_on_the_same_non_root_hub() {
+        let video: Vec<String> = vec![
+            r"USB\VID_15AA&PID_1555\A".into(),
+            r"USB\VID_0001&PID_1234\hub".into(),
+        ];
+        let candidate = |id: &str| {
+            (
+                format!(r"HID\VID_1FF7&PID_0F16\{id}"),
+                vec![format!(r"USB\VID_1FF7&PID_0F16\{id}"), video[1].clone()],
+            )
+        };
+        let mut hids = vec![candidate("1")];
+        assert_eq!(sc03_hid_path(&[], &hids, &video), Some(hids[0].0.as_str()));
+        hids.push(candidate("2"));
+        assert_eq!(sc03_hid_path(&[], &hids, &video), None);
+        let mut other = video.clone();
+        other[0].push('B');
+        assert_eq!(
+            sc03_hid_path(&[(String::new(), other)], &hids[..1], &video),
+            None
+        );
+        hids[0].1[1].push('C');
+        assert_eq!(sc03_hid_path(&[], &hids[..1], &video), None);
     }
 
     #[test]

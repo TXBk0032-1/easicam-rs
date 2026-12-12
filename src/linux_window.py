@@ -58,7 +58,7 @@ class Presenter:
         self.canvas = Canvas(self.area, lambda: self.last)
         self.media = Media(self.window, self.directory, self.sources, self.feedback, executable,
                            store=store)
-        self.controls = DeviceControls(self.window, self.feedback, self.hardware_action)
+        self.controls = DeviceControls(self.window, self.feedback, self.hardware_action, supported)
         self.scanner = ScanController(executable, self.directory, self.scan_frame, self.feedback,
                                       self.scan_changed, self.register, orientation=self.orientation)
         self.canvas.on_overlay = self.scanner.draw_outline
@@ -134,7 +134,7 @@ class Presenter:
             parent, observed_id = usb_device(Path("/sys/class/video4linux") / name)
             if parent and observed_id == usb_id:
                 key = "{}@{}".format(usb_id, parent.name)
-                result.setdefault(key, ("/dev/" + name, "{} · {}".format(usb_id, name)))
+                result.setdefault(key, ("/dev/" + name, "{} · {}".format(self.supported[usb_id]["name"], name)))
         return result
 
     def stop_stream(self, detach=True):
@@ -166,7 +166,8 @@ class Presenter:
             self.feedback("未发现选定的 USB 展台；连接后会自动重试。")
             return
         self.device = device
-        self.controls.attach(device)
+        self.controls.attach(device, key)
+        self.scanner.mode_button.set_sensitive(demo or bool(self.controls.profile.get("scan")))
         if device and not self.controls.target:
             self.stop_stream()
             self.feedback("无法访问选定展台，请检查设备权限或重新连接。")
@@ -358,6 +359,7 @@ class Presenter:
         action = {"capture": self.capture, "rotate": self.rotate_left,
                   "zoom_in": lambda: self.canvas.zoom(1.2),
                   "zoom_out": lambda: self.canvas.zoom(1/1.2),
+                  "cover_open": self.present, "cover_closed": self.window.iconify,
                   "minimize": self.minimize_restore, "format_changed": self.restart}.get(name)
         if action and not self.closed:
             action()

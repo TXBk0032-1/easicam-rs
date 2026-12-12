@@ -166,7 +166,7 @@ impl Model {
             },
         ];
         // CameraToCameraModeVisibilityConverter: only presenters have the modes.
-        if self.camera_is_seewo {
+        if self.presenter.is_some_and(|p| p.text.is_some()) {
             rows.push(Row {
                 label: "情景模式",
                 enabled: live,

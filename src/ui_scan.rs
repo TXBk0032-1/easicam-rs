@@ -425,7 +425,7 @@ mod tests {
     fn model() -> Model {
         let mut m = Model::new(Metrics::BASE);
         m.resize(1280.0, 760.0);
-        m.camera_is_seewo = true;
+        m.presenter = crate::camera::presenter("vid_1ff7&pid_0f51");
         m
     }
 
@@ -462,7 +462,7 @@ mod tests {
         let ids = shown(&m);
         let at = ids.iter().position(|&i| i == "scan").expect("shown");
         assert_eq!(&ids[at - 1..=at + 1], ["countdown", "scan", "light"]);
-        m.camera_is_seewo = false;
+        m.presenter = None;
         assert!(!shown(&m).contains(&"scan"));
     }
 

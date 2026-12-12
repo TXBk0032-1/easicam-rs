@@ -61,11 +61,8 @@ fn main() -> std::process::ExitCode {
     } else {
         std::path::PathBuf::from("/usr/lib/easicam")
     };
-    let ids = easicam::camera::PRESENTER_PIDS
-        .iter()
-        .map(|(pid, _)| format!("{:04x}:{pid:04x}", easicam::camera::SEEWO_VID))
-        .collect::<Vec<_>>()
-        .join(",");
+    // GTK 端与 Windows 共用完整能力表，避免第二套设备编号逐渐偏离。
+    let ids = serde_json::to_string(easicam::camera::PRESENTERS).expect("展台表可序列化");
     let error = Command::new("/usr/bin/python3")
         .arg("-I")
         .arg(modules.join("linux_preview.py"))

@@ -102,7 +102,8 @@ fn random_input_never_breaks_the_model() {
                     m.fullscreen = rng.chance(0.3);
                     m.add_enabled = rng.chance(0.5);
                     m.can_add_live = rng.chance(0.5);
-                    m.camera_is_seewo = rng.chance(0.5);
+                    m.presenter =
+                        crate::camera::presenter("vid_1ff7&pid_0f51").filter(|_| rng.chance(0.5));
                     m.frozen = rng.chance(0.2);
                     m.no_camera_hint = rng.chance(0.2);
                     log.push("flags".into());

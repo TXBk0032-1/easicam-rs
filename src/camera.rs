@@ -6,10 +6,132 @@
 /// Seewo USB vendor id (8183).
 pub const SEEWO_VID: u16 = 0x1FF7;
 
-/// Product ids of supported presenters. Only these are ever opened: the board's own
-/// camera (for example `Smart_Camera`, PID 0x0520) faces the students and must never be
-/// used as a fallback.
-pub const PRESENTER_PIDS: &[(u16, &str)] = &[(0x0F51, "SC06"), (0x0F8D, "SC06 (cost-reduced)")];
+/// 灯的控制通道与视频接口相互独立。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum Lamp {
+    None,
+    Switch,
+    ThreeLevel,
+    VideoProperty,
+}
+
+/// 4419 悬挂式展台表。只匹配明确的 VID/PID，不按品牌、名称或单个 PID 猜测。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Presenter {
+    pub video: (u16, u16),
+    pub name: &'static str,
+    /// 统一 HID 协议使用 1FF7，SC03 的视频和 HID 是两个不同的 USB 功能。
+    pub hid_pid: Option<u16>,
+    pub lamp: Lamp,
+    pub text: Option<(i32, i32)>,
+    pub scan: bool,
+    pub rate_setting: bool,
+    /// 原版硬件触发候选，仍需采集驱动提供独立抓拍流。
+    pub still_trigger: bool,
+    pub trapezoid: bool,
+    pub lens_cover: bool,
+}
+
+impl Presenter {
+    const fn video(vid: u16, pid: u16, name: &'static str) -> Self {
+        Self {
+            video: (vid, pid),
+            name,
+            hid_pid: None,
+            lamp: Lamp::None,
+            text: None,
+            scan: false,
+            rate_setting: false,
+            still_trigger: false,
+            trapezoid: false,
+            lens_cover: false,
+        }
+    }
+    const fn common(pid: u16, name: &'static str) -> Self {
+        Self {
+            hid_pid: Some(pid),
+            ..Self::video(SEEWO_VID, pid, name)
+        }
+    }
+    const fn book(pid: u16, name: &'static str) -> Self {
+        Self {
+            scan: true,
+            rate_setting: true,
+            lamp: Lamp::Switch,
+            text: Some((20, 76)),
+            ..Self::common(pid, name)
+        }
+    }
+    const fn sc07(pid: u16, name: &'static str, trapezoid: bool) -> Self {
+        Self {
+            scan: true,
+            still_trigger: true,
+            trapezoid,
+            lamp: if trapezoid { Lamp::None } else { Lamp::Switch },
+            ..Self::common(pid, name)
+        }
+    }
+    const fn sc13(pid: u16) -> Self {
+        Self {
+            scan: true,
+            trapezoid: true,
+            lens_cover: true,
+            lamp: Lamp::ThreeLevel,
+            ..Self::common(pid, "SC13")
+        }
+    }
+}
+
+pub const PRESENTERS: &[Presenter] = &[
+    Presenter {
+        text: Some((128, 130)),
+        ..Presenter::video(0x1BCF, 0x1001, "SC01")
+    },
+    Presenter {
+        text: Some((129, 160)),
+        ..Presenter::video(0x1BCF, 0x8003, "SC02")
+    },
+    Presenter {
+        text: Some((20, 76)),
+        scan: true,
+        lamp: Lamp::Switch,
+        hid_pid: Some(0x0F16),
+        ..Presenter::video(0x15AA, 0x1555, "SC03")
+    },
+    Presenter::book(0x0F05, "SC03C"),
+    Presenter {
+        text: Some((-8, 62)),
+        scan: true,
+        lamp: Lamp::VideoProperty,
+        ..Presenter::video(0x1BCF, 0x2289, "SC05")
+    },
+    Presenter::book(0x0F51, "SC06"),
+    Presenter {
+        text: Some((90, 80)),
+        lamp: Lamp::ThreeLevel,
+        ..Presenter::book(0x0F8D, "SC06 (cost-reduced)")
+    },
+    Presenter::sc07(0x0F18, "SC07", false),
+    Presenter::sc07(0x0F6E, "SC07", false),
+    Presenter::sc07(0x0F56, "SC07E", true),
+    Presenter::sc07(0x0F59, "SC07F", true),
+    Presenter::sc07(0x0F63, "SC07F", true),
+    Presenter {
+        still_trigger: true,
+        ..Presenter::common(0x0F4E, "SC08 USB")
+    },
+    Presenter {
+        still_trigger: true,
+        ..Presenter::common(0x0F64, "SC08 USB")
+    },
+    Presenter::sc13(0x0F6F),
+    Presenter::sc13(0x0F81),
+];
+
+pub fn presenter(link: &str) -> Option<&'static Presenter> {
+    let ids = usb_ids(link)?;
+    PRESENTERS.iter().find(|p| p.video == ids)
+}
 
 /// Parse `vid_XXXX` and the following `pid_YYYY` from a device symbolic link or
 /// hardware id, case-insensitively.
@@ -25,7 +147,9 @@ pub fn usb_ids(s: &str) -> Option<(u16, u16)> {
 /// The four hex digits at `at`. `from_str_radix` alone would also take a sign.
 fn hex4(s: &str, at: usize) -> Option<u16> {
     let digits = s.get(at..at + 4)?;
-    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if s.as_bytes().get(at + 4).is_some_and(u8::is_ascii_hexdigit)
+        || !digits.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return None;
     }
     u16::from_str_radix(digits, 16).ok()
@@ -33,20 +157,12 @@ fn hex4(s: &str, at: usize) -> Option<u16> {
 
 /// Model name if `link` belongs to a supported presenter.
 pub fn presenter_model(link: &str) -> Option<&'static str> {
-    let (vid, pid) = usb_ids(link)?;
-    if vid != SEEWO_VID {
-        return None;
-    }
-    PRESENTER_PIDS
-        .iter()
-        .find(|(p, _)| *p == pid)
-        .map(|(_, name)| *name)
+    presenter(link).map(|p| p.name)
 }
 
-/// Whether the 高帧率 preference picks the rate for `link`. 4419 offers that setting
-/// only on the SC06; any other camera is asked for 20 fps whatever it says.
+/// 原版 BoardView.GetFrameRate 只在 SC03C 和 SC06 上请求低帧率。
 pub fn high_frame_rate_for(link: &str, prefer_high_frame_rate: bool) -> bool {
-    prefer_high_frame_rate || presenter_model(link).is_none()
+    prefer_high_frame_rate || !presenter(link).is_some_and(|p| p.rate_setting)
 }
 
 /// Whether two device interface paths name the same interface. Media Foundation and
@@ -481,9 +597,36 @@ mod tests {
         assert_eq!(choose_format_with_settings(&f, None, false), Some(1));
     }
 
-    /// 4419 offers 高／低帧率 only on the SC06; any other camera is asked for 20 fps
-    /// whatever the setting says (`frameRate ?? 20`), so a 低帧率 left over from the
-    /// SC06 must not pull it to 10 fps.
+    #[test]
+    fn original_hanging_camera_table_is_exact() {
+        use std::collections::HashSet;
+        let mut seen = HashSet::new();
+        for model in PRESENTERS {
+            let (v, p) = model.video;
+            assert!(seen.insert((v, p)));
+            let link = format!("USB#VID_{v:04X}&PID_{p:04x}&mi_00");
+            assert_eq!(presenter(&link), Some(model));
+            assert_eq!(high_frame_rate_for(&link, false), !model.rate_setting);
+        }
+        assert_eq!(seen.len(), 16);
+        assert_eq!(PRESENTERS.iter().filter(|p| p.trapezoid).count(), 5);
+        assert_eq!(presenter("vid_15aa&pid_1555").unwrap().hid_pid, Some(0xf16));
+        assert_eq!(
+            presenter("vid_1bcf&pid_2289").unwrap().lamp,
+            Lamp::VideoProperty
+        );
+        for id in [
+            "1ff7&pid_0f16",
+            "1ff7&pid_0520",
+            "1ff7&pid_0f510",
+            "1ff7&pid_0508",
+            "1bcf&pid_2650",
+            "1ff7&pid_051a",
+        ] {
+            assert!(presenter(&format!("vid_{id}")).is_none());
+        }
+    }
+
     #[test]
     fn only_the_presenter_takes_the_frame_rate_setting() {
         let sc06 = r"\\?\usb#vid_1ff7&pid_0f51&mi_00#7&3242af3c&0&0000#{x}\global";

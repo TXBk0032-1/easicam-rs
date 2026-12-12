@@ -1,4 +1,4 @@
-"""通过 Linux V4L2 和 hidraw 控制 SC06 展台。"""
+"""通过 Linux V4L2 和 hidraw 控制希沃展台。"""
 
 from collections import namedtuple
 import errno
@@ -15,7 +15,7 @@ from threading import Condition, Thread
 from time import monotonic
 
 
-SC06_IDS = frozenset(("1ff7:0f51", "1ff7:0f8d"))
+BACKLIGHT = 0x0098091C
 VIDEO_CLASS = Path("/sys/class/video4linux")
 HIDRAW_CLASS = Path("/sys/class/hidraw")
 MAX_PREVIEW_AREA = 1920 * 1080
@@ -216,9 +216,9 @@ class VideoControls:
                 failed.append(name)
         return failed
 
-    def picture(self, mode, usb_id):
+    def picture(self, mode, preset):
         if mode == "text":
-            brightness, contrast = (90, 80) if usb_id == "1ff7:0f8d" else (20, 76)
+            brightness, contrast = preset
             for control, value in ((BRIGHTNESS, brightness), (CONTRAST, contrast)):
                 limits = self.query(control)
                 if limits is not None:
@@ -326,10 +326,31 @@ def hid_event(report):
     return None
 
 
-def next_light(usb_id, on, level):
-    if usb_id == "1ff7:0f8d":
+def next_light(lamp, on, level):
+    if lamp == "ThreeLevel":
         return {0: 25, 25: 50, 50: 70, 70: 0}.get(level if on else 0, 0)
     return 0 if on else 50
+
+
+def paired_usb(video, video_id, hid_id):
+    """SC03 只匹配同一非根集线器下唯一的一对功能。"""
+    hub = video.parent
+    if not re.fullmatch(r"[0-9]+-[0-9]+(?:[.][0-9]+)*", hub.name):
+        return None
+    groups = {video_id: [], hid_id: []}
+    try:
+        for child in hub.iterdir():
+            if not (child / "idVendor").is_file():
+                continue
+            key = ":".join((child / name).read_text().strip().lower()
+                           for name in ("idVendor", "idProduct"))
+            if key in groups:
+                groups[key].append(child)
+    except OSError:
+        return None
+    if groups[video_id] == [video] and len(groups[hid_id]) == 1:
+        return groups[hid_id][0]
+    return None
 
 
 def open_hid(usb, usb_id):
@@ -370,7 +391,8 @@ def open_hid(usb, usb_id):
 class HidWorker:
     """在同一线程中依次完成每次连接及断开握手。"""
 
-    def __init__(self, event_callback):
+    def __init__(self, event_callback, models):
+        self.models = models
         self.callback = event_callback
         self.condition = Condition()
         self.target = None
@@ -405,12 +427,15 @@ class HidWorker:
                     return
                 target = self.target
             _, usb, usb_id = target
-            connection = open_hid(usb, usb_id)
+            hid_id = "1ff7:%04x" % self.models[usb_id]["hid_pid"]
+            if hid_id != usb_id:
+                usb = paired_usb(usb, usb_id, hid_id)
+            connection = open_hid(usb, hid_id) if usb else None
             if connection is not None:
                 try:
                     self.session(target, *connection)
                 except OSError as error:
-                    print("SC06 HID: {}".format(error), file=sys.stderr)
+                    print("展台 HID: {}".format(error), file=sys.stderr)
                 finally:
                     os.close(connection[0])
             self.callback(target, "ready", False)
@@ -422,6 +447,7 @@ class HidWorker:
     def session(self, target, fd, writable, layout):
         report_id, input_length, output_length = layout
         _, _, usb_id = target
+        profile = self.models[usb_id]
         writable = writable and output_length > 0
         touched = False
 
@@ -439,10 +465,11 @@ class HidWorker:
                 try:
                     send(TOUCH_LED_ON)
                     touched = True
-                    send(GET_LAMP)
+                    if profile["lamp"] != "None":
+                        send(GET_LAMP)
                     send(GET_MCU)
                 except OSError as error:
-                    print("SC06 HID: {}".format(error), file=sys.stderr)
+                    print("展台 HID: {}".format(error), file=sys.stderr)
                     writable = False
             self.callback(target, "ready", writable)
             while True:
@@ -450,8 +477,8 @@ class HidWorker:
                     if self.target is not target:
                         return
                     pending, self.pending = self.pending, False
-                if pending and writable:
-                    lamp_level = next_light(usb_id, lamp_on, lamp_level)
+                if pending and writable and profile["lamp"] != "None":
+                    lamp_level = next_light(profile["lamp"], lamp_on, lamp_level)
                     lamp_on = lamp_level > 0
                     send(b"\xaa\xbb\xcc\x02\x02\x02\x00" + bytes((lamp_on, lamp_level)))
                     self.callback(target, "light", lamp_on)
@@ -465,6 +492,8 @@ class HidWorker:
                     if not report:
                         return
                     event = hid_event(report)
+                    if profile["lens_cover"] and len(report) >= 9 and report[1:4] == bytes((187, 204, 12)) and report[7] in (0, 1):
+                        event = ("action", "cover_open" if report[7] else "cover_closed")
                     if event is None:
                         continue
                     kind, value = event
@@ -482,7 +511,7 @@ class HidWorker:
                             lamp_level = level
                         self.callback(target, kind, lamp_on)
                     elif kind == "version":
-                        print("SC06 MCU " + value, file=sys.stderr)
+                        print("展台 MCU " + value, file=sys.stderr)
         finally:
             if touched:
                 try:
@@ -492,9 +521,10 @@ class HidWorker:
 
 
 class DeviceControls:
-    """当前 SC06 展台的 GTK 控制面板。"""
+    """当前 展台的 GTK 控制面板。"""
 
-    def __init__(self, window, status_callback, on_action):
+    def __init__(self, window, status_callback, on_action, models):
+        self.models, self.profile = models, {}
         from gi.repository import GLib, Gtk
 
         self.window, self.status, self.on_action = window, status_callback, on_action
@@ -508,15 +538,17 @@ class DeviceControls:
         self.hid_ready = self.lamp_on = False
         self.hid = None
 
-    def attach(self, device):
-        if self.target is not None and self.target[0] == device:
+    def attach(self, device, key=None):
+        if (self.target is not None and self.target[0] == device and
+                usb_device(VIDEO_CLASS / Path(device).name) == self.target[1:] and
+                key == "{}@{}".format(self.target[2], self.target[1].name)):
             return
         self.detach()
         if not device or not re.fullmatch(r"/dev/video[0-9]+", device):
             return
         node = VIDEO_CLASS / Path(device).name
         usb, usb_id = usb_device(node)
-        if usb_id not in SC06_IDS:
+        if usb_id not in self.models or key != "{}@{}".format(usb_id, usb.name):
             return
         try:
             fd = open_node(node, os.O_RDWR)
@@ -527,6 +559,7 @@ class DeviceControls:
             self.status("无法读取展台设置：" + str(error))
             return
         self.target = (device, usb, usb_id)
+        self.profile = self.models[usb_id]
         self.video = VideoControls(fd)
         try:
             self.formats = list(camera_formats(fd))
@@ -538,10 +571,12 @@ class DeviceControls:
                 self.status("部分展台设置无法初始化：" + "、".join(failed))
         except OSError as error:
             self.status("无法初始化展台设置：" + str(error))
-        self.hid = self.hid or HidWorker(self.hid_event)
-        self.hid.attach(self.target)
+        if self.profile["hid_pid"] is not None:
+            self.hid = self.hid or HidWorker(self.hid_event, self.models)
+            self.hid.attach(self.target)
 
     def detach(self):
+        self.profile = {}
         if self.dialog is not None:
             self.dialog.destroy()
         self.target = None
@@ -561,7 +596,7 @@ class DeviceControls:
             self.hid = None
 
     def capture_caps(self, resolution=None, prefer_high_frame_rate=True):
-        selected = choose_format(self.formats, resolution, prefer_high_frame_rate,
+        selected = choose_format(self.formats, resolution, prefer_high_frame_rate or not self.profile.get("rate_setting"),
                                  self.scene == "dynamic")
         if selected is None:
             return None
@@ -603,7 +638,7 @@ class DeviceControls:
             self.dialog.present()
             return
         if self.video is None:
-            self.status("请先连接 SC06 展台。")
+            self.status("请先连接 展台。")
             return
         Gtk = self.gtk
         dialog = Gtk.Dialog(title="展台控制", transient_for=self.window)
@@ -642,7 +677,7 @@ class DeviceControls:
             mode = widget.get_active_id()
             if mode is None:
                 return
-            if attempt(lambda: self.video.picture(mode, self.target[2])):
+            if attempt(lambda: self.video.picture(mode, self.profile["text"])):
                 old_scene = self.scene
                 self.scene = mode
                 if brightness is not None:
@@ -651,7 +686,8 @@ class DeviceControls:
                     self.on_action("format_changed")
 
         scene.connect("changed", change_scene)
-        add("情景模式", scene)
+        if self.profile["text"]:
+            add("情景模式", scene)
         try:
             limits = self.video.query(BRIGHTNESS)
             if limits is not None and limits.maximum > limits.minimum:
@@ -725,10 +761,16 @@ class DeviceControls:
         except OSError as error:
             feedback.set_text("部分展台设置无法读取：" + str(error))
 
-        self.lamp_button = Gtk.Button()
-        self.lamp_button.connect("clicked", lambda *_: self.hid.toggle())
-        self.update_lamp_button()
-        add("照明", self.lamp_button)
+        if self.profile["lamp"] in ("Switch", "ThreeLevel"):
+            self.lamp_button = Gtk.Button()
+            self.lamp_button.connect("clicked", lambda *_: self.hid.toggle())
+            self.update_lamp_button()
+            add("照明", self.lamp_button)
+        elif self.profile["lamp"] == "VideoProperty":
+            lamp = Gtk.Button(label="切换补光灯")
+            lamp.connect("clicked", lambda *_: attempt(
+                lambda: self.video.put(BACKLIGHT, int(not self.video.get(BACKLIGHT)))))
+            add("照明", lamp)
         grid.attach(feedback, 0, row, 2, 1)
         dialog.show_all()
 

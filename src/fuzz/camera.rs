@@ -133,8 +133,7 @@ fn choice_does_not_depend_on_the_order_formats_are_listed() {
 }
 
 /// Device strings of any shape, including non-ASCII ones cut in the
-/// middle of the ids: parsing never panics, and only a Seewo vendor id with
-/// a listed product id is a presenter.
+/// 解析异常字符串时也必须同时匹配设备表的两个编号。
 #[test]
 fn any_device_string_parses_safely() {
     let pieces = [
@@ -155,9 +154,11 @@ fn any_device_string_parses_safely() {
         }
         if let Some(model) = presenter_model(&s) {
             let (vid, pid) = ids.unwrap();
-            assert_eq!(vid, SEEWO_VID, "seed {seed}: {s}");
+
             assert!(
-                PRESENTER_PIDS.contains(&(pid, model)),
+                PRESENTERS
+                    .iter()
+                    .any(|p| p.video == (vid, pid) && p.name == model),
                 "seed {seed}: {s} as {model}"
             );
         }

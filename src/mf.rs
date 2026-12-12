@@ -145,7 +145,7 @@ pub struct Camera {
     pub width: u32,
     pub height: u32,
     output: Output,
-    pid: u16,
+    pub presenter: Option<&'static camera::Presenter>,
     /// 与处理设备上报的 HID 会话共享灯的状态。
     light: Arc<LightState>,
 }
@@ -374,9 +374,6 @@ impl Camera {
 
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
             reader.SetStreamSelection(STREAM, true)?;
-            let pid = camera::usb_ids(&dev.link)
-                .map(|(_, pid)| pid)
-                .unwrap_or_default();
             Ok(Self {
                 events,
                 reader,
@@ -388,7 +385,7 @@ impl Camera {
                 width,
                 height,
                 output,
-                pid,
+                presenter: camera::presenter(&dev.link),
                 light: Arc::default(),
             })
         }
@@ -420,8 +417,24 @@ impl Camera {
         &self.light
     }
 
+    pub(crate) fn video_lamp(&self, ensure_on: bool) -> Result<()> {
+        if !self
+            .presenter
+            .is_some_and(|p| p.lamp == camera::Lamp::VideoProperty)
+        {
+            return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+        }
+        let on = device_control::sc05_lamp(&self.source.media, ensure_on)?;
+        self.light.update(on, None);
+        Ok(())
+    }
+
     pub fn set_picture_mode(&self, mode: PictureMode) -> Result<()> {
-        device_control::picture_mode(&self.source.media, self.pid, mode)
+        let preset = self
+            .presenter
+            .and_then(|p| p.text)
+            .ok_or(windows::Win32::Foundation::E_INVALIDARG)?;
+        device_control::picture_mode(&self.source.media, preset, mode)
     }
 
     /// 一帧输出的字节数（自顶向下 BGRA，无填充）。

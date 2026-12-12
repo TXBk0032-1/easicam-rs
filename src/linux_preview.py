@@ -1,6 +1,7 @@
 """Linux 展台入口。控制命令也可在无图形会话的终端使用。"""
 
 import argparse
+import json
 from contextlib import ExitStack
 import logging
 from logging.handlers import RotatingFileHandler
@@ -52,7 +53,7 @@ def reply(result):
 
 
 def main():
-    supported = set(sys.argv[1].split(","))
+    supported = {"%04x:%04x" % tuple(p["video"]): p for p in json.loads(sys.argv[1])}
     executable = sys.argv[2]
     parser = argparse.ArgumentParser(prog="easicam", description="Linux 教学展台")
     parser.add_argument("mode", choices=["show", "resident", "demo", "diagnose", "status",
@@ -95,7 +96,7 @@ def main():
             print(Gst.version_string(), "GTK", Gtk.get_major_version(), Gtk.get_minor_version())
             for name, usb_id, index in video_nodes():
                 print("/dev/" + name, usb_id, "接口索引", index,
-                      "已识别展台" if usb_id in supported else "未启用")
+                      supported.get(usb_id, {}).get("name", "未启用"))
         missing = [name for name in ("v4l2src", "decodebin", "jpegdec", "videoconvert",
                                      "videoscale", "gdkpixbufsink", "videotestsrc", "playbin")
                    if not Gst.ElementFactory.find(name)]

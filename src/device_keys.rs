@@ -1,4 +1,4 @@
-//! SC06 的实体键、灯光状态和固件心跳。报文、消抖和握手沿用 4419 的
+//! 展台 的实体键、灯光状态和固件心跳。报文、消抖和握手沿用 4419 的
 //! CommonHidComponent.DataProcess 与 Regist。
 
 use crate::device_control::{
@@ -41,6 +41,16 @@ pub enum DeviceKey {
     ToggleMinimize,
     RotateCounterClockwise,
     Capture,
+    Cover(bool),
+}
+
+fn cover_event(model: &crate::camera::Presenter, report: &[u8]) -> Option<DeviceKey> {
+    if model.lens_cover && report.len() >= 9 && report[1..4] == [0xbb, 0xcc, 0x0c] && report[7] <= 1
+    {
+        Some(DeviceKey::Cover(report[7] == 1))
+    } else {
+        None
+    }
 }
 
 /// 会话处理的非按键报告。
@@ -146,8 +156,8 @@ impl KeyReceiver {
         light: Arc<LightState>,
         notify: impl Fn() + Send + 'static,
     ) -> Result<Self> {
-        crate::camera::usb_ids(video_link)
-            .filter(|_| crate::camera::presenter_model(video_link).is_some())
+        crate::camera::presenter(video_link)
+            .and_then(|p| p.hid_pid)
             .ok_or_else(|| failure("Unsupported physical-key camera"))?;
         let receiver = Self::start(notify, |_, _| {})?;
         receiver.select(Some((video_link, light)));
@@ -187,7 +197,9 @@ impl KeyReceiver {
         let mut state = self.selection.0.lock().unwrap();
         match camera {
             Some((link, light)) if !state.has_light(&light) => {
-                let (_, pid) = crate::camera::usb_ids(link).expect("validated presenter path");
+                let Some(pid) = crate::camera::presenter(link).and_then(|p| p.hid_pid) else {
+                    return;
+                };
                 state.target = Some(Target {
                     link: link.to_owned(),
                     pid,
@@ -254,7 +266,7 @@ impl Connection {
             let mut handle = open(GENERIC_READ | GENERIC_WRITE);
             if handle == INVALID_HANDLE_VALUE && allow_read_only {
                 crate::diagnostic!(
-                    "SC06 HID write access refused ({}); keys only, no heartbeat or lamp sync",
+                    "展台 HID write access refused ({}); keys only, no heartbeat or lamp sync",
                     Error::from_thread()
                 );
                 writable = false;
@@ -298,7 +310,7 @@ unsafe fn report_caps(handle: HANDLE, pid: u16) -> Result<HIDP_CAPS> {
             || (attrs.VendorID, attrs.ProductID) != (crate::camera::SEEWO_VID, pid)
         {
             return Err(failure(
-                "Matched HID collection does not belong to this SC06 model",
+                "Matched HID collection does not belong to this 展台 model",
             ));
         }
         let mut preparsed = PHIDP_PREPARSED_DATA::default();
@@ -309,7 +321,7 @@ unsafe fn report_caps(handle: HANDLE, pid: u16) -> Result<HIDP_CAPS> {
         let status = HidP_GetCaps(preparsed, &mut caps);
         let _ = HidD_FreePreparsedData(preparsed);
         if status.0 < 0 || caps.InputReportByteLength < 5 {
-            return Err(failure("SC06 input report cannot carry physical keys"));
+            return Err(failure("展台 input report cannot carry physical keys"));
         }
         Ok(caps)
     }
@@ -448,14 +460,18 @@ fn run_session(
                 .output_len
                 .is_some_and(|len| write_report(handle, write_event, len, command))
         };
+        let model = crate::camera::presenter(&target.link)?;
         if connection.output_len.is_some() {
             // 4419 注册时开启触摸指示灯并查询灯光状态和 MCU 版本。
             for command in [&TOUCH_LED_ON[..], &GET_LED_LIGHT, &GET_MCU_VERSION] {
+                if command == GET_LED_LIGHT && model.lamp == crate::camera::Lamp::None {
+                    continue;
+                }
                 if !selected() {
                     break;
                 }
                 if !send(command) {
-                    crate::diagnostic!("SC06 HID handshake write failed: {command:02X?}");
+                    crate::diagnostic!("展台 HID handshake write failed: {command:02X?}");
                 }
             }
         }
@@ -531,7 +547,7 @@ fn run_session(
                 }
             }
             let report = &buf[..count as usize];
-            if let Some(key) = parse_report(report) {
+            if let Some(key) = parse_report(report).or_else(|| cover_event(model, report)) {
                 let now = Instant::now();
                 let interval = if matches!(key, DeviceKey::ZoomIn | DeviceKey::ZoomOut) {
                     Duration::from_millis(90)
@@ -557,16 +573,16 @@ fn run_session(
                 Some(Notice::Heartbeat) => {
                     let ok = send(&HEARTBEAT_RESPONSE);
                     if !ok && !heartbeat_failed && connection.output_len.is_some() {
-                        crate::diagnostic!("SC06 heartbeat response write failed");
+                        crate::diagnostic!("展台 heartbeat response write failed");
                     }
                     heartbeat_failed = !ok;
                 }
                 Some(Notice::Light { on, level }) => {
                     light.update(on, level);
-                    crate::diagnostic!("SC06 lamp reported {}", if on { "on" } else { "off" });
+                    crate::diagnostic!("展台 lamp reported {}", if on { "on" } else { "off" });
                 }
                 Some(Notice::McuVersion(version)) => {
-                    crate::diagnostic!("SC06 MCU version {version}");
+                    crate::diagnostic!("展台 MCU version {version}");
                 }
                 None => {}
             }
@@ -575,7 +591,7 @@ fn run_session(
             // 关闭触摸指示灯。下次打开指示灯时固件会恢复照明灯状态。
             let _ = send(&TOUCH_LED_OFF);
         } else if upgraded.is_none() {
-            crate::diagnostic!("SC06 HID session lost; reopening");
+            crate::diagnostic!("展台 HID session lost; reopening");
         }
         CloseHandle(read_event);
         CloseHandle(write_event);
@@ -609,6 +625,16 @@ mod tests {
         old.reset();
         assert!(new.is_on());
         assert_eq!(new.level(), 25);
+    }
+
+    #[test]
+    fn cover_events_are_sc13_only_and_reject_partial_reports() {
+        let sc13 = crate::camera::presenter("vid_1ff7&pid_0f81").unwrap();
+        let sc06 = crate::camera::presenter("vid_1ff7&pid_0f51").unwrap();
+        let report = [0xaa, 0xbb, 0xcc, 12, 0, 0, 0, 1, 0];
+        assert_eq!(cover_event(sc13, &report), Some(DeviceKey::Cover(true)));
+        assert_eq!(cover_event(sc06, &report), None);
+        assert_eq!(cover_event(sc13, &report[..8]), None);
     }
 
     #[test]

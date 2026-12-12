@@ -67,6 +67,24 @@ class CaptureFormats(unittest.TestCase):
 
 
 class HidTests(unittest.TestCase):
+    def test_sc03_rejects_ambiguous_pairing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            hub = Path(folder) / "1-2"
+
+            def port(name, ids):
+                node = hub / name
+                node.mkdir(parents=True)
+                for key, value in zip(("idVendor", "idProduct"), ids.split(":")):
+                    (node / key).write_text(value)
+                return node
+
+            video = port("1-2.1", "15aa:1555")
+            hid = port("1-2.2", "1ff7:0f16")
+            self.assertEqual(device.paired_usb(video, "15aa:1555", "1ff7:0f16"), hid)
+            port("1-2.3", "1ff7:0f16")
+            self.assertIsNone(device.paired_usb(video, "15aa:1555", "1ff7:0f16"))
+
+
     def test_reads_and_pads_the_presenter_report(self):
         descriptor = bytes.fromhex("06 00 ff 85 aa 75 08 95 3f 81 02 91 02")
         self.assertEqual(device.hid_report_layout(descriptor), (0xAA, 64, 64))
@@ -104,9 +122,9 @@ class HidTests(unittest.TestCase):
                               device.hid_nodes(root / "usb1", nodes)], [("hidraw1", None)])
 
     def test_lamp_cycles_by_model(self):
-        self.assertEqual(device.next_light("1ff7:0f51", False, 0), 50)
-        self.assertEqual(device.next_light("1ff7:0f51", True, 50), 0)
-        self.assertEqual([device.next_light("1ff7:0f8d", True, level)
+        self.assertEqual(device.next_light("Switch", False, 0), 50)
+        self.assertEqual(device.next_light("Switch", True, 50), 0)
+        self.assertEqual([device.next_light("ThreeLevel", True, level)
                           for level in (0, 25, 50, 70)], [25, 50, 70, 0])
 
 
@@ -123,8 +141,8 @@ class VideoControlsTests(unittest.TestCase):
         video = device.VideoControls(0)
         with patch.object(video, "query", return_value=device.ControlRange(0, 85, 5, 50)):
             with patch.object(video, "put") as put:
-                video.picture("text", "1ff7:0f8d")
-                video.picture("text", "1ff7:0f51")
+                video.picture("text", (90, 80))
+                video.picture("text", (20, 76))
         self.assertEqual([call[0] for call in put.call_args_list],
                          [(device.BRIGHTNESS, 85), (device.CONTRAST, 80),
                           (device.BRIGHTNESS, 20), (device.CONTRAST, 75)])

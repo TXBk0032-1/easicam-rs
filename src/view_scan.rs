@@ -54,7 +54,7 @@ impl Ui {
         let Some(f) = self.current.as_ref().filter(|f| {
             active.as_ref().is_some_and(|active| {
                 Arc::ptr_eq(&active.light, &f.device)
-                    && camera::presenter_model(&active.path).is_some()
+                    && camera::presenter(&active.path).is_some_and(|p| p.scan)
             })
         }) else {
             self.toast(hwnd, "正在连接展台，请稍候");

@@ -2180,10 +2180,9 @@ impl Ui {
             self.no_camera_since = Some(Instant::now());
         }
         let active = self.shared.link.lock().unwrap().clone();
-        let presenter = active
+        self.model.presenter = active
             .as_ref()
-            .filter(|active| camera::presenter_model(&active.path).is_some());
-        self.model.camera_is_seewo = presenter.is_some();
+            .and_then(|active| camera::presenter(&active.path));
         self.model.current_camera = active.as_ref().and_then(|active| {
             devices
                 .iter()
@@ -2216,7 +2215,16 @@ impl Ui {
             }
         }
         for key in keys {
-            if key == DeviceKey::ToggleMinimize {
+            if let DeviceKey::Cover(open) = key {
+                // 合盖只最小化，保留当前课堂内容。
+                if open && !self.visible {
+                    self.send(Event::Show);
+                } else if self.visible {
+                    unsafe {
+                        let _ = ShowWindow(hwnd, if open { SW_RESTORE } else { SW_MINIMIZE });
+                    }
+                }
+            } else if key == DeviceKey::ToggleMinimize {
                 if !self.visible {
                     self.send(Event::Show);
                 } else {
@@ -2237,7 +2245,7 @@ impl Ui {
                     DeviceKey::ZoomOut => Command::ZoomOut,
                     DeviceKey::RotateCounterClockwise => Command::RotateLeft,
                     DeviceKey::Capture => Command::TakePhoto,
-                    DeviceKey::ToggleMinimize => unreachable!(),
+                    DeviceKey::ToggleMinimize | DeviceKey::Cover(_) => unreachable!(),
                 };
                 // CanCaptureImage: the key takes no photo while scanning.
                 if cmd == Command::TakePhoto && self.scan.is_some() {
@@ -7707,7 +7715,7 @@ mod d2d_tests {
                 m.has_frame = true;
                 m.cameras = vec![(0, "希沃展台 SC06".into())];
                 m.current_camera = Some(0);
-                m.camera_is_seewo = true;
+                m.presenter = crate::camera::presenter("vid_1ff7&pid_0f51");
                 m.photo_rows = vec![
                     (1, "物理实验.jpg".into()),
                     (2, "语文默写.jpg".into()),
@@ -7779,7 +7787,7 @@ mod d2d_tests {
                 let mut m = Model::new(Metrics::for_window(96, size.0));
                 m.resize(size.0 as f32, size.1 as f32);
                 m.has_frame = true;
-                m.camera_is_seewo = true;
+                m.presenter = crate::camera::presenter("vid_1ff7&pid_0f51");
                 m
             };
             let live = Session::new();

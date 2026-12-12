@@ -408,8 +408,8 @@ pub struct Model {
     /// 画面锁定: the live picture holds its last frame.
     pub frozen: bool,
     pub mirrored: bool,
-    /// The open camera is a Seewo presenter (lamp, 情景模式, keys).
-    pub camera_is_seewo: bool,
+    /// 仅展示当前机型支持的功能。
+    pub presenter: Option<&'static crate::camera::Presenter>,
     pub current_resolution: Option<(u32, u32)>,
     /// A just-captured photo whose thumbnail flashes (SlideEnphasizeEffectStoryBoard).
     emphasis: Option<(u64, Instant)>,
@@ -494,7 +494,7 @@ impl Model {
             picture: PictureKind::Image,
             frozen: false,
             mirrored: false,
-            camera_is_seewo: false,
+            presenter: None,
             current_resolution: None,
             popup: None,
             scroll_offset: 0,
@@ -1304,7 +1304,10 @@ impl Model {
             Hit::Item(i) => {
                 let item = &self.items[i];
                 if !item.enabled
-                    || (item.command == Command::Light && !self.camera_is_seewo)
+                    || (item.command == Command::Light
+                        && !self
+                            .presenter
+                            .is_some_and(|p| p.lamp != crate::camera::Lamp::None))
                     || (item.command == Command::Compare
                         && !self.compare
                         && self.photo_count() == 0)
@@ -1412,7 +1415,7 @@ impl Model {
     /// presenter (SeewoCameraButtonVisibilityConverter), and while scanning
     /// only the right bar (the ImageEnhance function module).
     fn item_shown(&self, item: &Item) -> bool {
-        (item.command != Command::OpenScan || self.camera_is_seewo)
+        (item.command != Command::OpenScan || self.presenter.is_some_and(|p| p.scan))
             && (self.scan.is_none() || item.group == Group::Right)
     }
 
@@ -2322,7 +2325,10 @@ impl Model {
             let enabled = item.enabled
                 && self.scan.is_none()
                 && (item.command != Command::OpenScan || (self.is_live && !self.compare))
-                && (item.command != Command::Light || self.camera_is_seewo)
+                && (item.command != Command::Light
+                    || self
+                        .presenter
+                        .is_some_and(|p| p.lamp != crate::camera::Lamp::None))
                 && (item.command != Command::Compare || self.compare || self.photo_count() > 0)
                 && (item.command != Command::ExportPhoto || self.selected_photo.is_some());
             if item.group == Group::Right && item.command != Command::TogglePanel {
@@ -2844,7 +2850,7 @@ mod tests {
     #[test]
     fn toolbar_commands_dismiss_open_forms() {
         let mut m = model();
-        m.camera_is_seewo = true;
+        m.presenter = crate::camera::presenter("vid_1ff7&pid_0f51");
         for (item, command) in [
             ("photo", Command::TakePhoto),
             ("undo", Command::Undo),
@@ -3206,7 +3212,7 @@ mod tests {
         ] {
             let mut m = Model::new(Metrics::for_window(dpi, w));
             m.resize(w as f32, h as f32);
-            m.camera_is_seewo = seewo;
+            m.presenter = crate::camera::presenter("vid_1ff7&pid_0f51").filter(|_| seewo);
             let layout = m.layout();
             assert_eq!(
                 layout.items.len(),
@@ -3452,7 +3458,7 @@ mod tests {
         let lamp = format!("{:08x}", theme::LIGHT_ON.0);
         let mut m = model();
         m.cameras = vec![(0, "SC06".into())];
-        m.camera_is_seewo = true;
+        m.presenter = crate::camera::presenter("vid_1ff7&pid_0f51");
         let mut off = Recorder::default();
         m.draw(&mut off);
         assert!(!off.ops.iter().any(|o| o.ends_with(&lamp)));
@@ -3693,7 +3699,7 @@ mod tests {
     #[test]
     fn picture_adjust_is_the_4419_form_and_stays_open_while_adjusting() {
         let mut m = model();
-        m.camera_is_seewo = true;
+        m.presenter = crate::camera::presenter("vid_1ff7&pid_0f51");
         click_item(&mut m, "adjust");
         let labels: Vec<_> = m
             .layout()
@@ -3725,7 +3731,7 @@ mod tests {
         assert_eq!(click(&mut m, centre(auto)), None);
         assert_eq!(m.popup, Some(Popup::Adjust));
         // Other cameras have no 情景模式.
-        m.camera_is_seewo = false;
+        m.presenter = None;
         let labels: Vec<_> = m
             .layout()
             .form
@@ -3768,7 +3774,7 @@ mod tests {
                 let s = dpi as f32 / 96.0;
                 let mut m = Model::new(Metrics::for_window(dpi, w));
                 m.resize(w as f32, h as f32);
-                m.camera_is_seewo = true;
+                m.presenter = crate::camera::presenter("vid_1ff7&pid_0f51");
                 {
                     let item = "adjust";
                     click_item(&mut m, item);
@@ -3978,7 +3984,7 @@ mod tests {
     #[test]
     fn a_checked_camera_setting_can_be_sent_again() {
         let mut m = model();
-        m.camera_is_seewo = true;
+        m.presenter = crate::camera::presenter("vid_1ff7&pid_0f51");
         click_item(&mut m, "adjust");
         let image = form_control(&m, Hit::Popup(Command::ImageMode));
         assert_eq!(click(&mut m, centre(image)), Some(Command::ImageMode));
