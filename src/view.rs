@@ -782,6 +782,38 @@ impl Drop for Worker {
         }
     }
 }
+
+/// 同帧书写和擦除分别统计，各自只保留尚未呈现的最早采样时间（QPC 毫秒）。
+#[derive(Default)]
+struct PendingSamples {
+    ink: Option<f64>,
+    eraser: Option<f64>,
+}
+
+impl PendingSamples {
+    fn note(&mut self, role: Option<Role>, time: f64) {
+        let earliest = match role {
+            Some(Role::Ink) => &mut self.ink,
+            Some(Role::Erase(_)) => &mut self.eraser,
+            _ => return,
+        };
+        *earliest = Some(earliest.map_or(time, |at| at.min(time)));
+    }
+
+    fn presented(&mut self, clock: impl FnOnce() -> f64) -> (Option<Duration>, Option<Duration>) {
+        let samples = std::mem::take(self);
+        if samples.ink.is_none() && samples.eraser.is_none() {
+            return (None, None);
+        }
+        let now = clock();
+        let elapsed = |at| Duration::try_from_secs_f64((now - at) / 1000.0).ok();
+        (
+            samples.ink.and_then(elapsed),
+            samples.eraser.and_then(elapsed),
+        )
+    }
+}
+
 struct Ui {
     handle: ViewHandle,
     inbox: Sender<Msg>,
@@ -830,8 +862,7 @@ struct Ui {
     preview_suspended: bool,
     /// When the frame waiting for upload arrived.
     frame_at: Option<Instant>,
-    /// 上次成功提交画面后，最早尚未呈现的笔迹输入时间（QPC 毫秒）。
-    ink_at: Option<f64>,
+    pending_samples: PendingSamples,
     /// How long the live picture takes from arrival to the screen.
     perf: crate::perf::Meter,
     snapshot: SnapshotState,
@@ -1002,7 +1033,7 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
             minimized: false,
             preview_suspended: false,
             frame_at: None,
-            ink_at: None,
+            pending_samples: PendingSamples::default(),
             perf: crate::perf::Meter::new("window"),
             snapshot: SnapshotState::new(),
             pending_settings: VecDeque::new(),
@@ -1511,7 +1542,7 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                     let canceled = flags.0 & POINTER_FLAG_CANCELED.0 != 0;
                     let last = *samples.last().expect("at least the current sample");
                     with_ui(|ui| {
-                        let was_ink = ui.touches.role(id) == Some(Role::Ink);
+                        let previous_role = ui.touches.role(id);
                         match msg {
                             WM_POINTERDOWN => ui.pointer_down(hwnd, id, device, last),
                             WM_POINTERUP => ui.pointer_up(hwnd, id, last, canceled),
@@ -1520,11 +1551,14 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                             _ if canceled => ui.pointer_up(hwnd, id, last, true),
                             _ => ui.pointer_moves(hwnd, id, &samples),
                         }
-                        let ink = ui.touches.role(id) == Some(Role::Ink)
-                            || (msg == WM_POINTERUP && was_ink);
-                        if ink && !canceled && ui.shared.logging_enabled() {
-                            let time = samples[0].time;
-                            ui.ink_at = Some(ui.ink_at.map_or(time, |at| at.min(time)));
+                        if !canceled && ui.shared.logging_enabled() {
+                            // 抬起后触点已移除。移动时取处理后的角色，包含刚识别的手掌。
+                            let role = if msg == WM_POINTERUP {
+                                previous_role
+                            } else {
+                                ui.touches.role(id)
+                            };
+                            ui.pending_samples.note(role, samples[0].time);
                         }
                     });
                 }
@@ -1792,7 +1826,7 @@ impl Ui {
         self.preview_suspended = false;
         self.perf.set_enabled(false);
         self.frame_at = None;
-        self.ink_at = None;
+        self.pending_samples = PendingSamples::default();
         // A held picture never outlives the window (it would look like a hang).
         self.frozen = false;
         self.touches = Touches::default();
@@ -3243,8 +3277,14 @@ impl Ui {
         }
         self.sync_touch_regions();
         let settings = self.touch_settings();
+        let started = self.perf.start_timing();
         for &sample in samples {
             self.touches.moved(&mut self.session, &settings, id, sample);
+        }
+        if let Some(started) = started
+            && matches!(self.touches.role(id), Some(Role::Erase(_)))
+        {
+            self.perf.add("eraser batch", started.elapsed());
         }
         self.invalidate(hwnd);
     }
@@ -3324,7 +3364,7 @@ impl Ui {
         self.thumbnails.clear();
         self.upload = false;
         self.frame_at = None;
-        self.ink_at = None;
+        self.pending_samples = PendingSamples::default();
         self.perf.set_enabled(false);
         self.sync_preview_suspension();
     }
@@ -3419,15 +3459,12 @@ impl Ui {
             )
         } {
             crate::diagnostic!("render failed: {e}");
-            self.ink_at = None;
+            self.pending_samples = PendingSamples::default();
             self.renderer = Renderer::retrying();
             self.ensure_images();
         } else {
             let paint = started.map(|started| (started, Instant::now()));
-            let ink_time = self
-                .ink_at
-                .take()
-                .and_then(|at| Duration::try_from_secs_f64((qpc_ms() - at) / 1000.0).ok());
+            let (ink_time, eraser_time) = self.pending_samples.presented(qpc_ms);
             if let Some(cache) = r.pending_upload_cache.take() {
                 self.worker.submit(Job::SaveUploadCache(cache));
             }
@@ -3452,6 +3489,9 @@ impl Ui {
                         self.perf
                             .add("arrival to drawn", presented.duration_since(frame_at));
                     }
+                }
+                if let Some(took) = eraser_time {
+                    self.perf.add("eraser sample to present", took);
                 }
                 if let Some(took) = ink_time {
                     self.perf.add("ink sample to present", took);
@@ -3516,7 +3556,7 @@ impl Ui {
         // GDI draws the pictures straight from their pixels.
         self.sync_touch_regions();
         self.frame_at = None;
-        self.ink_at = None;
+        self.pending_samples = PendingSamples::default();
         self.fresh.clear();
         let (w, h) = client_size(hwnd);
         unsafe {
@@ -6279,6 +6319,27 @@ mod pointer_tests {
             DestroyWindow(hwnd).unwrap();
             assert!(pumped && sent);
         }
+    }
+
+    #[test]
+    fn pen_and_eraser_latency_are_independent_and_consumed_once() {
+        let mut pending = PendingSamples::default();
+        let eraser = Some(Role::Erase((96.0, 144.0)));
+        pending.note(eraser, 15.0);
+        pending.note(Some(Role::Ink), 16.0);
+        pending.note(Some(Role::Resting), 8.0);
+        pending.note(eraser, 13.0);
+        pending.note(eraser, 17.0);
+        assert_eq!(
+            pending.presented(|| 20.0),
+            (
+                Some(Duration::from_millis(4)),
+                Some(Duration::from_millis(7))
+            )
+        );
+        assert_eq!(pending.presented(|| unreachable!()), (None, None));
+        pending.note(eraser, 20.0);
+        assert_eq!(pending.presented(|| 19.0), (None, None));
     }
 
     #[test]
