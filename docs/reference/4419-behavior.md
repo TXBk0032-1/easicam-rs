@@ -58,7 +58,7 @@
 - 普通本地快照使用 `CurrentSnap.Clone()`，调用 `ImageHelper.SaveBitmapSourceAsJpg(bitmapSource, ImageHelper.ImageRotateFlipType, path)`。
 - `API.ImageHelper.ImageRotateFlipType` 根据直播画布旋转角度和水平翻转状态返回保存变换。因此原稿“与原版一致，不应用旋转”的描述应修正。
 - `Business` 拍照命令也检查 `IsCameraCaptureImageByTrigger`、是否有有效帧及 `CanCaptureStillImage`，支持时走硬件抓拍。
-- 原版存在机型专用的校正拍照分支；第一版的梯形校正功能已排除。
+- 原版存在机型专用的校正拍照分支。重写版的普通拍照取直播帧，见[展台能力表与校正验收](presenter-compatibility.md)。
 - `Business.ImageService.CopyImage` 将导入文件复制到管理目录，生成带时间和 GUID 的新名字。
 - `API.ImageHelper.DeleteImage` 删除管理的原图和缩略图文件。
 - `Business.ImageService.SaveImage` 提供 PNG 保存对话框；`SaveImages` 提供多图保存至文件夹。
@@ -197,7 +197,7 @@
 | 功能 | 入口 | 做什么 | 结论 |
 |---|---|---|---|
 | 自动扫描（`ImageEnhance`） | 工具条“自动扫描”，排序 101 | 实时画面里找纸张四边形，静止后透视矫正并增强，存入图库 | **即本次的纸张识别／矩形扫描** |
-| 梯形校正（`TrapezoidCalibrateService`） | 设置里“展台梯形校正”，仅 SC07E／SC07F／SC13 | 按出厂标定表 `GEOMETRY_RECTIFY_TABLE.dat` 由 `TrapezoidAdjustFilter(2)`、`librectification.dll`（`ImageRectificationRemoting.exe`，OpenCL）对整幅画面做几何校正 | 机型专用、与纸张无关，第一版已排除 |
+| 梯形校正（`TrapezoidCalibrateService`） | 设置里“展台梯形校正”，仅 SC07E／SC07F／SC13 | 按机型标定表 `GEOMETRY_RECTIFY_TABLE.dat` 由 `TrapezoidAdjustFilter(2)`、`librectification.dll`（`ImageRectificationRemoting.exe`，OpenCL）对整幅画面做几何校正 | 重写版用 A4 纸作参考标定整幅桌面 |
 | AI 识别、作文／口算批改 | 工具条 AI 识别、扫一扫 | 用同一检测库找纸张后裁剪，再上传云端 | 依赖登录和云服务，排除 |
 | AI 推荐（`Esp.DocumentPerception`） | 工具条 AI 推荐 | 经命名管道驱动外部 `EasiScreenPerception.exe` | 云端，排除 |
 
