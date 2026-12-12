@@ -13,6 +13,9 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(any(windows, test))]
+mod launch_source;
+
 #[cfg(target_os = "linux")]
 mod linux_scan;
 
@@ -178,16 +181,24 @@ mod win {
 
     pub fn main() -> ExitCode {
         easicam::diagnostics::install_panic_hook();
-        let mut args = std::env::args().skip(1);
-        let action = args.next();
-        let result = match action.as_deref() {
+        let arguments: Vec<_> = std::env::args().skip(1).collect();
+        let mut args = arguments.iter();
+        let action = args.next().map(String::as_str);
+        let legacy = super::launch_source::legacy_command(arguments.iter().map(String::as_str));
+        let result = match action {
             Some("resident") => run_resident().map(|_| "resident stopped".to_string()),
             None | Some("show" | "--debug") => {
-                let debug = action.as_deref() == Some("--debug")
-                    || args.next().as_deref() == Some("--debug");
+                let debug =
+                    action == Some("--debug") || args.next().map(String::as_str) == Some("--debug");
                 watchdog::launch(spawn_resident, PING_TIMEOUT, debug).map(|o| format!("{o:?}"))
             }
-            Some("show-from-whiteboard") => {
+            _ if legacy == Some(Command::Show) => {
+                watchdog::launch(spawn_resident, PING_TIMEOUT, false).map(|o| format!("{o:?}"))
+            }
+            _ if action == Some("show-from-whiteboard")
+                || legacy == Some(Command::ShowFromWhiteboard) =>
+            {
+                easicam::diagnostics::record("白板拉起展台");
                 watchdog::launch_from_whiteboard(spawn_resident, PING_TIMEOUT)
                     .map(|o| format!("{o:?}"))
             }
@@ -211,7 +222,7 @@ mod win {
             }),
             _ => {
                 eprintln!(
-                    "usage: easicam [show] [--debug] | easicam <show-from-whiteboard|resident|status|release|quit>"
+                    "usage: easicam [show] [--debug] | easicam -from <en5|en3|en3C|default> | easicam <show-from-whiteboard|resident|status|release|quit>"
                 );
                 return ExitCode::from(2);
             }
