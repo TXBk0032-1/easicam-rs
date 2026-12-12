@@ -43,6 +43,9 @@ pub fn brightness(source: &IMFMediaSource, step: i32) -> Result<()> {
             &mut value,
             &mut flags,
         )?;
+        if max < min {
+            return Err(failure("驱动返回的亮度范围无效"));
+        }
         amp.Get(VideoProcAmp_Brightness.0, &mut value, &mut flags)?;
         let value = (value.saturating_add(step.saturating_mul(delta.max(1)))).clamp(min, max);
         amp.Set(
@@ -76,13 +79,18 @@ pub struct FocusRange {
     pub manual: bool,
 }
 
+// 不同固件的亮度、对比度及焦距范围和步长可能不同。调用方先验证上下限。
+fn align_control(value: i32, min: i32, max: i32, step: i32) -> i32 {
+    let offset = i64::from(value.clamp(min, max)) - i64::from(min);
+    let min = i64::from(min);
+    let step = i64::from(step.max(1));
+    let index = ((offset + step / 2) / step).min((i64::from(max) - min) / step);
+    (min + index * step) as i32
+}
+
 impl FocusRange {
     pub fn align(self, value: i32) -> i32 {
-        let min = i64::from(self.min);
-        let offset = i64::from(value.clamp(self.min, self.max)) - min;
-        let step = i64::from(self.step.max(1));
-        let index = ((offset + step / 2) / step).min((i64::from(self.max) - min) / step);
-        (min + index * step) as i32
+        align_control(value, self.min, self.max, self.step)
     }
 }
 
@@ -289,12 +297,36 @@ pub(crate) fn sc05_lamp(source: &IMFMediaSource, ensure_on: bool) -> Result<bool
     }
 }
 
+fn text_value(amp: &IAMVideoProcAmp, property: VideoProcAmpProperty, value: i32) -> Result<i32> {
+    let (mut min, mut max, mut step, mut default, mut caps) = (0, 0, 0, 0, 0);
+    // 部分旧设备只支持直接设置，无法读取范围时仍然尝试原版预设。
+    if unsafe {
+        amp.GetRange(
+            property.0,
+            &mut min,
+            &mut max,
+            &mut step,
+            &mut default,
+            &mut caps,
+        )
+    }
+    .is_err()
+    {
+        return Ok(value);
+    }
+    if min > max {
+        return Err(failure("驱动返回的图像参数范围无效"));
+    }
+    Ok(align_control(value, min, max, step))
+}
+
 pub fn picture_mode(source: &IMFMediaSource, preset: (i32, i32), mode: PictureMode) -> Result<()> {
     unsafe {
         let amp: IAMVideoProcAmp = source.cast()?;
         match mode {
             PictureMode::Text => {
-                let (brightness, contrast) = preset;
+                let brightness = text_value(&amp, VideoProcAmp_Brightness, preset.0)?;
+                let contrast = text_value(&amp, VideoProcAmp_Contrast, preset.1)?;
                 amp.Set(
                     VideoProcAmp_Brightness.0,
                     brightness,

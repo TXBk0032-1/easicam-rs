@@ -266,7 +266,7 @@ impl Connection {
             let mut handle = open(GENERIC_READ | GENERIC_WRITE);
             if handle == INVALID_HANDLE_VALUE && allow_read_only {
                 crate::diagnostic!(
-                    "展台 HID write access refused ({}); keys only, no heartbeat or lamp sync",
+                    "展台 HID 写入被拒绝（{}），仅读取按键，停用心跳和灯光同步",
                     Error::from_thread()
                 );
                 writable = false;
@@ -309,9 +309,7 @@ unsafe fn report_caps(handle: HANDLE, pid: u16) -> Result<HIDP_CAPS> {
         if !HidD_GetAttributes(handle, &mut attrs)
             || (attrs.VendorID, attrs.ProductID) != (crate::camera::SEEWO_VID, pid)
         {
-            return Err(failure(
-                "Matched HID collection does not belong to this 展台 model",
-            ));
+            return Err(failure("HID 接口与展台型号不符"));
         }
         let mut preparsed = PHIDP_PREPARSED_DATA::default();
         if !HidD_GetPreparsedData(handle, &mut preparsed) {
@@ -471,7 +469,7 @@ fn run_session(
                     break;
                 }
                 if !send(command) {
-                    crate::diagnostic!("展台 HID handshake write failed: {command:02X?}");
+                    crate::diagnostic!("展台 HID 握手写入失败 {command:02X?}");
                 }
             }
         }
@@ -591,7 +589,7 @@ fn run_session(
             // 关闭触摸指示灯。下次打开指示灯时固件会恢复照明灯状态。
             let _ = send(&TOUCH_LED_OFF);
         } else if upgraded.is_none() {
-            crate::diagnostic!("展台 HID session lost; reopening");
+            crate::diagnostic!("展台 HID 会话中断，正在重新打开");
         }
         CloseHandle(read_event);
         CloseHandle(write_event);
