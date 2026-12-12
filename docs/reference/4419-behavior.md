@@ -97,7 +97,17 @@
 - `UI.InsertToEnDisplayToolBarItem`：图库侧栏入口，排序值 211；点击后将侧栏切换至 `SidebarStatus.InsertToEn`。在普通功能模块中，画布页数大于 1 时启用该入口。
 - `Business` 的图库发送命令：取 `ImagesViewModel.Images` 中选中的项目，先调用 `CommandHelper.CanInsertIntoEasiNote()`，可用时将 `OriginalImagePath` 列表传给 `EC.Communication.SendImageToEasinote`。
 - `Business` 中还有直播拍照后发送的异步链路：先检查接收能力，调用 `CaptureImage()`，成功得到照片路径后发送；返回 `Success` 或 `CmdSuccess` 时报告成功。
-- `API.ICommunication` 定义发送照片列表及激活白板等通信接口。接收协议的具体封装在后续实现计划前继续追踪。
+- `API.ICommunication` 定义发送照片列表及激活白板等通信接口。
+
+### 白板 5 拉起与回送
+
+核对版本为 [希沃白板 5.2.4.12240](https://e.seewo.com/product/EasiNote) 和 [展台 2.1.0.4419](https://e.seewo.com/product/EasiCamera)。以下来自安装包静态核对，课堂设备仍需实测。
+
+- 白板的 `EasiNote.Customs.dll` 提供注册表路径与进程名。`EasiNote.UI.dll` 读取 32 位视图 `HKLM\Software\Seewo\EasiCamera` 下的 `ExePath`，先检查文件存在。直接启动时传 `-from en5`。入口可用性检查还会枚举视频输入设备。可用 `reg query "HKLM\Software\Seewo\EasiCamera" /v ExePath /reg:32` 核对。
+- 如果已有名为 `EasiCamera` 的进程，白板改向其主窗口投递消息 32770，参数为 1、0。保留本程序名 `easicam.exe`，由启动器通过已有管道唤起常驻实例。不要把程序改名为 `EasiCamera.exe`。守护进程的 `-call_from_background 1` 单独使用时按普通启动处理。
+- 原版 `ArgumentEngine` 和 `InstanceType` 定义了 `en5`、`en3`、`en3C`、`default`。本项目仅确认了白板 5 的入口查找方式，识别旧版参数不代表旧版接收协议已验证。
+- 本机 3123 服务收到带 `EasiCamera` 标记的插图请求（65），响应（20）的首项为字符串 `1` 时表示接受转发。白板业务层的 `MediaLinkCommand.InsertPictureCallback` 再检查文件并调用 `CameraSnapshotsHelper.SnapShotToSlide`。激活请求（31）使用空参数对象序列化结果 `null`，激活失败不撤销已确认的照片。
+- 实机验收请覆盖冷启动、窗口已打开且已有笔迹、最小化后再拉起、直播与相册各发送一次、退出白板后发送失败、桌面重新打开、卸载还原。记录白板版本、是否成功插入及是否回到原课件。
 
 ## 8. 守护进程 EasiCameraGuardian
 
@@ -106,17 +116,17 @@
 - 不打开摄像头视频，只打开各型号希沃展台的 HID 接口（VID 0x1FF7；SC06 为 PID 0x0F51、0x0F8D），读按键报告，并通过 Remoting 把 Key1–Key5、灯状态转发给原版。
 - 以下三种情况调用 `StartEasiCamera`：
   - 实体键 Key3（报告 `BB CC 01 03`，即我们映射的“最小化／恢复”键）；
-  - 希沃白板等程序经 `CommunicationManager.ProjectionKeyPressed` 发来的“展台”请求；
+  - `CommunicationManager.ProjectionKeyPressed` 上报的投影键事件（白板 5 的工具栏入口另见第 7 节）；
   - SC13 镜头盖打开（镜头盖关闭时 `StopEasiCamera` 关闭原版窗口）。
 - `StartEasiCamera`：只在 `EasiCamera` 进程不存在（或是上次被它关掉的那个进程）时，启动同目录的 `EasiCamera.exe -call_from_background 1`，并向各型号发送 `SetTouchLedFlash`（`AA BB CC 03 02 01 00 02`）；500 ms 内不重复触发。
-- 原版退出后恢复监听白板请求。
+- 原版退出后恢复监听投影键事件。
 
 ### 与本程序的冲突（待定）
 
 我们的程序常驻时，原版进程不存在，守护进程仍在运行：
 
 - 按展台 Key3：我们显示或最小化／恢复窗口，同时守护进程拉起原版，两者争用摄像头——原版报设备占用，或抢走我们的画面。
-- 在希沃白板点“展台”：打开的是原版，而不是我们。
+- 未关联白板入口时，点击“展台”仍会启动原版。
 - 拉起原版时发送的触控指示灯闪烁命令，也会作用在我们正在控制的设备上。
 
 处理方式取决于以哪个程序为主，尚未决定：

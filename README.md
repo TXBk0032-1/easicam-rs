@@ -55,11 +55,21 @@ cargo build --release
 | --- | --- |
 | `easicam.exe` / `easicam.exe show` | 显示窗口，必要时启动常驻进程 |
 | `easicam.exe --debug` / `easicam.exe show --debug` | 显示窗口并开启本次直播的性能统计 |
+| `easicam.exe -from en5` | 希沃白板 5 的实际启动参数，兼容 `en3` 和 `en3C` 来源标记 |
 | `easicam.exe show-from-whiteboard` | 测试白板启动模式，显示相册侧栏的「发送白板」 |
 | `easicam.exe resident` | 直接运行常驻进程，供启动器或诊断使用 |
 | `easicam.exe status` | 查询常驻进程是否响应 |
 | `easicam.exe release` | 请求释放摄像头，供旧版展台接管 |
 | `easicam.exe quit` | 请求退出常驻进程 |
+
+## 从希沃白板 5 打开展台
+
+1. 选择 **为所有用户安装**，勾选 **让希沃白板 5 的「展台」打开 EasiCam**。此选项首次安装默认关闭，影响整台电脑。`/CURRENTUSER` 安装不修改白板入口。
+2. 退出正在运行的原版 `EasiCamera.exe`，连接摄像头，重启白板并进入授课。点击「展台」，打开相册侧栏。即使 EasiCam 已常驻或已有窗口，也会切到白板模式并保留当前会话。
+3. 直播时点「发送白板」抓拍，或选中照片发送原图。白板服务确认后，展台请求激活白板并最小化。拒收或超时时保留展台窗口，原照片仍可重试，未确认的抓拍不会加入相册。服务确认只表示已接受转发，实际插入结果请在课件中核对。
+4. 从桌面重新打开恢复普通模式，隐藏「发送白板」。重新运行安装包取消勾选或卸载，可恢复原来的入口。若其他软件已改写入口，卸载会保留它的新设置。
+
+白板 5.2.4.12240 会优先通知正在运行的原版展台。安装程序不关闭原版进程，也不改动原版守护程序的自启。若点击后仍出现原版，先完整退出原版，再检查 [联动说明与验收步骤](docs/reference/4419-behavior.md#7-发送到希沃白板)。
 
 ## 与原版切换
 
@@ -109,7 +119,7 @@ cargo fmt --check
   ```
 
 - 设计与原版行为参考：[`docs/specs/doc-camera-design.md`](docs/specs/doc-camera-design.md)、[`docs/reference/4419-behavior.md`](docs/reference/4419-behavior.md)。
-- 日常构建和测试不需要安装包。CI（`.github/workflows/ci.yml`）在每次推送时只做格式、clippy、测试和 release 编译。
+- 日常构建和测试不需要安装包。Windows CI（`.github/workflows/ci.yml`）在主线推送、PR 和手动触发时执行格式检查、Clippy、测试、打包和白板入口安装测试。
 
 ### 发版
 
