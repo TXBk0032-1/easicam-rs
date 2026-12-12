@@ -58,7 +58,8 @@
 - 普通本地快照使用 `CurrentSnap.Clone()`，调用 `ImageHelper.SaveBitmapSourceAsJpg(bitmapSource, ImageHelper.ImageRotateFlipType, path)`。
 - `API.ImageHelper.ImageRotateFlipType` 根据直播画布旋转角度和水平翻转状态返回保存变换。因此原稿“与原版一致，不应用旋转”的描述应修正。
 - `Business` 拍照命令也检查 `IsCameraCaptureImageByTrigger`、是否有有效帧及 `CanCaptureStillImage`，支持时走硬件抓拍。
-- 原版存在机型专用的校正拍照分支。重写版的普通拍照取直播帧，见[展台能力表与校正验收](presenter-compatibility.md)。
+- 4419 的 WPFMediaKit 在 VideoCapturePlayer 中查找 PinCategory.Still，通过 IAMStreamConfig 配置，并把该引脚接到独立 SampleGrabber。CaptureStillImage 防止重入，启动超时监视器后调用 IAMVideoControl.SetMode，参数为 8（Trigger）。播放器默认超时 5000 ms。
+- TrapezoidCalibrateService 在支持 StillPin 时另外按 GetCaptureCamResolution 标定，照片使用 GEOMETRY_RECTIFY_TABLE_Capture.dat。重写版通过 Windows 系统 DirectShow 双引脚和自有 A4 校正实现，见[展台能力表与校正验收](presenter-compatibility.md)。
 - `Business.ImageService.CopyImage` 将导入文件复制到管理目录，生成带时间和 GUID 的新名字。
 - `API.ImageHelper.DeleteImage` 删除管理的原图和缩略图文件。
 - `Business.ImageService.SaveImage` 提供 PNG 保存对话框；`SaveImages` 提供多图保存至文件夹。
