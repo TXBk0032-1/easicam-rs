@@ -180,6 +180,7 @@ pub struct SignalSource {
 pub struct Shared {
     pub frame: Mutex<Option<LiveFrame>>,
     pub perf_logging: AtomicBool,
+    pub detailed_logging: AtomicBool,
     pub link: Mutex<Option<OpenCamera>>,
     pub controls: Mutex<Option<Sender<(usize, DeviceCommand)>>>,
     pub devices: Mutex<Vec<SignalSource>>,
@@ -187,6 +188,12 @@ pub struct Shared {
     pub formats: Mutex<Vec<(u32, u32)>>,
     pub status: Mutex<String>,
 }
+impl Shared {
+    pub(crate) fn logging_enabled(&self) -> bool {
+        self.detailed_logging.load(Ordering::Relaxed) || self.perf_logging.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct ViewHandle(isize);
 impl ViewHandle {
@@ -338,6 +345,7 @@ enum SettingChange {
     SoftwareFocus(bool),
     FocusCalibration(String, i32),
     Retention(Option<u32>),
+    DetailedLogging(bool),
     PhotoFolder(PathBuf),
 }
 
@@ -356,6 +364,7 @@ impl SettingChange {
                     .positions
                     .insert(device.clone(), *value);
             }
+            Self::DetailedLogging(value) => settings.detailed_logging = *value,
             Self::Retention(days) => settings.retention_days = *days,
             Self::PhotoFolder(path) => settings.photo_dir = path.clone(),
         }
@@ -1512,7 +1521,7 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                         }
                         let ink = ui.touches.role(id) == Some(Role::Ink)
                             || (msg == WM_POINTERUP && was_ink);
-                        if ink && !canceled && ui.shared.perf_logging.load(Ordering::Relaxed) {
+                        if ink && !canceled && ui.shared.logging_enabled() {
                             let time = samples[0].time;
                             ui.ink_at = Some(ui.ink_at.map_or(time, |at| at.min(time)));
                         }
@@ -1877,7 +1886,8 @@ impl Ui {
             return;
         }
         let camera = self.shared.link.lock().unwrap();
-        let settings = self.effective_settings().software_focus;
+        let effective = self.effective_settings();
+        let settings = effective.software_focus;
         let focus = settings_window::FocusDisplay {
             state: camera.as_ref().and_then(|camera| camera.focus),
             failed: camera.as_ref().is_some_and(|camera| camera.focus_error),
@@ -1888,7 +1898,12 @@ impl Ui {
                 .and_then(|camera| settings.saved_position(&camera.path)),
         };
         drop(camera);
-        settings_window::sync(&self.model, &self.store.data_dir().to_string_lossy(), focus);
+        settings_window::sync(
+            &self.model,
+            &self.store.data_dir().to_string_lossy(),
+            focus,
+            effective.detailed_logging,
+        );
     }
 
     fn save_focus_calibration(&mut self, hwnd: HWND) {
@@ -2232,8 +2247,7 @@ impl Ui {
             // 定格时仍保留最新直播帧，恢复直播时再上传。
             return;
         }
-        self.perf
-            .set_enabled(self.shared.perf_logging.load(Ordering::Relaxed));
+        self.perf.set_enabled(self.shared.logging_enabled());
         self.perf.count("frame taken");
         if self.upload {
             self.perf.count("replaced before drawn");
@@ -2379,6 +2393,14 @@ impl Ui {
                 }
                 WorkResult::SettingsWritten(generation, written) => {
                     if let Some(change) = self.pending_settings.pop_front() {
+                        if written.is_ok()
+                            && let SettingChange::DetailedLogging(enabled) = &change
+                        {
+                            self.shared
+                                .detailed_logging
+                                .store(*enabled, Ordering::Relaxed);
+                            crate::diagnostic!("详细日志启用：{enabled}");
+                        }
                         if written.is_ok()
                             && matches!(
                                 change,
@@ -2947,6 +2969,10 @@ impl Ui {
                     .then_some(180);
                 self.save_setting(hwnd, SettingChange::Retention(days));
             }
+            SetDetailedLogging(enabled) => {
+                self.save_setting(hwnd, SettingChange::DetailedLogging(enabled));
+                self.sync_settings_window();
+            }
             SetRetention(days) => {
                 self.save_setting(hwnd, SettingChange::Retention(Some(days as u32)));
             }
@@ -3368,8 +3394,7 @@ impl Ui {
         let Renderer::D2d(r) = &mut self.renderer else {
             return;
         };
-        self.perf
-            .set_enabled(self.shared.perf_logging.load(Ordering::Relaxed));
+        self.perf.set_enabled(self.shared.logging_enabled());
         let started = self.perf.start_timing();
         let measure_upload = started.is_some() && upload && live.is_some();
         if let Err(e) = unsafe {
@@ -4473,8 +4498,7 @@ fn wait_for_swap(hwnd: HWND, deadline: Instant) {
                 r.ready = waitable.is_none();
             }
             if waitable.is_some() && measured.is_none() {
-                ui.perf
-                    .set_enabled(ui.shared.perf_logging.load(Ordering::Relaxed));
+                ui.perf.set_enabled(ui.shared.logging_enabled());
                 measured = ui.perf.start_timing();
             }
         });
@@ -5981,6 +6005,19 @@ mod snapshot_tests {
         };
         let store = Store::at(root.join("config"), settings).unwrap();
         (root, store)
+    }
+
+    #[test]
+    fn detailed_logging_and_temporary_debug_are_independent() {
+        let shared = Shared::default();
+        assert!(!shared.logging_enabled());
+        shared.perf_logging.store(true, Ordering::Relaxed);
+        assert!(shared.logging_enabled());
+        shared.detailed_logging.store(true, Ordering::Relaxed);
+        shared.perf_logging.store(false, Ordering::Relaxed);
+        assert!(shared.logging_enabled());
+        shared.detailed_logging.store(false, Ordering::Relaxed);
+        assert!(!shared.logging_enabled());
     }
 
     #[test]

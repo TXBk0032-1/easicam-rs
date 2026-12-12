@@ -21,6 +21,7 @@ pub trait Platform {
     fn perform(&mut self, effect: Effect);
     /// 恢复已有窗口，保留当前拍摄和批注会话。
     fn raise_window(&mut self) {}
+    fn camera_retry(&self, _attempt: u32, _delay: Duration) {}
     fn set_perf_logging(&mut self, _enabled: bool) {}
     fn set_whiteboard_launch(&mut self, _from_whiteboard: bool) {}
     /// Answer `reply` with [`Command::Pong`] once the camera release queued
@@ -176,7 +177,10 @@ impl<P: Platform> Resident<P> {
         }
         for effect in self.machine.handle(event) {
             match effect {
-                Effect::ScheduleRetry(after) => self.retry_at = Some(Instant::now() + after),
+                Effect::ScheduleRetry(after) => {
+                    self.retry_at = Some(Instant::now() + after);
+                    self.platform.camera_retry(self.machine.attempt, after);
+                }
                 Effect::CancelRetry => self.retry_at = None,
                 other => self.platform.perform(other),
             }

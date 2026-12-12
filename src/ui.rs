@@ -110,6 +110,7 @@ pub enum Command {
     ToggleFrameRate,
     ToggleRetention,
     SetRetention(u16),
+    SetDetailedLogging(bool),
     ChangePhotoFolder,
     Light,
     Adjust,

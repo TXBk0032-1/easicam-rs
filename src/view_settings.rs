@@ -43,7 +43,7 @@ impl Page {
         match self {
             Self::Camera => 587,
             Self::Display => 275,
-            Self::Files => 300,
+            Self::Files => 438,
         }
     }
 }
@@ -93,6 +93,7 @@ enum Id {
     ChangePhotos,
     OpenData,
     Retention,
+    LogLevel,
     CameraTab = 200,
     DisplayTab,
     FilesTab,
@@ -156,7 +157,7 @@ struct Window {
     font: HFONT,
     heading_font: HFONT,
     scroll: i32,
-    choices: [(Id, Choices); 5],
+    choices: [(Id, Choices); 6],
     focus: Option<FocusDisplay>,
     ink_pressure: Option<u8>,
     camera_open: bool,
@@ -293,7 +294,7 @@ fn select_page(hwnd: HWND, page: Page) {
     }
 }
 
-pub(super) fn sync(model: &Model, data_path: &str, focus: FocusDisplay) {
+pub(super) fn sync(model: &Model, data_path: &str, focus: FocusDisplay, detailed: bool) {
     with_window(|window| {
         window.camera_open = model.current_camera.is_some() && model.is_live;
         window.combo(
@@ -351,6 +352,15 @@ pub(super) fn sync(model: &Model, data_path: &str, focus: FocusDisplay) {
             ));
         }
         window.combo(Id::Retention, retention, true, "");
+        window.combo(
+            Id::LogLevel,
+            vec![
+                (Command::SetDetailedLogging(false), "普通".into(), !detailed),
+                (Command::SetDetailedLogging(true), "详细".into(), detailed),
+            ],
+            true,
+            "",
+        );
         window.text_if_changed(Id::Photos, &model.storage_path);
         window.text_if_changed(Id::Data, data_path);
         window.update_focus(focus);
@@ -376,6 +386,7 @@ impl Window {
                 Id::Rate,
                 Id::Theme,
                 Id::Retention,
+                Id::LogLevel,
             ]
             .map(|id| (id, Choices::default())),
             focus: None,
@@ -512,6 +523,15 @@ impl Window {
             ),
             (files, Label, None, "自动清理", [x, 259, 0, 24]),
             (files, Combo, Some(Id::Retention), "", [x, 283, 168, 175]),
+            (files, Label, None, "日志级别", [x, 328, 0, 24]),
+            (files, Combo, Some(Id::LogLevel), "", [x, 353, 168, 120]),
+            (
+                files,
+                Label,
+                None,
+                "详细日志记录采集、渲染、重连和对焦情况。",
+                [x, 392, 0, 46],
+            ),
         ] {
             window.add(instance, page, (kind, id, text, pos))?;
         }

@@ -107,6 +107,9 @@ impl LivePlatform {
         settings: crate::storage::Settings,
     ) -> io::Result<Self> {
         let shared = Arc::new(Shared::default());
+        shared
+            .detailed_logging
+            .store(settings.detailed_logging, Ordering::Relaxed);
         let view = View::spawn(inbox.clone(), shared.clone())?;
         let ui_heartbeat = Arc::new(Heartbeat::default());
         let (ui_watch_stop, stop) = channel();
@@ -182,6 +185,7 @@ impl LivePlatform {
                     focus_managed: false,
                     focus_search: None,
                     focus_restore: None,
+                    preview_started: Instant::now(),
                 }
                 .run(cmds)
             })?;
@@ -208,6 +212,12 @@ impl Platform for LivePlatform {
 
     fn set_perf_logging(&mut self, enabled: bool) {
         self.shared.perf_logging.store(enabled, Ordering::Relaxed);
+    }
+
+    fn camera_retry(&self, attempt: u32, delay: Duration) {
+        if self.shared.logging_enabled() {
+            crate::diagnostic!("camera retry attempt={attempt} delay={delay:?}");
+        }
     }
 
     fn set_whiteboard_launch(&mut self, from_whiteboard: bool) {
@@ -379,6 +389,7 @@ struct Capture {
     focus_managed: bool,
     focus_search: Option<Search>,
     focus_restore: Option<i32>,
+    preview_started: Instant,
 }
 
 #[derive(Default)]
@@ -444,6 +455,9 @@ fn long_frame_gap_restarts_stability_window() {
 
 impl Capture {
     fn send(&self, event: Event) {
+        if self.shared.logging_enabled() {
+            crate::diagnostic!("camera epoch={} event={event:?}", self.epoch);
+        }
         let _ = self.inbox.send(Msg::Event(event));
     }
 
@@ -602,6 +616,13 @@ impl Capture {
                 None => match self.read_one() {
                     Read::Frame => {
                         if std::mem::take(&mut awaiting_first) {
+                            if self.shared.logging_enabled() {
+                                crate::diagnostic!(
+                                    "camera epoch={} preview_to_first_frame={:?}",
+                                    self.epoch,
+                                    self.preview_started.elapsed()
+                                );
+                            }
                             self.send(Event::FirstFrame(self.epoch));
                             stability = Some(StreamStability::new(Instant::now()));
                         } else if stability
@@ -822,6 +843,7 @@ impl Capture {
             self.send(Event::DeviceFailed(self.epoch));
             return false;
         }
+        self.preview_started = Instant::now();
         if let Err(error) = self.cam.as_ref().unwrap().resume() {
             crate::diagnostic!("resume failed: {error}");
             self.send(Event::DeviceLost(self.epoch));
@@ -836,8 +858,7 @@ impl Capture {
         let (Some(cam), Some(session)) = (&self.cam, self.window_session) else {
             return Read::Lost;
         };
-        self.perf
-            .set_enabled(self.shared.perf_logging.load(Ordering::Relaxed));
+        self.perf.set_enabled(self.shared.logging_enabled());
         let pool = self
             .pool
             .get_or_insert_with(|| FramePool::new(POOL_FRAMES, cam.frame_len()));
@@ -980,12 +1001,19 @@ impl Capture {
                 return;
             }
             let Some(cam) = self.cam.as_ref() else { return };
+            let started = Instant::now();
             let result = if command == FocusCommand::Read {
                 Ok(())
             } else {
                 cam.set_focus(command)
             };
             let readback = cam.read_focus();
+            if self.shared.logging_enabled() {
+                crate::diagnostic!(
+                    "camera user_focus={command:?} readback={readback:?} elapsed={:?}",
+                    started.elapsed()
+                );
+            }
             for error in [result.as_ref().err(), readback.as_ref().err()]
                 .into_iter()
                 .flatten()
@@ -1076,6 +1104,7 @@ impl Capture {
         let Some(cam) = self.cam.as_ref() else {
             return (None, true);
         };
+        let started = Instant::now();
         let result = cam.set_focus(command);
         let state = cam.read_focus().ok();
         let failed = result.is_err()
@@ -1084,6 +1113,12 @@ impl Capture {
                 FocusCommand::Auto => state.mode != Some(crate::device_control::FocusMode::Auto),
                 _ => false,
             });
+        if self.shared.logging_enabled() {
+            crate::diagnostic!(
+                "camera focus={command:?} readback={state:?} elapsed={:?}",
+                started.elapsed()
+            );
+        }
         if failed {
             crate::diagnostic!("软件对焦写入或回读失败：{command:?}，{result:?}，{state:?}");
         }
@@ -1167,6 +1202,7 @@ impl Capture {
             return;
         }
         if was_streaming {
+            self.preview_started = Instant::now();
             match self.cam.as_ref().unwrap().resume() {
                 Ok(()) => {
                     *streaming = true;

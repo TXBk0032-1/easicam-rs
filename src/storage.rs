@@ -40,6 +40,7 @@ pub struct Settings {
     pub appearance: crate::theme::Appearance,
     pub software_focus: SoftwareFocusSettings,
     pub ink_pressure: u8,
+    pub detailed_logging: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +69,7 @@ impl Default for Settings {
             appearance: crate::theme::Appearance::default(),
             software_focus: SoftwareFocusSettings::default(),
             ink_pressure: 100,
+            detailed_logging: false,
         }
     }
 }
@@ -2363,6 +2365,28 @@ mod tests {
         for _ in 0..2 {
             let reopened = Store::at(root.join("config"), store.settings()).unwrap();
             assert!(reopened.load_recovery::<Vec<u8>>().unwrap().is_none());
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn logging_defaults_to_normal_and_persists() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!old.detailed_logging);
+        let (store, root) = temp_store();
+        for detailed_logging in [true, false] {
+            store
+                .save_settings(Settings {
+                    detailed_logging,
+                    ..store.settings()
+                })
+                .unwrap();
+            assert_eq!(
+                startup_settings(&root.join("config"))
+                    .unwrap()
+                    .detailed_logging,
+                detailed_logging
+            );
         }
         let _ = fs::remove_dir_all(root);
     }
