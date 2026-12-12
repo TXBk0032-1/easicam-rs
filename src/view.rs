@@ -67,6 +67,8 @@ use windows_numerics::Matrix3x2;
 #[path = "view_scan.rs"]
 mod scan;
 use scan::{SCAN_TIMER, WM_APP_SCAN};
+#[path = "view_settings.rs"]
+mod settings_window;
 
 pub const WM_APP_SHOW: u32 = WM_APP + 1;
 pub const WM_APP_HIDE: u32 = WM_APP + 2;
@@ -76,6 +78,7 @@ pub const WM_APP_DEVICE: u32 = WM_APP + 5;
 pub const WM_APP_RAISE: u32 = WM_APP + 10;
 const WM_APP_WORK: u32 = WM_APP + 6;
 pub(crate) const WM_APP_KEYS: u32 = WM_APP + 7;
+pub(crate) const WM_APP_FOCUS: u32 = WM_APP + 11;
 /// The video player has a new picture or status.
 const WM_APP_VIDEO: u32 = WM_APP + 8;
 const VIDEO_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -163,6 +166,8 @@ pub struct OpenCamera {
     pub path: String,
     pub epoch: u32,
     pub light: Arc<crate::device_control::LightState>,
+    pub focus: Option<crate::device_control::FocusState>,
+    pub focus_error: bool,
 }
 
 pub struct SignalSource {
@@ -329,6 +334,9 @@ enum SettingChange {
     Presenter(String),
     Resolution(u32, u32),
     HighFrameRate(bool),
+    InkPressure(u8),
+    SoftwareFocus(bool),
+    FocusCalibration(String, i32),
     Retention(Option<u32>),
     PhotoFolder(PathBuf),
 }
@@ -340,6 +348,14 @@ impl SettingChange {
             Self::Presenter(link) => settings.device_link = Some(link.clone()),
             Self::Resolution(w, h) => settings.resolution = Some((*w, *h)),
             Self::HighFrameRate(value) => settings.prefer_high_frame_rate = *value,
+            Self::InkPressure(strength) => settings.ink_pressure = *strength,
+            Self::SoftwareFocus(enabled) => settings.software_focus.enabled = *enabled,
+            Self::FocusCalibration(device, value) => {
+                settings
+                    .software_focus
+                    .positions
+                    .insert(device.clone(), *value);
+            }
             Self::Retention(days) => settings.retention_days = *days,
             Self::PhotoFolder(path) => settings.photo_dir = path.clone(),
         }
@@ -825,7 +841,7 @@ struct Ui {
     /// Model is rebuilt whenever the window hides.
     auto_brightness: bool,
     picture: crate::ui::PictureKind,
-    focus_auto: bool,
+    focus_pending: bool,
     /// The video page shown and its player; dropped when the page is left.
     player: Option<(u64, crate::video::Player)>,
     /// Ends of the playing video already handled.
@@ -990,7 +1006,7 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
             frozen: false,
             auto_brightness: true,
             picture: crate::ui::PictureKind::Image,
-            focus_auto: true,
+            focus_pending: false,
             player: None,
             player_ends: 0,
             playback_retry: PlaybackRetry::Available,
@@ -1008,8 +1024,10 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
     unsafe {
         let mut msg = MSG::default();
         'messages: while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            if !settings_window::translate(&msg) {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
             // 模态对话框退出且外层分发返回后，再按原顺序执行窗口操作。
             while let Some((message, wp, lp)) =
                 DEFERRED_LIFECYCLE.with(|pending| pending.borrow_mut().pop_front())
@@ -1303,6 +1321,38 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 });
                 LRESULT(0)
             }
+            WM_APP_FOCUS => {
+                with_ui(|ui| {
+                    ui.focus_pending = false;
+                    ui.sync_settings_window();
+                });
+                LRESULT(0)
+            }
+            settings_window::MESSAGE => {
+                for action in settings_window::take_actions() {
+                    with_ui(|ui| {
+                        if !ui.visible || !settings_window::is_open() {
+                            return;
+                        }
+                        match action {
+                            settings_window::Action::Command(command) => ui.command(hwnd, command),
+                            settings_window::Action::Focus(command) => ui.change_focus(command),
+                            settings_window::Action::SoftwareFocus(enabled) => {
+                                ui.save_setting(hwnd, SettingChange::SoftwareFocus(enabled));
+                                ui.sync_settings_window();
+                            }
+                            settings_window::Action::SaveCalibration => {
+                                ui.save_focus_calibration(hwnd)
+                            }
+                            settings_window::Action::InkPressure(strength) => {
+                                ui.save_setting(hwnd, SettingChange::InkPressure(strength));
+                                ui.sync_settings();
+                            }
+                        }
+                    });
+                }
+                LRESULT(0)
+            }
             WM_APP_WORK => {
                 with_ui(|ui| ui.work_results(hwnd));
                 LRESULT(0)
@@ -1515,10 +1565,6 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                         return;
                     }
                     let delta = (wp.0 >> 16) as i16 as i32;
-                    if ui.model.scroll_form_at(at.x as f32, at.y as f32, delta) {
-                        ui.invalidate(hwnd);
-                        return;
-                    }
                     if ui.model.over_sidebar(at.x as f32, at.y as f32) {
                         if ui.model.scroll(delta) {
                             ui.ensure_images();
@@ -1639,7 +1685,6 @@ impl Ui {
     fn picture_reset(&mut self) {
         self.auto_brightness = true;
         self.picture = crate::ui::PictureKind::Image;
-        self.focus_auto = true;
     }
     fn show(&mut self, hwnd: HWND, camera_session: usize) {
         if self.visible {
@@ -1729,6 +1774,8 @@ impl Ui {
         }
     }
     fn hidden(&mut self, hwnd: HWND) {
+        settings_window::close();
+        self.focus_pending = false;
         self.exit_scan(hwnd);
         self.visible = false;
         self.minimized = false;
@@ -1802,7 +1849,6 @@ impl Ui {
         self.model.frozen = self.frozen;
         self.model.auto_brightness = self.auto_brightness;
         self.model.picture = self.picture;
-        self.model.focus_auto = self.focus_auto;
         self.model.fullscreen = self.session.fullscreen_cell_id().is_some();
         self.model.add_enabled = self.session.comparison_active && self.session.cells().len() < 4;
         self.model.can_add_live = !self
@@ -1821,8 +1867,74 @@ impl Ui {
         self.model.retention_days =
             settings.retention_days.unwrap_or(180).min(u16::MAX as u32) as u16;
         self.model.prefer_high_frame_rate = settings.prefer_high_frame_rate;
+        self.model.ink_pressure = settings.ink_pressure.min(100);
         self.model.appearance = settings.appearance;
         self.model.storage_path = settings.photo_dir.display().to_string();
+        self.sync_settings_window();
+    }
+    fn sync_settings_window(&self) {
+        if !settings_window::is_open() {
+            return;
+        }
+        let camera = self.shared.link.lock().unwrap();
+        let settings = self.effective_settings().software_focus;
+        let focus = settings_window::FocusDisplay {
+            state: camera.as_ref().and_then(|camera| camera.focus),
+            failed: camera.as_ref().is_some_and(|camera| camera.focus_error),
+            pending: self.focus_pending,
+            experimental: settings.enabled,
+            saved_position: camera
+                .as_ref()
+                .and_then(|camera| settings.saved_position(&camera.path)),
+        };
+        drop(camera);
+        settings_window::sync(&self.model, &self.store.data_dir().to_string_lossy(), focus);
+    }
+
+    fn save_focus_calibration(&mut self, hwnd: HWND) {
+        if self.focus_pending
+            || !self.model.is_live
+            || !self.effective_settings().software_focus.enabled
+        {
+            return;
+        }
+        let camera = self.shared.link.lock().unwrap().clone();
+        let Some(camera) = camera else { return };
+        let Some(focus) = camera
+            .focus
+            .filter(|focus| !camera.focus_error && focus.matches_manual(focus.value))
+        else {
+            return;
+        };
+        self.save_setting(
+            hwnd,
+            SettingChange::FocusCalibration(
+                crate::layout::device_instance(&camera.path),
+                focus.value,
+            ),
+        );
+        self.sync_settings_window();
+    }
+    fn change_focus(&mut self, command: crate::device_control::FocusCommand) {
+        if self.focus_pending || !self.model.is_live {
+            return;
+        }
+        let camera = self.shared.link.lock().unwrap().clone();
+        let Some(camera) = camera else { return };
+        self.focus_pending = self
+            .shared
+            .controls
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|tx| {
+                tx.send((
+                    self.camera_session,
+                    DeviceCommand::Focus(command, camera.light),
+                ))
+                .is_ok()
+            });
+        self.sync_settings_window();
     }
     /// The video page shown, outside comparisons (whose cells show posters).
     fn video_page(&self) -> Option<&SavedPhoto> {
@@ -2035,6 +2147,7 @@ impl Ui {
                 r.clear_live();
             }
         }
+        self.sync_settings_window();
     }
     fn physical_keys(&mut self, hwnd: HWND) {
         use crate::device_keys::DeviceKey;
@@ -2094,6 +2207,9 @@ impl Ui {
         let resolution = Some((frame.width, frame.height));
         let resolution_changed = self.model.current_resolution != resolution;
         self.model.current_resolution = resolution;
+        if resolution_changed {
+            self.sync_settings_window();
+        }
         if self.frozen && self.current.is_some() {
             if resolution_changed {
                 self.invalidate(hwnd);
@@ -2263,10 +2379,32 @@ impl Ui {
                 }
                 WorkResult::SettingsWritten(generation, written) => {
                     if let Some(change) = self.pending_settings.pop_front() {
+                        if written.is_ok()
+                            && matches!(
+                                change,
+                                SettingChange::SoftwareFocus(_)
+                                    | SettingChange::FocusCalibration(..)
+                            )
+                        {
+                            let settings = self.store.settings().software_focus;
+                            let recalibrated = match &change {
+                                SettingChange::FocusCalibration(device, _) => Some(device.clone()),
+                                _ => None,
+                            };
+                            if let Some(tx) = self.shared.controls.lock().unwrap().as_ref() {
+                                let _ = tx.send((
+                                    self.camera_session,
+                                    DeviceCommand::SoftwareFocus(settings, recalibrated),
+                                ));
+                            }
+                        }
                         if self.visible && generation == self.generation {
                             match written {
                                 Ok(()) if matches!(change, SettingChange::PhotoFolder(_)) => {
                                     self.toast(hwnd, "照片保存位置已更新");
+                                }
+                                Ok(()) if matches!(change, SettingChange::FocusCalibration(..)) => {
+                                    self.toast(hwnd, "已保存桌面焦点");
                                 }
                                 Err(error) => {
                                     self.toast(hwnd, format!("{}：{error}", change.failure()))
@@ -2671,6 +2809,24 @@ impl Ui {
             SetAppearance(appearance) => {
                 self.save_setting(hwnd, SettingChange::Appearance(appearance));
             }
+            Settings | AppSettings => {
+                let page = if cmd == Settings {
+                    settings_window::Page::Camera
+                } else {
+                    settings_window::Page::Display
+                };
+                match settings_window::show(hwnd, page) {
+                    Ok(()) => {
+                        self.sync_settings_window();
+                        if page == settings_window::Page::Camera {
+                            self.change_focus(crate::device_control::FocusCommand::Read);
+                        }
+                    }
+                    Err(error) => self.toast(hwnd, format!("无法打开设置窗口：{error}")),
+                }
+                self.invalidate(hwnd);
+                return;
+            }
             SendToWhiteboard => {
                 if !self.model.from_whiteboard {
                     return;
@@ -2737,14 +2893,6 @@ impl Ui {
             SetMirror(on) => {
                 self.session.current_mut().transform.mirror = on;
             }
-            FocusAuto => {
-                self.focus_auto = true;
-                self.control(DeviceCommand::Focus(true))
-            }
-            FocusLock => {
-                self.focus_auto = false;
-                self.control(DeviceCommand::Focus(false))
-            }
             RetentionOff => {
                 if self.effective_settings().retention_days.is_some() {
                     self.command(hwnd, ToggleRetention);
@@ -2793,9 +2941,12 @@ impl Ui {
             }
             ChangePhotoFolder => {
                 let folder = self.effective_settings().photo_dir;
-                if let Some(path) =
-                    self.native_dialog(|| crate::dialogs::choose_folder(hwnd, &folder))
-                {
+                if let Some(path) = self.native_dialog(|| {
+                    crate::dialogs::choose_folder(
+                        settings_window::handle().unwrap_or(hwnd),
+                        &folder,
+                    )
+                }) {
                     self.save_setting(hwnd, SettingChange::PhotoFolder(path));
                 }
             }
@@ -2819,8 +2970,8 @@ impl Ui {
             StartScan(kind) => self.start_scan(hwnd, kind),
             ExitScan => self.exit_scan(hwnd),
             Rescan => self.rescan(hwnd),
-            PenColor(_) | PenWidth(_) | Menu | Mode(_) | OpenCountdown | Adjust | Settings
-            | AppSettings | TogglePanel | Custom(_) | OpenScan => {}
+            PenColor(_) | PenWidth(_) | Menu | Mode(_) | OpenCountdown | Adjust | TogglePanel
+            | Custom(_) | OpenScan => {}
         }
         self.snapshot.changed();
         self.sync_model();
@@ -2912,6 +3063,7 @@ impl Ui {
             },
             color: self.model.pen_color,
             width: self.model.pen_stroke_px(),
+            ink_pressure: self.model.ink_pressure,
             eraser: eraser_px(self.screen_width),
             palm_boost: if self.screen_width < 2000.0 { 1.2 } else { 1.0 },
             dip: self.model.metrics.radius / crate::theme::Metrics::BASE.radius,
@@ -4514,14 +4666,18 @@ impl<'a> InkView<'a> {
         tip: Option<Point>,
     ) -> Vec<Vec<(f32, f32)>> {
         taper_ink_start(ink, s.width * self.scale, s.start_distance * self.scale);
-        // 预测点只延长当前轮廓，末端收细，真实采样的轮廓保持稳定。
-        if let (Some(t), Some(&(x, y, radius))) = (tip, ink.last())
-            && ink.len() > 1
-            && (t.x - x).hypot(t.y - y) > INK_TOLERANCE
-        {
-            ink.push((t.x, t.y, radius * 0.2));
-        }
+        extend_ink_tip(ink, tip);
         crate::canvas::stroke_outline(ink, INK_TOLERANCE)
+    }
+}
+
+fn extend_ink_tip(ink: &mut Vec<(f32, f32, f32)>, tip: Option<Point>) {
+    // 预测点只延长当前轮廓，末端收细。
+    if let (Some(t), Some(&(x, y, radius))) = (tip, ink.last())
+        && ink.len() > 1
+        && (t.x - x).hypot(t.y - y) > INK_TOLERANCE
+    {
+        ink.push((t.x, t.y, radius * 0.2));
     }
 }
 
@@ -4535,7 +4691,10 @@ struct ActiveStroke {
     curve: crate::canvas::LiveSmoothing,
     scratch: Vec<(f32, f32, f32)>,
     tip: Option<Point>,
-    geometry: Option<ID2D1PathGeometry>,
+    sections: Vec<Option<ID2D1Geometry>>,
+    cut: usize,
+    geometry_groups: Option<bool>,
+    geometry: Option<ID2D1Geometry>,
     too_complex: bool,
 }
 
@@ -4557,6 +4716,9 @@ impl ActiveInk {
             curve: crate::canvas::LiveSmoothing::new(INK_TOLERANCE),
             scratch: Vec::new(),
             tip: None,
+            sections: Vec::new(),
+            cut: 0,
+            geometry_groups: None,
             geometry: None,
             too_complex: false,
         };
@@ -4578,15 +4740,16 @@ impl ActiveInk {
         cached
             .curve
             .extend((cached.samples..count).map(|i| view.sample(s, i)));
-        cached.curve.write_to(&mut cached.scratch);
         cached.samples = count;
         cached.tip = tip;
-        let outline = view.finish_outline(&mut cached.scratch, s, tip);
-        cached.geometry = c.path_geometry(&outline, D2D1_FILL_MODE_WINDING);
+        cached.geometry =
+            cached.build_geometry(c, s.width * view.scale, s.start_distance * view.scale);
         if let Some(geometry) = &cached.geometry {
             c.fill_geometry(geometry, Color(s.color));
+        } else {
+            view.stroke(c, s, tip);
         }
-        if cached.curve.point_count() > PREFIX_VERTICES {
+        if cached.curve.stable().len() > PREFIX_VERTICES {
             // 极端的密集转折仍按原算法绘制，长时间保留的几何数据有上限。
             *cached = new();
             cached.too_complex = true;
@@ -4594,29 +4757,129 @@ impl ActiveInk {
     }
 }
 
-fn taper_ink_start(ink: &mut Vec<(f32, f32, f32)>, width: f32, start_distance: f32) {
+impl ActiveStroke {
+    fn build_geometry(
+        &mut self,
+        canvas: &D2dCanvas<'_>,
+        width: f32,
+        start_distance: f32,
+    ) -> Option<ID2D1Geometry> {
+        if self.geometry_groups == Some(false) {
+            return self.whole_geometry(canvas, width, start_distance);
+        }
+        use crate::canvas::stroke_outline_chunk;
+        const CHUNK_POINTS: usize = 64;
+        let xy = |p: [f32; 3]| (p[0], p[1]);
+        let gap = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        let stable = self.curve.stable();
+        let mut end = self.cut + CHUNK_POINTS;
+        while end + 1 < stable.len() {
+            // 不在重合点组内切开。两侧各保留一个稳定点用于计算接缝法线。
+            if gap(stable[end - 1], stable[end]) < 1e-3 || gap(stable[end], stable[end + 1]) < 1e-3
+            {
+                end += 1;
+                continue;
+            }
+            self.scratch.clear();
+            self.scratch
+                .extend(stable[self.cut..=end].iter().map(|&[x, y, r]| (x, y, r)));
+            if self.sections.is_empty()
+                && !taper_ink_start(&mut self.scratch, width, start_distance)
+            {
+                end += CHUNK_POINTS;
+                continue;
+            }
+            let before = self.cut.checked_sub(1).map(|i| xy(stable[i]));
+            let outline = stroke_outline_chunk(
+                &self.scratch,
+                INK_TOLERANCE,
+                before,
+                Some(xy(stable[end + 1])),
+            );
+            let path = canvas.path_geometry(&outline, D2D1_FILL_MODE_WINDING)?;
+            self.sections.push(Some(path.into()));
+            self.cut = end;
+            end += CHUNK_POINTS;
+        }
+
+        let before = self.cut.checked_sub(1).map(|i| xy(stable[i]));
+        self.curve.write_from(self.cut, &mut self.scratch);
+        if self.sections.is_empty() {
+            taper_ink_start(&mut self.scratch, width, start_distance);
+        }
+        extend_ink_tip(&mut self.scratch, self.tip);
+        let outline = stroke_outline_chunk(&self.scratch, INK_TOLERANCE, before, None);
+        let tail = canvas.path_geometry(&outline, D2D1_FILL_MODE_WINDING)?;
+        if self.sections.is_empty() {
+            return Some(tail.into());
+        }
+        // 同一次填充合成全部片段，避免半透明笔迹在接缝或折返时叠色。
+        self.sections.push(Some(tail.into()));
+        let group = unsafe {
+            canvas.ctx.GetFactory().and_then(|factory| {
+                factory.CreateGeometryGroup(D2D1_FILL_MODE_WINDING, &self.sections)
+            })
+        };
+        self.sections.pop();
+        if self.geometry_groups.is_none() {
+            // 部分兼容层能创建组，却没有实现组的填充。只在首组检查其面积。
+            self.geometry_groups = Some(group.as_ref().is_ok_and(|group| unsafe {
+                group
+                    .ComputeArea(None, INK_TOLERANCE)
+                    .is_ok_and(|area| area > 0.0)
+            }));
+            if self.geometry_groups == Some(false) {
+                self.sections.clear();
+                self.cut = 0;
+                return self.whole_geometry(canvas, width, start_distance);
+            }
+        }
+        group.ok().map(Into::into)
+    }
+
+    fn whole_geometry(
+        &mut self,
+        canvas: &D2dCanvas<'_>,
+        width: f32,
+        start_distance: f32,
+    ) -> Option<ID2D1Geometry> {
+        self.curve.write_from(0, &mut self.scratch);
+        taper_ink_start(&mut self.scratch, width, start_distance);
+        extend_ink_tip(&mut self.scratch, self.tip);
+        let outline = crate::canvas::stroke_outline(&self.scratch, INK_TOLERANCE);
+        canvas
+            .path_geometry(&outline, D2D1_FILL_MODE_WINDING)
+            .map(Into::into)
+    }
+}
+
+fn taper_ink_start(ink: &mut Vec<(f32, f32, f32)>, width: f32, start_distance: f32) -> bool {
     let taper = ink_taper_width(width, INK_TOLERANCE);
     if start_distance >= taper {
-        return;
+        return true;
     }
-    let Some(&first) = ink.first() else { return };
+    let Some(&first) = ink.first() else {
+        return false;
+    };
     if !ink
         .iter()
         .skip(1)
         .any(|&(x, y, _)| (x - first.0).hypot(y - first.1) > INK_TOLERANCE)
     {
         // 轻点保留完整的圆点。
-        return;
+        return false;
     }
 
     let mut previous = first;
     let mut distance = start_distance;
     let mut full_width = None;
+    let mut complete = false;
     for (index, point) in ink.iter_mut().enumerate() {
         let original = *point;
         let segment = (point.0 - previous.0).hypot(point.1 - previous.1);
         let next = distance + segment;
         if next >= taper {
+            complete = true;
             // 快笔的首段可能跨过整个渐粗范围，在到达正常线宽处插入采样点。
             if next > taper {
                 let t = (taper - distance) / segment;
@@ -4638,6 +4901,7 @@ fn taper_ink_start(ink: &mut Vec<(f32, f32, f32)>, width: f32, start_distance: f
     if let Some((index, point)) = full_width {
         ink.insert(index, point);
     }
+    complete
 }
 
 /// Everything a frame shows.
@@ -5970,6 +6234,55 @@ mod d2d_tests {
                 draw(&mut o, Some(&mut active), i, None),
                 draw(&mut o, None, i, None)
             );
+            // 半透明笔迹折返并穿过自身。分块后的重叠区域仍只填充一次。
+            for n in 0..360 {
+                let angle = n as f32 * 0.045;
+                i.pen_append(
+                    1,
+                    Point {
+                        x: 158.0 + 72.0 * angle.sin(),
+                        y: 120.0 + 45.0 * (2.0 * angle).sin(),
+                    },
+                    Some((1.0 + angle.cos()) * 0.5),
+                );
+            }
+            let before = draw(&mut o, Some(&mut active), i, None);
+            let full = draw(&mut o, None, i, None);
+            let same_ink = |actual: &[u8], expected: &[u8]| {
+                let mut differing = Vec::new();
+                let mut covered = 0;
+                for (idx, (actual, expected)) in actual
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(expected.as_chunks::<4>().0)
+                    .enumerate()
+                {
+                    covered += usize::from(expected[0] != 0);
+                    assert!(actual[0] <= 117, "半透明笔迹的覆盖处出现了重复混色");
+                    if actual.iter().zip(expected).any(|(a, b)| a.abs_diff(*b) > 3) {
+                        differing.push((idx % w as usize, idx / w as usize, *actual, *expected));
+                    }
+                }
+                assert!(
+                    differing.len() <= covered / 200 + 8,
+                    "{} pixels differ, first: {:?}",
+                    differing.len(),
+                    &differing[..differing.len().min(12)]
+                );
+            };
+            same_ink(&before, &full);
+            let sections = active.0[&id].sections.clone();
+            assert_eq!(
+                sections.len() >= 3,
+                active.0[&id].geometry_groups == Some(true)
+            );
+            let tip = Some(p(136.0));
+            let predicted = draw(&mut o, Some(&mut active), i, tip);
+            let reference = draw(&mut o, None, i, tip);
+            same_ink(&predicted, &reference);
+            assert_eq!(active.0[&id].sections, sections);
+            assert_eq!(before, draw(&mut o, Some(&mut active), i, None));
         }
     }
 

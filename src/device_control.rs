@@ -54,19 +54,120 @@ pub fn brightness(source: &IMFMediaSource, step: i32) -> Result<()> {
     }
 }
 
-/// 对焦: automatic, or locked at the current distance (ECCommands.LockFocus).
-pub fn focus(source: &IMFMediaSource, auto: bool) -> Result<()> {
-    unsafe {
-        let control: IAMCameraControl = source.cast()?;
-        let (mut value, mut flags) = (0, 0);
-        control.Get(CameraControl_Focus.0, &mut value, &mut flags)?;
-        let flags = if auto {
-            CameraControl_Flags_Auto.0
-        } else {
-            CameraControl_Flags_Manual.0
-        };
-        control.Set(CameraControl_Focus.0, value, flags)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusCommand {
+    Read,
+    Auto,
+    Lock,
+    Manual(i32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusMode {
+    Auto,
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusRange {
+    pub min: i32,
+    pub max: i32,
+    pub step: i32,
+    pub auto: bool,
+    pub manual: bool,
+}
+
+impl FocusRange {
+    pub fn align(self, value: i32) -> i32 {
+        let min = i64::from(self.min);
+        let offset = i64::from(value.clamp(self.min, self.max)) - min;
+        let step = i64::from(self.step.max(1));
+        let index = ((offset + step / 2) / step).min((i64::from(self.max) - min) / step);
+        (min + index * step) as i32
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusState {
+    pub mode: Option<FocusMode>,
+    pub value: i32,
+    pub range: Option<FocusRange>,
+}
+
+impl FocusState {
+    pub(crate) fn matches_manual(self, value: i32) -> bool {
+        self.mode == Some(FocusMode::Manual)
+            && self.value == value
+            && self
+                .range
+                .is_some_and(|range| range.manual && range.align(value) == value)
+    }
+}
+
+fn focus_range(control: &IAMCameraControl) -> Result<FocusRange> {
+    let (mut min, mut max, mut step, mut default, mut caps) = (0, 0, 0, 0, 0);
+    unsafe {
+        control.GetRange(
+            CameraControl_Focus.0,
+            &mut min,
+            &mut max,
+            &mut step,
+            &mut default,
+            &mut caps,
+        )?;
+    }
+    if max < min {
+        return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+    }
+    Ok(FocusRange {
+        min,
+        max,
+        step: step.max(1),
+        auto: caps & CameraControl_Flags_Auto.0 != 0,
+        manual: caps & CameraControl_Flags_Manual.0 != 0,
+    })
+}
+
+pub fn read_focus(source: &IMFMediaSource) -> Result<FocusState> {
+    let control: IAMCameraControl = source.cast()?;
+    let (mut value, mut flags) = (0, 0);
+    unsafe {
+        control.Get(CameraControl_Focus.0, &mut value, &mut flags)?;
+    }
+    let mode = if flags & CameraControl_Flags_Auto.0 != 0 {
+        Some(FocusMode::Auto)
+    } else if flags & CameraControl_Flags_Manual.0 != 0 {
+        Some(FocusMode::Manual)
+    } else {
+        None
+    };
+    Ok(FocusState {
+        mode,
+        value,
+        range: focus_range(&control).ok(),
+    })
+}
+
+pub fn focus(source: &IMFMediaSource, command: FocusCommand) -> Result<()> {
+    let control: IAMCameraControl = source.cast()?;
+    let (value, flags) = match command {
+        FocusCommand::Read => return Ok(()),
+        FocusCommand::Auto | FocusCommand::Lock => {
+            let (mut value, mut flags) = (0, 0);
+            unsafe { control.Get(CameraControl_Focus.0, &mut value, &mut flags)? };
+            let flags = if command == FocusCommand::Auto {
+                CameraControl_Flags_Auto
+            } else {
+                CameraControl_Flags_Manual
+            };
+            (value, flags)
+        }
+        FocusCommand::Manual(value) => {
+            let range = focus_range(&control)?;
+            (range.align(value), CameraControl_Flags_Manual)
+        }
+    };
+    unsafe { control.Set(CameraControl_Focus.0, value, flags.0) }
 }
 
 /// 4419's "auto" for a picture setting (VideoProcAmpController
@@ -96,21 +197,33 @@ pub fn auto_brightness(source: &IMFMediaSource) -> Result<()> {
 /// power line frequency): auto exposure and focus, picture settings at their
 /// defaults, 50 Hz anti-flicker. Each setting is tried on its own; the names of
 /// the ones the device refused come back.
-pub fn start_preview(source: &IMFMediaSource) -> Vec<&'static str> {
+pub fn start_preview(source: &IMFMediaSource, saved_focus: Option<i32>) -> Vec<&'static str> {
     let mut failed = Vec::new();
     unsafe {
         match source.cast::<IAMCameraControl>() {
             Ok(control) => {
-                for (property, name) in [
-                    (CameraControl_Exposure, "exposure"),
-                    (CameraControl_Focus, "focus"),
-                ] {
-                    if control
-                        .Set(property.0, 0, CameraControl_Flags_Auto.0)
-                        .is_err()
+                if control
+                    .Set(CameraControl_Exposure.0, 0, CameraControl_Flags_Auto.0)
+                    .is_err()
+                {
+                    failed.push("exposure");
+                }
+                let restored = saved_focus.is_some_and(|value| {
+                    if focus(source, FocusCommand::Manual(value)).is_ok()
+                        && read_focus(source).is_ok_and(|state| state.matches_manual(value))
                     {
-                        failed.push(name);
+                        true
+                    } else {
+                        failed.push("saved focus");
+                        false
                     }
+                });
+                if !restored
+                    && control
+                        .Set(CameraControl_Focus.0, 0, CameraControl_Flags_Auto.0)
+                        .is_err()
+                {
+                    failed.push("focus");
                 }
             }
             Err(_) => failed.push("camera control"),
@@ -447,6 +560,21 @@ fn failure(message: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_focus_aligns_to_the_driver_steps_without_exceeding_the_maximum() {
+        let range = FocusRange {
+            min: -8,
+            max: 15,
+            step: 5,
+            auto: true,
+            manual: true,
+        };
+        assert_eq!(range.align(i32::MIN), -8);
+        assert_eq!(range.align(-1), -3);
+        assert_eq!(range.align(0), 2);
+        assert_eq!(range.align(i32::MAX), 12);
+    }
 
     fn chain(instance: &str) -> Vec<String> {
         vec![

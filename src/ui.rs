@@ -100,8 +100,6 @@ pub enum Command {
     SetFreeze(bool),
     SetMirror(bool),
     SetAppearance(Appearance),
-    FocusAuto,
-    FocusLock,
     RetentionOff,
     BrightnessDown,
     BrightnessUp,
@@ -291,8 +289,6 @@ enum Hit {
     Popup(Command),
     Photo(u64),
     SidebarList,
-    /// A drop-down box of the settings form.
-    Combo(ComboId),
     /// 色板 title row (drag to move) and its close button.
     PaletteTitle,
     PaletteClose,
@@ -360,14 +356,8 @@ impl PanelTransition {
     }
 }
 
-#[derive(Clone, Copy)]
-enum ScrollTarget {
-    Sidebar(Tab),
-    Dropdown,
-}
-
 struct ListTouch {
-    target: ScrollTarget,
+    tab: Tab,
     row_h: f32,
     start_y: f32,
     steps: isize,
@@ -414,15 +404,12 @@ pub struct Model {
     pub no_camera_hint: bool,
     pub auto_brightness: bool,
     pub picture: PictureKind,
-    pub focus_auto: bool,
     /// 画面锁定: the live picture holds its last frame.
     pub frozen: bool,
     pub mirrored: bool,
     /// The open camera is a Seewo presenter (lamp, 情景模式, keys).
     pub camera_is_seewo: bool,
     pub current_resolution: Option<(u32, u32)>,
-    combo_open: Option<ComboId>,
-    combo_offset: usize,
     /// A just-captured photo whose thumbnail flashes (SlideEnphasizeEffectStoryBoard).
     emphasis: Option<(u64, Instant)>,
     popup: Option<Popup>,
@@ -439,6 +426,7 @@ pub struct Model {
     pub pen_color: u32,
     /// Stroke width in DIP.
     pub pen_width: u8,
+    pub ink_pressure: u8,
     /// Top-left of a 色板 the teacher dragged; None places it above the pen.
     palette_pos: Option<(f32, f32)>,
     /// Pointer offset inside the 色板 while its title row is dragged.
@@ -467,8 +455,6 @@ enum Popup {
     Pen,
     Eraser,
     Adjust,
-    Settings,
-    AppSettings,
     Countdown,
 }
 
@@ -504,13 +490,10 @@ impl Model {
             emphasis: None,
             auto_brightness: true,
             picture: PictureKind::Image,
-            focus_auto: true,
             frozen: false,
             mirrored: false,
             camera_is_seewo: false,
             current_resolution: None,
-            combo_open: None,
-            combo_offset: 0,
             popup: None,
             scroll_offset: 0,
             camera_scroll: 0,
@@ -522,6 +505,7 @@ impl Model {
             storage_path: String::new(),
             pen_color: palette::PEN_COLORS[0],
             pen_width: palette::PEN_WIDTHS[0],
+            ink_pressure: 100,
             palette_pos: None,
             palette_drag: None,
             overlay_opened: None,
@@ -1133,7 +1117,6 @@ impl Model {
         self.pressed = None;
         self.pressed_at = None;
         self.long_pressed = false;
-        self.combo_open = None;
         self.clear_drag_start = None;
         self.clear_drag_progress = 0.0;
         self.palette_pos = None;
@@ -1198,7 +1181,7 @@ impl Model {
     fn begin_press(&mut self, x: f32, y: f32, touch: bool) -> bool {
         let hit = self.hit_test(x, y);
         self.list_touch = if touch {
-            self.touch_list_at(x, y, hit)
+            self.touch_list_at(y, hit)
         } else {
             None
         };
@@ -1225,28 +1208,18 @@ impl Model {
         hit.is_some()
     }
 
-    fn touch_list_at(&self, x: f32, y: f32, hit: Option<Hit>) -> Option<ListTouch> {
-        let (target, row_h) = if let Some(list) = self.open_dropdown()
-            && list.rect.contains(x, y)
-        {
-            if list.max_offset == 0 {
-                return None;
-            }
-            (ScrollTarget::Dropdown, list.entries[0].0.h)
-        } else if let Some(tab) = self.panel
-            && matches!(hit, Some(Hit::Photo(_) | Hit::Camera(_) | Hit::SidebarList))
-        {
-            let sm = self.sidebar_metrics();
-            let row_h = match tab {
-                Tab::Photos => sm.thumb_h + sm.gap,
-                Tab::Cameras => self.camera_row_h(),
-            };
-            (ScrollTarget::Sidebar(tab), row_h)
-        } else {
+    fn touch_list_at(&self, y: f32, hit: Option<Hit>) -> Option<ListTouch> {
+        let tab = self.panel?;
+        if !matches!(hit, Some(Hit::Photo(_) | Hit::Camera(_) | Hit::SidebarList)) {
             return None;
+        }
+        let sm = self.sidebar_metrics();
+        let row_h = match tab {
+            Tab::Photos => sm.thumb_h + sm.gap,
+            Tab::Cameras => self.camera_row_h(),
         };
         Some(ListTouch {
-            target,
+            tab,
             row_h,
             start_y: y,
             steps: 0,
@@ -1289,33 +1262,18 @@ impl Model {
         if step == 0 {
             return false;
         }
-        match touch.target {
-            ScrollTarget::Sidebar(tab) => self.scroll_sidebar_rows(tab, step),
-            ScrollTarget::Dropdown => self
-                .open_dropdown()
-                .is_some_and(|list| self.scroll_dropdown_rows(&list, step.saturating_neg())),
-        }
+        let tab = touch.tab;
+        self.scroll_sidebar_rows(tab, step)
     }
 
     /// Finish a click. Returns a command the window must carry out.
     pub fn pointer_up(&mut self, x: f32, y: f32) -> Option<Command> {
         self.move_list_touch(y);
-        if self
-            .list_touch
-            .take()
-            .is_some_and(|touch| touch.scrolling && matches!(touch.target, ScrollTarget::Dropdown))
-        {
-            return None;
-        }
-        let combo = matches!(self.pressed, Some(Hit::Combo(_)));
+        self.list_touch = None;
         let before = self.overlay_key();
         self.palette_drag = None;
         let result = self.release(x, y);
         self.note_overlay(before);
-        // Any click other than on a drop-down box closes the open list.
-        if !combo {
-            self.combo_open = None;
-        }
         result
     }
 
@@ -1374,7 +1332,6 @@ impl Model {
                     cmd,
                     Command::Menu
                         | Command::Adjust
-                        | Command::Settings
                         | Command::Mode(Mode::Pen | Mode::Eraser)
                         | Command::OpenCountdown
                 ) {
@@ -1404,11 +1361,6 @@ impl Model {
                 None
             }
             Hit::PaletteTitle => None,
-            Hit::Combo(id) => {
-                self.combo_open = (self.combo_open != Some(id)).then_some(id);
-                self.combo_offset = 0;
-                None
-            }
             // 4419 NormalSlideMode: clicking the shown photo again deselects it and
             // goes back to the slide it was opened from, which is the live view.
             Hit::Photo(id) if !self.compare && self.selected_photo == Some(id) => {
@@ -1492,8 +1444,10 @@ impl Model {
                 self.transition_panel(now, tab, to);
             }
             Command::Adjust => self.popup = toggle_popup(self.popup, Popup::Adjust),
-            Command::Settings => self.popup = toggle_popup(self.popup, Popup::Settings),
-            Command::AppSettings => self.popup = Some(Popup::AppSettings),
+            Command::Settings | Command::AppSettings => {
+                self.popup = None;
+                return Some(cmd);
+            }
             // A tool with options: the first click selects it, a second click on
             // the selected tool (or a long press, see long_press_tick) opens them.
             Command::Mode(Mode::Pen) => self.select_tool(Mode::Pen, Popup::Pen),
@@ -1557,10 +1511,6 @@ impl Model {
             }
             Command::SetMirror(on) => {
                 self.mirrored = on;
-                return Some(cmd);
-            }
-            Command::FocusAuto | Command::FocusLock => {
-                self.focus_auto = cmd == Command::FocusAuto;
                 return Some(cmd);
             }
             Command::AutoBrightness | Command::BrightnessDown | Command::BrightnessUp => {
@@ -1699,7 +1649,7 @@ impl Model {
             ],
             Popup::Eraser => vec![(C::Clear, "滑动清除全部笔迹", Icon::Eraser)],
             // Forms and the 色板 have their own layouts.
-            Popup::Pen | Popup::Adjust | Popup::Settings | Popup::AppSettings => Vec::new(),
+            Popup::Pen | Popup::Adjust => Vec::new(),
         }
     }
 
@@ -1976,20 +1926,14 @@ impl Model {
                 .collect();
             l.menu = Some((rect, entries));
         }
-        if let Some(popup) = self.popup.filter(|_| self.form_open()) {
-            let anchor_command = match popup {
-                Popup::Adjust => Command::Adjust,
-                Popup::AppSettings => Command::Menu,
-                _ => Command::Settings,
-            };
-            if let Some(anchor) = l
+        if self.form_open()
+            && let Some(anchor) = l
                 .items
                 .iter()
-                .find(|(i, _)| self.items[*i].command == anchor_command)
+                .find(|(i, _)| self.items[*i].command == Command::Adjust)
                 .map(|(_, rect)| *rect)
-            {
-                l.form = Some(self.form_layout(popup, anchor, top - m.bottom_margin));
-            }
+        {
+            l.form = Some(self.form_layout(anchor, top - m.bottom_margin));
         }
         if self.popup == Some(Popup::Pen)
             && let Some(anchor) = l
@@ -2005,8 +1949,6 @@ impl Model {
                 Popup::Pen => Command::Mode(Mode::Pen),
                 Popup::Eraser => Command::Mode(Mode::Eraser),
                 Popup::Adjust => Command::Adjust,
-                Popup::Settings => Command::Settings,
-                Popup::AppSettings => Command::Menu,
                 Popup::Countdown => Command::OpenCountdown,
             };
             if let Some(anchor) = l
@@ -2906,12 +2848,10 @@ mod tests {
             ("light", Command::Light),
             ("minimize", Command::Minimize),
         ] {
-            for form in ["adjust", "settings"] {
-                click_item(&mut m, form);
-                assert!(m.layout().form.is_some(), "{form}");
-                assert_eq!(click_item(&mut m, item), Some(command));
-                assert_eq!(m.popup, None, "{item} left {form} open");
-            }
+            click_item(&mut m, "adjust");
+            assert!(m.layout().form.is_some());
+            assert_eq!(click_item(&mut m, item), Some(command));
+            assert_eq!(m.popup, None, "{item} 未收起画面调节");
         }
     }
 
@@ -2980,55 +2920,21 @@ mod tests {
         assert!(!m.menu_open);
     }
 
-    /// 左下角菜单里的「设置」打开设置表单，开在菜单按钮上方。
     #[test]
-    fn the_menu_opens_the_settings_above_itself() {
+    fn settings_entries_request_the_separate_window() {
         let mut m = model();
         click_item(&mut m, "menu");
         let (_, entries) = m.layout().menu.unwrap();
         assert_eq!(entries[0].0, Command::AppSettings);
         assert_eq!(entries[0].1, "设置");
-        let settings = entries[0].3;
-        assert_eq!(click(&mut m, centre(settings)), None);
+        assert_eq!(
+            click(&mut m, centre(entries[0].3)),
+            Some(Command::AppSettings)
+        );
         assert!(!m.menu_open);
-        assert_eq!(m.popup, Some(Popup::AppSettings));
-        let (menu_x, _) = center_of(&m, "menu");
-        let (toolbar_x, _) = center_of(&m, "settings");
-        let form = m.layout().form.expect("the form").rect;
-        let form_x = form.x + form.w / 2.0;
-        assert!(
-            (form_x - menu_x).abs() < (form_x - toolbar_x).abs(),
-            "{form:?} {menu_x} {toolbar_x}"
-        );
-        let labels: Vec<_> = m
-            .layout()
-            .form
-            .unwrap()
-            .labels
-            .iter()
-            .map(|l| l.1)
-            .collect();
-        assert_eq!(labels, ["数据目录", "主题", "照片位置", "自动清理"]);
-        let dark = form_control(&m, Hit::Popup(Command::SetAppearance(Appearance::Dark)));
-        assert_eq!(
-            click(&mut m, centre(dark)),
-            Some(Command::SetAppearance(Appearance::Dark))
-        );
-        let retention = form_control(&m, Hit::Combo(ComboId::Retention));
-        click(&mut m, centre(retention));
-        let choices = m.open_dropdown().unwrap().entries;
-        assert_eq!(
-            click(&mut m, centre(choices[0].0)),
-            Some(Command::RetentionOff)
-        );
-        assert!(!m.retention_enabled);
-        assert_eq!(m.popup, Some(Popup::AppSettings));
-
-        // 工具栏入口可直接打开图像设置。
-        click_item(&mut m, "settings");
-        assert_eq!(m.popup, Some(Popup::Settings));
-        let form = m.layout().form.expect("the form").rect;
-        assert!((form.x + form.w / 2.0 - toolbar_x).abs() < 1.0);
+        assert!(m.layout().form.is_none());
+        assert_eq!(click_item(&mut m, "settings"), Some(Command::Settings));
+        assert!(m.layout().form.is_none());
     }
 
     #[test]
@@ -3832,81 +3738,18 @@ mod tests {
     }
 
     #[test]
-    fn settings_form_drop_downs_pick_and_close() {
+    fn camera_settings_choices_track_the_active_device_and_resolution() {
         let mut m = model();
         m.cameras = vec![(0, "SC06".into()), (1, "USB Camera".into())];
         m.current_camera = Some(0);
         m.resolutions = vec![(1920, 1080), (1280, 720)];
         m.current_resolution = Some((1920, 1080));
-        click_item(&mut m, "settings");
-        let labels: Vec<_> = m
-            .layout()
-            .form
-            .unwrap()
-            .labels
-            .iter()
-            .map(|l| l.1)
-            .collect();
-        assert_eq!(labels, ["信号源", "对焦", "帧率", "分辨率"]);
-        let combo = form_control(&m, Hit::Combo(ComboId::Resolution));
-        assert_eq!(click(&mut m, centre(combo)), None);
-        let list = m.open_dropdown().expect("list");
-        assert_eq!(list.entries.len(), 2);
-        assert!(list.entries[0].3 && !list.entries[1].3);
-        assert!(list.rect.bottom() <= 760.0 && list.rect.y >= 0.0);
-        let pick = list.entries[1].0;
-        assert_eq!(
-            click(&mut m, centre(pick)),
-            Some(Command::SetResolution(1280, 720))
-        );
-        assert!(m.layout().form.unwrap().dropdown.is_none());
-        assert_eq!(m.popup, Some(Popup::Settings));
-        // A second click on the box closes its list again.
-        let cams = form_control(&m, Hit::Combo(ComboId::Camera));
-        click(&mut m, centre(cams));
-        assert!(m.layout().form.unwrap().dropdown.is_some());
-        click(&mut m, centre(cams));
-        assert!(m.layout().form.unwrap().dropdown.is_none());
-    }
-
-    #[test]
-    fn long_settings_dropdown_scrolls_to_the_last_choice() {
-        let mut m = Model::new(Metrics::for_window(192, 1280));
-        m.resize(1280.0, 720.0);
-        m.cameras = vec![(0, "SC06".into())];
-        m.current_camera = Some(0);
-        m.resolutions = (1..=20).map(|i| (i * 160, i * 90)).collect();
-        click_item(&mut m, "settings");
-        let combo = form_control(&m, Hit::Combo(ComboId::Resolution));
-        click(&mut m, centre(combo));
-
-        let list = m.open_dropdown().unwrap();
-        assert!(list.max_offset > 0);
-        assert!(list.rect.y >= 0.0 && list.rect.bottom() <= 720.0);
-        assert!(list.entries.last().unwrap().0.bottom() <= list.rect.bottom() + 0.01);
-        let (x, y) = centre(list.rect);
-        let row_h = list.entries[0].0.h;
-        assert!(!m.scroll_form_at(0.0, y, -120));
-        assert!(m.scroll_form_at(x, y, -120));
-        assert_eq!(m.open_dropdown().unwrap().offset, 1);
-
-        assert!(m.touch_down(x, y));
-        assert!(m.move_captured_pointer(x, y - row_h));
-        assert_eq!(m.pointer_up(x, y - row_h), None);
-        assert_eq!(m.open_dropdown().unwrap().offset, 2);
-
-        for _ in 0..list.max_offset {
-            assert!(m.scroll_form_at(x, y, -120));
-        }
-        let list = m.open_dropdown().unwrap();
-        assert_eq!(list.offset, list.max_offset);
-        assert_eq!(
-            click(&mut m, centre(list.entries.last().unwrap().0)),
-            Some(Command::SetResolution(3200, 1800)),
-        );
-        assert!(m.open_dropdown().is_none());
-        click(&mut m, centre(combo));
-        assert_eq!(m.open_dropdown().unwrap().offset, 0);
+        let cameras = m.combo_entries(ComboId::Camera);
+        let resolutions = m.combo_entries(ComboId::Resolution);
+        assert_eq!(cameras[1].0, Command::SelectCamera(1));
+        assert_eq!(resolutions[1].0, Command::SetResolution(1280, 720));
+        assert!(cameras[0].2 && !cameras[1].2);
+        assert!(resolutions[0].2 && !resolutions[1].2);
     }
 
     #[test]
@@ -3923,7 +3766,8 @@ mod tests {
                 let mut m = Model::new(Metrics::for_window(dpi, w));
                 m.resize(w as f32, h as f32);
                 m.camera_is_seewo = true;
-                for item in ["adjust", "settings"] {
+                {
+                    let item = "adjust";
                     click_item(&mut m, item);
                     let form = m.layout().form.expect(item);
                     let r = form.rect;
@@ -4102,15 +3946,15 @@ mod tests {
     #[test]
     fn popups_and_forms_are_drawn_in_the_top_layer() {
         let mut m = model();
-        click_item(&mut m, "settings");
+        click_item(&mut m, "adjust");
         m.show_toast("提示");
         let mut base = Recorder::default();
         m.draw_base(&mut base);
         let mut top = Recorder::default();
         m.draw_top(&mut top);
-        assert!(!base.ops.iter().any(|o| o.starts_with("text 信号源")));
+        assert!(!base.ops.iter().any(|o| o.starts_with("text 旋转")));
         assert!(!base.ops.iter().any(|o| o.starts_with("text 提示")));
-        assert!(top.ops.iter().any(|o| o.starts_with("text 信号源")));
+        assert!(top.ops.iter().any(|o| o.starts_with("text 旋转")));
         assert!(top.ops.iter().any(|o| o.starts_with("text 提示")));
     }
 
@@ -4137,11 +3981,6 @@ mod tests {
         assert_eq!(click(&mut m, centre(image)), Some(Command::ImageMode));
         let auto = form_control(&m, Hit::Popup(Command::AutoBrightness));
         assert_eq!(click(&mut m, centre(auto)), Some(Command::AutoBrightness));
-        click_item(&mut m, "adjust");
-        click_item(&mut m, "settings");
-        let focus = form_control(&m, Hit::Popup(Command::FocusAuto));
-        // Disabled without an open camera; a checked plain choice stays inert.
-        assert_eq!(click(&mut m, centre(focus)), None);
     }
 
     #[test]
@@ -4317,7 +4156,7 @@ mod tests {
         // Closing does not fade; opening another popup fades again.
         click_item(&mut m, "menu");
         assert!(!m.menu_open);
-        click_item(&mut m, "settings");
+        click_item(&mut m, "adjust");
         assert!(m.popup_fade_active());
         // Choices inside an open form do not restart it.
         m.overlay_opened = Some(Instant::now() - POPUP_FADE);

@@ -1,4 +1,4 @@
-# 推送与 Cargo.toml 一致的 vX.Y.Z 标签后，构建安装包并发布 GitHub Release。
+# 推送与 Cargo.toml 一致的版本标签后，构建安装包并发布 GitHub Release。
 name: Release
 
 on:
@@ -35,5 +35,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $version = $env:GITHUB_REF_NAME.Substring(1)
-          gh release create $env:GITHUB_REF_NAME "dist/EasiCam-Setup-$version.exe" `
-            --title "EasiCam $env:GITHUB_REF_NAME" --generate-notes --prerelease
+          $releaseArgs = @('--title', "EasiCam $env:GITHUB_REF_NAME", '--generate-notes', '--prerelease')
+          if ($version -eq '0.1.0-alpha.1') {
+            $releaseArgs = @('--title', 'EasiCam alpha0.1', '--prerelease', '--notes', @'
+          EasiCam 首个 Windows x64 Alpha 安装包，适用于 Windows 10 和 11。
+
+          - 提供直播、批注、拍照、相册、自动扫描和对比教学。
+          - 独立设置窗口支持手动焦点调节、驱动状态回读和默认关闭的实验性软件对焦。
+          - 在常用纸面高度标定后可恢复焦点，画面稳定且疑似偏焦时仅试探相邻步长。
+
+          本版本具有一定稳定性，建议在正式课堂使用前先在目标设备上试用。SC06 镜头的回位精度和微调效果仍待实机验证。
+          '@)
+          }
+          gh release create $env:GITHUB_REF_NAME "dist/EasiCam-Setup-$version.exe" @releaseArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

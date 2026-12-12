@@ -4,6 +4,9 @@
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
+#ifndef AppNumericVersion
+  #define AppNumericVersion AppVersion
+#endif
 #ifndef AppSource
   #error 请通过 scripts/release.ps1 构建安装包
 #endif
@@ -16,7 +19,8 @@ AppId={{4E63AD2D-6F1C-48C0-A0A7-3E5BE70723E0}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#AppNumericVersion}
+VersionInfoTextVersion={#AppVersion}
 VersionInfoDescription={#AppName} 安装程序
 DefaultDirName={autopf}\EasiCam
 DefaultGroupName={#AppName}

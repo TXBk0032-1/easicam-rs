@@ -97,7 +97,7 @@ impl D2dCanvas<'_> {
         }
     }
 
-    pub(crate) fn fill_geometry(&self, geometry: &ID2D1PathGeometry, color: Color) {
+    pub(crate) fn fill_geometry(&self, geometry: &ID2D1Geometry, color: Color) {
         if let Some(brush) = self.brush(color) {
             unsafe { self.ctx.FillGeometry(geometry, &brush, None) };
         }

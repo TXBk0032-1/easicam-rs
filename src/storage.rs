@@ -6,7 +6,7 @@
 use chrono::{DateTime, Local, NaiveDate};
 use image::{DynamicImage, GrayImage, ImageFormat, RgbImage, RgbaImage};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -38,6 +38,23 @@ pub struct Settings {
     pub prefer_high_frame_rate: bool,
     pub device_link: Option<String>,
     pub appearance: crate::theme::Appearance,
+    pub software_focus: SoftwareFocusSettings,
+    pub ink_pressure: u8,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoftwareFocusSettings {
+    pub enabled: bool,
+    pub positions: BTreeMap<String, i32>,
+}
+
+impl SoftwareFocusSettings {
+    pub fn saved_position(&self, path: &str) -> Option<i32> {
+        self.positions
+            .get(&crate::layout::device_instance(path))
+            .copied()
+    }
 }
 
 impl Default for Settings {
@@ -49,6 +66,8 @@ impl Default for Settings {
             prefer_high_frame_rate: true,
             device_link: None,
             appearance: crate::theme::Appearance::default(),
+            software_focus: SoftwareFocusSettings::default(),
+            ink_pressure: 100,
         }
     }
 }
@@ -2055,6 +2074,33 @@ fn lock_error<T>(_: std::sync::PoisonError<T>) -> io::Error {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn focus_calibration_is_opt_in_and_uses_the_device_instance() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!settings.software_focus.enabled);
+        let camera = r"\\?\usb#vid_1234&pid_5678#unit1#{old-interface}";
+        settings.software_focus.enabled = true;
+        settings
+            .software_focus
+            .positions
+            .insert(crate::layout::device_instance(camera), 65);
+        let json = serde_json::to_string(&settings).unwrap();
+        let reread: Settings = serde_json::from_str(&json).unwrap();
+        assert!(reread.software_focus.enabled);
+        assert_eq!(
+            reread
+                .software_focus
+                .saved_position(r"\\?\USB#VID_1234&PID_5678#UNIT1#{new-interface}"),
+            Some(65)
+        );
+        assert_eq!(
+            reread
+                .software_focus
+                .saved_position(r"\\?\usb#vid_1234&pid_5678#unit2#{new-interface}"),
+            None
+        );
+    }
 
     fn temp_store() -> (Store, PathBuf) {
         let unique = SystemTime::now()

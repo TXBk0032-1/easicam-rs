@@ -93,8 +93,9 @@ $metadata = cargo metadata --no-deps --locked --format-version 1
 if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed (exit $LASTEXITCODE)" }
 $version = ($metadata | ConvertFrom-Json).packages |
     Where-Object name -eq 'easicam' | Select-Object -ExpandProperty version
-if ($version -notmatch '^\d+\.\d+\.\d+$') {
-    throw "Version '$version' in Cargo.toml must be plain x.y.z for the installer"
+$numericVersion = ($version -split '[-+]', 2)[0]
+if ($numericVersion -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Version '$version' in Cargo.toml must have a numeric x.y.z core"
 }
 Write-Host "EasiCam $version" -ForegroundColor Green
 
@@ -107,7 +108,9 @@ if (-not $SkipChecks) {
     Step 'cargo test' { cargo test --locked }
 }
 $appSource = Build-ReleaseExecutable
-Step 'installer' { & $iscc /Q "/DAppVersion=$version" "/DAppSource=$appSource" packaging\easicam.iss }
+Step 'installer' {
+    & $iscc /Q "/DAppVersion=$version" "/DAppNumericVersion=$numericVersion" "/DAppSource=$appSource" packaging\easicam.iss
+}
 
 $setup = Join-Path $root "dist\EasiCam-Setup-$version.exe"
 $hash = (Get-FileHash $setup -Algorithm SHA256).Hash

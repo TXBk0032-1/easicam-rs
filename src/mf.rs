@@ -279,18 +279,28 @@ impl Camera {
         resolution: Option<(u32, u32)>,
         prefer_high_frame_rate: bool,
     ) -> Result<Self> {
-        Self::open_with_format(dev, |formats| {
+        Self::open_preview(dev, resolution, prefer_high_frame_rate, None)
+    }
+
+    pub(crate) fn open_preview(
+        dev: &VideoDevice,
+        resolution: Option<(u32, u32)>,
+        prefer_high_frame_rate: bool,
+        saved_focus: Option<i32>,
+    ) -> Result<Self> {
+        Self::open_with_format(dev, saved_focus, |formats| {
             let high = camera::high_frame_rate_for(&dev.link, prefer_high_frame_rate);
             camera::choose_format_with_settings(formats, resolution, high)
         })
     }
 
-    pub(crate) fn open_dynamic(dev: &VideoDevice) -> Result<Self> {
-        Self::open_with_format(dev, camera::choose_dynamic_format)
+    pub(crate) fn open_dynamic(dev: &VideoDevice, saved_focus: Option<i32>) -> Result<Self> {
+        Self::open_with_format(dev, saved_focus, camera::choose_dynamic_format)
     }
 
     fn open_with_format(
         dev: &VideoDevice,
+        saved_focus: Option<i32>,
         choose_format: impl FnOnce(&[Format]) -> Option<usize>,
     ) -> Result<Self> {
         unsafe {
@@ -305,13 +315,14 @@ impl Camera {
                 media: dev.activate.ActivateObject()?,
                 activate: dev.activate.clone(),
             };
-            Self::with_source(source, dev, choose_format)
+            Self::with_source(source, dev, saved_focus, choose_format)
         }
     }
 
     unsafe fn with_source(
         source: ActiveSource,
         dev: &VideoDevice,
+        saved_focus: Option<i32>,
         choose_format: impl FnOnce(&[Format]) -> Option<usize>,
     ) -> Result<Self> {
         unsafe {
@@ -326,7 +337,7 @@ impl Camera {
             };
             let (native, native_type) = &natives[i];
             reader.SetCurrentMediaType(STREAM, None, native_type)?;
-            let refused = device_control::start_preview(&source.media);
+            let refused = device_control::start_preview(&source.media, saved_focus);
             if !refused.is_empty() {
                 crate::diagnostic!("camera refused at start: {}", refused.join(", "));
             }
@@ -387,8 +398,12 @@ impl Camera {
         device_control::brightness(&self.source.media, step)
     }
 
-    pub fn set_focus(&self, auto: bool) -> Result<()> {
-        device_control::focus(&self.source.media, auto)
+    pub fn read_focus(&self) -> Result<device_control::FocusState> {
+        device_control::read_focus(&self.source.media)
+    }
+
+    pub fn set_focus(&self, command: device_control::FocusCommand) -> Result<()> {
+        device_control::focus(&self.source.media, command)
     }
 
     pub fn set_auto_brightness(&self) -> Result<()> {

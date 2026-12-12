@@ -86,6 +86,8 @@ pub struct Settings {
     pub color: u32,
     /// Ink width.
     pub width: f32,
+    /// 新笔画的压感强度百分比。
+    pub ink_pressure: u8,
     /// Eraser width and height, upright on screen.
     pub eraser: (f32, f32),
     /// Palm erasers are this much bigger again (the original makes them 1.2
@@ -128,6 +130,7 @@ struct Contact {
     tip: Predictor,
     /// 电磁笔最近的滤波值和有效采样时间。缺失样本不参与滤波。
     pressure: Option<(f32, f64)>,
+    ink_pressure: u8,
     /// When its last sample came, to predict only while it moves.
     arrived: Instant,
 }
@@ -163,6 +166,15 @@ fn pen_pressure(state: &mut Option<(f32, f64)>, sample: Sample) -> Option<f32> {
     }
     // 轻触有更多细线空间，保留中压和满压的既有笔宽。
     state.map(|(p, _)| 0.5 * p + 0.5 * p * p * (3.0 - 2.0 * p))
+}
+
+fn apply_pressure_strength(pressure: f32, strength: u8) -> f32 {
+    if strength >= 100 {
+        pressure
+    } else {
+        // 围绕中压笔宽缩放变化幅度，调低强度时收敛到所选笔宽。
+        0.5 + (pressure - 0.5) * (f32::from(strength) / 100.0)
+    }
 }
 
 /// `p` in the image of `region` as `t` shows it, and window pixels per image
@@ -415,6 +427,7 @@ impl Touches {
                 at: now,
                 tip: Predictor::default(),
                 pressure: None,
+                ink_pressure: settings.ink_pressure,
                 arrived: now,
             },
         );
@@ -479,8 +492,9 @@ impl Touches {
         match c.role {
             Role::Ink => {
                 let (q, scale) = to_image(&i.transform, &c.region, s.point);
-                let pressure = if c.device == Device::Pen {
+                let pressure = if c.device == Device::Pen && c.ink_pressure > 0 {
                     pen_pressure(&mut c.pressure, s)
+                        .map(|p| apply_pressure_strength(p, c.ink_pressure))
                 } else {
                     None
                 };
@@ -651,6 +665,7 @@ mod tests {
         tool: Tool::Pen,
         color: 0xFFFF0000,
         width: 4.0,
+        ink_pressure: 100,
         eraser: (40.0, 60.0),
         palm_boost: 1.0,
         dip: 1.0,
@@ -727,6 +742,35 @@ mod tests {
 
         t.down(&mut s, &PEN, r, 2, Device::Pen, sample(50.0, Some(0.0)));
         t.finish(&mut s, &PEN, 2, sample(60.0, None));
+        assert!(s.current().strokes[1].pressure.is_empty());
+    }
+
+    #[test]
+    fn pressure_strength_preserves_mid_width_and_is_fixed_for_a_stroke() {
+        assert_eq!(apply_pressure_strength(0.5, 50), 0.5);
+        assert_eq!(apply_pressure_strength(0.0, 50), 0.25);
+        assert_eq!(apply_pressure_strength(1.0, 50), 0.75);
+        let (mut s, r) = board();
+        let mut t = Touches::default();
+        let constant = Settings {
+            ink_pressure: 0,
+            ..PEN
+        };
+        let down = Sample {
+            pressure: Some(1.0),
+            ..at(100.0, 100.0, 0.0)
+        };
+        let up = Sample {
+            point: Point { x: 125.0, y: 100.0 },
+            time: 20.0,
+            ..down
+        };
+        t.down(&mut s, &PEN, r, 1, Device::Pen, down);
+        t.finish(&mut s, &constant, 1, up);
+        assert_eq!(s.current().strokes[0].pressure, [1.0, 1.0]);
+
+        t.down(&mut s, &constant, r, 2, Device::Pen, down);
+        t.finish(&mut s, &PEN, 2, up);
         assert!(s.current().strokes[1].pressure.is_empty());
     }
 
