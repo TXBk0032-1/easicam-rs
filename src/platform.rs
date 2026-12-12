@@ -10,6 +10,7 @@
 
 use crate::device_control::{FocusCommand, FocusState, LightState, PictureMode};
 use crate::device_keys::{KeyReceiver, LightAction};
+use crate::doc_scan::desk;
 use crate::ipc::Command;
 use crate::mf::{self, Camera, MfThread, Read};
 use crate::pool::FramePool;
@@ -77,6 +78,8 @@ pub enum DeviceCommand {
     /// 只对提交请求时打开的那一台设备读写。
     Focus(FocusCommand, Arc<LightState>),
     SoftwareFocus(SoftwareFocusSettings, Option<String>),
+    MeasureDesk(Arc<LightState>),
+    Desk(String, Option<desk::Corners>),
 }
 
 pub struct LivePlatform {
@@ -180,6 +183,8 @@ impl LivePlatform {
                     video_settings: settings.clone(),
                     picture_mode: None,
                     stalled: Default::default(),
+                    desk_map: None,
+                    measuring: None,
                     software_focus: settings.software_focus,
                     focus_managed: false,
                     focus_search: None,
@@ -384,6 +389,8 @@ struct Capture {
     video_settings: crate::storage::Settings,
     picture_mode: Option<PictureMode>,
     stalled: (String, Vec<crate::camera::Format>),
+    desk_map: Option<desk::DeskMap>,
+    measuring: Option<desk::Reference>,
     software_focus: SoftwareFocusSettings,
     focus_managed: bool,
     focus_search: Option<Search>,
@@ -511,6 +518,8 @@ impl Capture {
                     preview = PreviewDemand::default();
                 }
                 Some(Cmd::EndSession) => {
+                    self.stop_measuring();
+                    self.shared.scanning.store(false, Ordering::Release);
                     self.cancel_focus_probe();
                     self.window_session = None;
                     preview = PreviewDemand::default();
@@ -543,6 +552,34 @@ impl Capture {
                         if had_camera && self.cam.is_none() {
                             preview.requested = false;
                         }
+                    }
+                }
+                Some(Cmd::Control(_, DeviceCommand::Desk(key, corners))) => {
+                    if let Some(points) = corners {
+                        self.video_settings
+                            .desk_calibration
+                            .insert(key.clone(), points);
+                    } else {
+                        self.video_settings.desk_calibration.remove(&key);
+                    }
+                    if let Some(cam) = self.cam.as_ref()
+                        && self
+                            .shared
+                            .link
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|c| c.desk_key.as_ref() == Some(&key))
+                    {
+                        self.desk_map =
+                            corners.and_then(|q| desk::DeskMap::build(cam.width, cam.height, q));
+                        self.desk_status(if self.desk_map.is_some() {
+                            "已启用本分辨率的桌面校正。移动镜头后请重新标定。"
+                        } else if corners.is_none() {
+                            "已恢复原画。平放整张 A4 纸，四边留空后校正。"
+                        } else {
+                            "无法建立校正表，使用原画。"
+                        });
                     }
                 }
                 Some(Cmd::Control(_, DeviceCommand::SoftwareFocus(settings, recalibrated))) => {
@@ -746,8 +783,28 @@ impl Capture {
             focus.is_some_and(|state| saved_focus.is_some_and(|value| state.matches_manual(value)));
         // 部分驱动在开始出流时会重置模式。首帧后确认一次，再开始看画面。
         self.focus_restore = saved_focus;
+        let desk_key = cam
+            .presenter
+            .filter(|p| p.trapezoid)
+            .map(|_| desk::key(&dev.link, cam.width, cam.height));
+        let saved = desk_key
+            .as_ref()
+            .and_then(|k| self.video_settings.desk_calibration.get(k));
+        self.desk_map = saved.and_then(|q| desk::DeskMap::build(cam.width, cam.height, *q));
+        let desk_status = if desk_key.is_none() {
+            ""
+        } else if self.desk_map.is_some() {
+            "已启用本分辨率的桌面校正。移动镜头后请重新标定。"
+        } else if saved.is_some() {
+            "无法加载校正，请重新标定。"
+        } else {
+            "平放整张 A4 纸，四边留空、保持静止。仅应用于当前分辨率。"
+        };
         *self.shared.link.lock().unwrap() = Some(OpenCamera {
             path: dev.link.clone(),
+            desk_key,
+            desk_status,
+            measuring: false,
             epoch,
             light: light.clone(),
             focus,
@@ -768,7 +825,23 @@ impl Capture {
         true
     }
 
+    fn desk_status(&self, status: &'static str) {
+        if let Some(c) = self.shared.link.lock().unwrap().as_mut() {
+            c.desk_status = status;
+            c.measuring = self.measuring.is_some();
+        }
+        self.view.post(WM_APP_DEVICE);
+    }
+
+    fn stop_measuring(&mut self) {
+        if self.measuring.take().is_some() {
+            self.desk_status("已取消标定，保留之前的设置。");
+        }
+    }
+
     fn close(&mut self) {
+        self.measuring = None;
+        self.desk_map = None;
         self.cancel_focus_probe();
         self.focus_managed = false;
         self.focus_restore = None;
@@ -848,6 +921,7 @@ impl Capture {
     }
 
     fn pause_preview(&mut self) -> bool {
+        self.stop_measuring();
         self.cancel_focus_probe();
         // 只恢复软件管理的焦点，不覆盖用户手动选择或已经交给硬件的自动模式。
         if self.focus_managed && self.focus_restore.is_none() {
@@ -933,6 +1007,51 @@ impl Capture {
         let focus = self.focus_search.as_mut().and_then(|search| {
             search.observe(&frame.data, frame.width, frame.height, Instant::now())
         });
+        // 对焦和 A4 标定永远观察原始图像。自动扫描另行按纸张裁剪，避免二次插值或识别出黑边。
+        let scanning = self.shared.scanning.load(Ordering::Acquire);
+        if let Some(reference) = self.measuring.as_mut() {
+            let picture = crate::storage::Pixels {
+                width: cam.width,
+                height: cam.height,
+                data: std::mem::take(&mut frame.frame.data),
+            };
+            let result = if scanning {
+                Err("扫描已开始，取消本次标定。")
+            } else {
+                reference.observe(&picture)
+            };
+            frame.frame.data = picture.data;
+            if !matches!(result, Ok(None)) {
+                self.measuring = None;
+                if let Some(c) = self.shared.link.lock().unwrap().as_mut() {
+                    c.measuring = false;
+                    c.desk_status = match result {
+                        Ok(Some(corners)) => {
+                            if let Some(key) = c.desk_key.clone() {
+                                *self.shared.desk_sample.lock().unwrap() =
+                                    Some(crate::view::DeskSample {
+                                        device: c.light.clone(),
+                                        key,
+                                        corners,
+                                    });
+                            }
+                            "已检测到稳定纸张。"
+                        }
+                        Err(msg) => msg,
+                        _ => unreachable!(),
+                    };
+                }
+                self.view.post(WM_APP_DEVICE);
+            }
+        }
+        if !scanning && let Some(map) = self.desk_map.as_mut() {
+            let started = self.perf.start_timing();
+            map.apply(&mut frame.frame.data);
+            frame.corrected = true;
+            if let Some(t) = started {
+                self.perf.add("desk correction", t.elapsed());
+            }
+        }
         if self.shared.frame.lock().unwrap().replace(frame).is_some() {
             // The window had not taken the last frame yet.
             self.perf.count("replaced before shown");
@@ -987,8 +1106,20 @@ impl Capture {
             }
             DeviceCommand::RefreshDevices(_)
             | DeviceCommand::PreviewMinimized(_)
+            | DeviceCommand::Desk(..)
             | DeviceCommand::SoftwareFocus(..) => {
                 unreachable!("设备与窗口生命周期独立处理")
+            }
+            DeviceCommand::MeasureDesk(device) => {
+                if *streaming
+                    && self.cam.as_ref().is_some_and(|c| {
+                        Arc::ptr_eq(c.light_state(), &device)
+                            && c.presenter.is_some_and(|p| p.trapezoid)
+                    })
+                {
+                    self.measuring = Some(desk::Reference::default());
+                    self.desk_status("正在检测 A4 纸，请保持静止…");
+                }
             }
             DeviceCommand::Video(path, pref) => {
                 self.video_settings.set_video(&path, pref);

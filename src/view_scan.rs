@@ -39,7 +39,9 @@ impl Scan {
     }
 
     fn accepts_frame(&self, frame: &LiveFrame) -> bool {
-        Arc::ptr_eq(&self.device, &frame.device) && frame.read_at > self.last_read_at
+        !frame.corrected
+            && Arc::ptr_eq(&self.device, &frame.device)
+            && frame.read_at > self.last_read_at
     }
 }
 
@@ -71,6 +73,7 @@ impl Ui {
         }
         self.scan_ticket += 1;
         let now = Instant::now();
+        self.shared.scanning.store(true, Ordering::Release);
         self.scan = Some(Scan {
             flow: Flow::new(kind, size, now),
             ticket: self.scan_ticket,
@@ -115,6 +118,7 @@ impl Ui {
         if self.scan.take().is_none() {
             return;
         }
+        self.shared.scanning.store(false, Ordering::Release);
         self.scan_ticket += 1;
         unsafe {
             let _ = KillTimer(Some(hwnd), SCAN_TIMER);
@@ -336,6 +340,9 @@ mod tests {
         frame.read_at = now - Duration::from_millis(1);
         assert!(!scan.accepts_frame(&frame));
         frame.read_at = now + Duration::from_millis(1);
+        frame.corrected = true;
+        assert!(!scan.accepts_frame(&frame));
+        frame.corrected = false;
         assert!(scan.accepts_frame(&frame));
         scan.last_read_at = frame.read_at;
         assert!(!scan.accepts_frame(&frame));

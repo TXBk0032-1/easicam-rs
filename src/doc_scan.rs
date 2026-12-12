@@ -12,6 +12,7 @@
 //! Everything works on packed BGRA pictures ([`Pixels`]) in the camera's own
 //! orientation, as 4419 detects on `CurrentSnap` before rotation or mirroring.
 
+pub mod desk;
 mod detect;
 mod enhance;
 pub mod flow;

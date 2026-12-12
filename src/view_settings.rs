@@ -44,7 +44,7 @@ impl Page {
 
     fn height(self) -> i32 {
         match self {
-            Self::Camera => 587,
+            Self::Camera => 715,
             Self::Display => 275,
             Self::Prediction => 470,
             Self::Files => 438,
@@ -58,6 +58,7 @@ pub(super) enum Action {
     Focus(FocusCommand),
     SoftwareFocus(bool),
     SaveCalibration,
+    Desk(bool),
     InkPressure(u8),
     Prediction(PredictionSettings),
 }
@@ -69,6 +70,9 @@ pub(super) struct FocusDisplay {
     pub failed: bool,
     pub experimental: bool,
     pub saved_position: Option<i32>,
+    pub desk_status: &'static str,
+    pub desk_enabled: bool,
+    pub desk_saved: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,6 +92,9 @@ enum Id {
     SoftwareFocus,
     SaveCalibration,
     CalibrationStatus,
+    Desk,
+    DeskReset,
+    DeskStatus,
     Theme,
     Pressure,
     PressureValue,
@@ -528,6 +535,28 @@ impl Window {
                 "",
                 [x, 545, 0, 40],
             ),
+            (
+                camera,
+                Label,
+                None,
+                "展台梯形校正（实验性）",
+                [x, 590, 0, 24],
+            ),
+            (
+                camera,
+                Button,
+                Some(Id::Desk),
+                "用 A4 纸校正",
+                [x, 619, 125, 31],
+            ),
+            (
+                camera,
+                Button,
+                Some(Id::DeskReset),
+                "恢复原画",
+                [x + 137, 619, 96, 31],
+            ),
+            (camera, Label, Some(Id::DeskStatus), "", [x, 660, 0, 52]),
             (display, Label, None, "主题", [x, 79, 0, 24]),
             (display, Combo, Some(Id::Theme), "", [x, 104, 168, 120]),
             (display, Label, None, "笔压强度", [x, 155, 0, 24]),
@@ -967,6 +996,19 @@ impl Window {
         for id in [Id::Value, Id::Slider, Id::Apply] {
             self.enable(id, editable);
         }
+        self.enable(Id::Desk, self.camera_open && focus.desk_enabled);
+        self.enable(
+            Id::DeskReset,
+            self.camera_open && focus.desk_enabled && focus.desk_saved,
+        );
+        self.text_if_changed(
+            Id::DeskStatus,
+            if focus.desk_status.is_empty() {
+                "适用于 SC07E、SC07F 和 SC13。"
+            } else {
+                focus.desk_status
+            },
+        );
         if self.focus == Some(focus) {
             return;
         }
@@ -1059,6 +1101,8 @@ impl Window {
                 Action::SoftwareFocus(self.send(Id::SoftwareFocus, BM_GETCHECK, 0, 0) != 0)
             }
             id if id == Id::SaveCalibration as u16 => Action::SaveCalibration,
+            id if id == Id::Desk as u16 => Action::Desk(false),
+            id if id == Id::DeskReset as u16 => Action::Desk(true),
             id if id == Id::ApplyPressure as u16 => Action::InkPressure(self.pressure_value()),
             id if id == Id::Apply as u16 => {
                 let Ok(value) = read_text(self.child(Id::Value)).trim().parse::<i32>() else {

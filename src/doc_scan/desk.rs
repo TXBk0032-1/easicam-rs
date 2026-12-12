@@ -1,0 +1,295 @@
+//! 固定机位的桌面梯形校正。A4 只用来标定桌面，随后不再跟踪纸张，也不裁掉桌面。
+//! 只保存原始四角，加载时按实际输入尺寸重新校验、构造逆向采样表。
+
+use super::{Pixels, Quad, detect, warp::Homography};
+
+pub type Corners = [(f32, f32); 4];
+
+/// 对每个原始分辨率分别标定，不能把同宽高比的两个采集档当作相同视场。
+pub fn key(path: &str, width: u32, height: u32) -> String {
+    format!("{}@{width}x{height}", crate::layout::device_instance(path))
+}
+
+#[derive(Default)]
+pub struct Reference {
+    first: Option<Quad>,
+    count: u8,
+}
+
+/// 连续三张新画面四角都稳定才接受。任何一次失败都保留先前校正。
+impl Reference {
+    pub fn observe(&mut self, picture: &Pixels) -> Result<Option<Corners>, &'static str> {
+        let q = detect(picture).ok_or("未找到纸张四边，请将整张 A4 平放在深色桌面上")?;
+        let (w, h) = (picture.width, picture.height);
+        geometry(w, h, q.0).ok_or("请将 A4 横放或竖放，四边留空，纸张占画面至少 15%")?;
+        let first = self.first.get_or_insert(q);
+        let tolerance = (w.min(h) as f32 * 0.006).max(2.);
+        if q.0
+            .into_iter()
+            .zip(first.0)
+            .any(|((x, y), (u, v))| (x - u).hypot(y - v) > tolerance)
+        {
+            return Err("纸张或镜头移动，请放稳后重试");
+        }
+        self.count = self.count.saturating_add(1);
+        Ok((self.count == 3).then_some(q.0))
+    }
+}
+
+fn geometry(width: u32, height: u32, corners: Corners) -> Option<Homography> {
+    let (w, h) = (width as f64, height as f64);
+    if width < 16 || height < 16 || u64::from(width) * u64::from(height) > 1 << 24 {
+        return None;
+    }
+    let quad = Quad(corners);
+    if !quad.is_convex() || quad.ordered() != quad || quad.area() < (w * h * 0.15) as f32 {
+        return None;
+    }
+    let src = corners.map(|(x, y)| (x as f64, y as f64));
+    if !src
+        .iter()
+        .all(|&(x, y)| x >= 2. && x <= w - 2. && y >= 2. && y <= h - 2.)
+    {
+        return None;
+    }
+    let distance = |i: usize, j: usize| (src[i].0 - src[j].0).hypot(src[i].1 - src[j].1);
+    let (top, btm, left, right) = (
+        distance(0, 1),
+        distance(3, 2),
+        distance(0, 3),
+        distance(1, 2),
+    );
+    // 不把桌垫、细长边框、倒置或严重遮挡的区域当作 A4。
+    let aspect = (top + btm) / (left + right);
+    let ratio = if aspect >= 1. {
+        297. / 210.
+    } else {
+        210. / 297.
+    };
+    if !(0.73..=1.37).contains(&(aspect / ratio))
+        || [top / btm, left / right]
+            .iter()
+            .any(|v| !(0.55..=1.82).contains(v))
+        || src[0].0 >= src[1].0
+        || src[3].0 >= src[2].0
+        || src[0].1 >= src[3].1
+        || src[1].1 >= src[2].1
+    {
+        return None;
+    }
+    let paper = [(0., 0.), (ratio, 0.), (ratio, 1.), (0., 1.)];
+    let map = Homography::between(src, paper)?;
+    let boundary = [(0., 0.), (w, 0.), (w, h), (0., h)].map(|(x, y)| map.apply(x, y));
+    if !Quad(boundary.map(|(x, y)| (x as f32, y as f32))).is_convex() {
+        return None;
+    }
+    let mut lo = (f64::INFINITY, f64::INFINITY);
+    let mut hi = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for (x, y) in boundary {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        lo = (lo.0.min(x), lo.1.min(y));
+        hi = (hi.0.max(x), hi.1.max(y));
+    }
+    // 把整个桌面放进原画布，等比缩放，保留画布尺寸和批注坐标系。
+    let scale = (w / (hi.0 - lo.0)).min(h / (hi.1 - lo.1));
+    if scale * scale * ratio < 0.32 * f64::from(quad.area()) {
+        return None;
+    }
+    let dest = paper.map(|(x, y)| {
+        (
+            (x - (hi.0 + lo.0) / 2.) * scale + w / 2.,
+            (y - (hi.1 + lo.1) / 2.) * scale + h / 2.,
+        )
+    });
+    Homography::between(dest, src)
+}
+
+/// 低 24 位是左上采样点索引，另两组 4 位是双线性权重。最多支持 1600 万像素。
+pub struct DeskMap {
+    width: usize,
+    table: Vec<u32>,
+    scratch: Vec<u8>,
+}
+
+impl DeskMap {
+    pub fn build(width: u32, height: u32, corners: Corners) -> Option<Self> {
+        let map = geometry(width, height, corners)?;
+        let count = width as usize * height as usize;
+        let mut table = Vec::new();
+        let mut scratch = Vec::new();
+        table.try_reserve_exact(count).ok()?;
+        scratch.try_reserve_exact(count * 4).ok()?;
+        scratch.resize(count * 4, 0);
+        for y in 0..height {
+            for x in 0..width {
+                let (u, v) = map.apply(x as f64 + 0.5, y as f64 + 0.5);
+                if !(0.0..width as f64).contains(&u) || !(0.0..height as f64).contains(&v) {
+                    table.push(u32::MAX);
+                    continue;
+                }
+                let sx = (((u - 0.5) * 16.).round() as u32).min((width - 1) * 16);
+                let sy = (((v - 0.5) * 16.).round() as u32).min((height - 1) * 16);
+                let index = (sy >> 4) * width + (sx >> 4);
+                if sx >> 4 == width - 1 || sy >> 4 == height - 1 {
+                    table.push(index);
+                    continue;
+                }
+                table.push(index | ((sx & 15) << 24) | ((sy & 15) << 28));
+            }
+        }
+        Some(Self {
+            width: width as usize,
+            table,
+            scratch,
+        })
+    }
+
+    pub fn apply(&mut self, data: &mut Vec<u8>) {
+        if data.len() != self.scratch.len() {
+            return;
+        }
+        let input = data.as_chunks::<4>().0;
+        let output = self.scratch.as_chunks_mut::<4>().0;
+        for (&entry, pixel) in self.table.iter().zip(output) {
+            if entry == u32::MAX {
+                *pixel = [0, 0, 0, 255];
+                continue;
+            }
+            let i = (entry & 0xffffff) as usize;
+            if entry >> 24 == 0 {
+                *pixel = input[i];
+                pixel[3] = 255;
+                continue;
+            }
+            *pixel = bilinear(input, i, self.width, entry);
+            pixel[3] = 255;
+        }
+        std::mem::swap(data, &mut self.scratch);
+    }
+}
+
+/// 四个 16 位通道同时累加。权重之和为 256，含舍入偏移时每通道最大 65408，不会串位。
+#[inline]
+fn bilinear(input: &[[u8; 4]], i: usize, width: usize, entry: u32) -> [u8; 4] {
+    const LANES: u64 = 0x00ff_00ff_00ff_00ff;
+    let expand = |p: [u8; 4]| {
+        let word = u64::from(u32::from_le_bytes(p));
+        (word | (word << 24)) & LANES
+    };
+    let (x, y) = (u64::from((entry >> 24) & 15), u64::from(entry >> 28));
+    let upper = expand(input[i]) * (16 - x) + expand(input[i + 1]) * x;
+    let lower = expand(input[i + width]) * (16 - x) + expand(input[i + width + 1]) * x;
+    let value = ((upper * (16 - y) + lower * y + 0x0080_0080_0080_0080) >> 8) & LANES;
+    ((value | (value >> 24)) as u32).to_le_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc_scan::synth::{self, Sheet};
+
+    #[test]
+    fn packed_interpolation_matches_scalar_for_all_weights() {
+        let samples = [
+            [255, 0, 3, 255],
+            [40, 200, 61, 255],
+            [255, 255, 115, 255],
+            [254, 134, 0, 255],
+        ];
+        for x in 0..16u32 {
+            for y in 0..16u32 {
+                let out = bilinear(&samples, 0, 2, x << 24 | y << 28);
+                for (i, &actual) in out.iter().enumerate() {
+                    let [a, b, c, d] = samples.map(|p| u32::from(p[i]));
+                    let value =
+                        ((a * (16 - x) + b * x) * (16 - y) + (c * (16 - x) + d * x) * y + 128) >> 8;
+                    assert_eq!(u32::from(actual), value);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a4_reference_is_stable_and_preserves_the_desk() {
+        let mut sheet = Sheet::upright(120., 100., 400., 280.);
+        sheet.corners = [(138., 102.), (505., 96.), (540., 380.), (100., 386.)];
+        let mut reference = Reference::default();
+        let mut frame = synth::picture(640, 480, &sheet, 18);
+        for _ in 0..2 {
+            assert!(reference.observe(&frame).unwrap().is_none());
+        }
+        let corners = reference.observe(&frame).unwrap().unwrap();
+        let mut map = DeskMap::build(640, 480, corners).unwrap();
+        map.apply(&mut frame.data);
+        // 直接测量成像的白纸边缘。扫描从未重采样的原始帧取纸，避免把黑边识别成纸边。
+        let span = |points: Vec<usize>| {
+            (
+                *points.first().unwrap() as i32,
+                *points.last().unwrap() as i32,
+            )
+        };
+        let horizontal = |y: usize| {
+            span(
+                (0..640)
+                    .filter(|x| frame.data[(y * 640 + x) * 4] > 145)
+                    .collect(),
+            )
+        };
+        let vertical = |x: usize| {
+            span(
+                (0..480)
+                    .filter(|y| frame.data[(y * 640 + x) * 4] > 145)
+                    .collect(),
+            )
+        };
+        let (l, r) = horizontal(180);
+        let (t, b) = vertical(280);
+        let (l2, r2) = horizontal(320);
+        let (t2, b2) = vertical(400);
+        assert!((l - l2).abs() < 3 && (r - r2).abs() < 3);
+        assert!((t - t2).abs() < 3 && (b - b2).abs() < 3);
+        assert!(((r - l) as f32 / (b - t) as f32 - 297. / 210.).abs() < 0.035);
+        assert!(l > 20 && b < 460);
+        assert!(frame.data.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        let mut moved = Reference::default();
+        moved
+            .observe(&synth::picture(640, 480, &sheet, 19))
+            .unwrap();
+        let other = Sheet::upright(90., 80., 420., 297.);
+        assert!(
+            moved
+                .observe(&synth::picture(640, 480, &other, 20))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn invalid_calibration_never_allocates_a_map() {
+        for corners in [
+            [(0., 0.); 4],
+            [(f32::NAN, 1.); 4],
+            [(10., 10.), (11., 10.), (11., 11.), (10., 11.)],
+            [(5., 5.), (5., 275.), (410., 275.), (410., 5.)],
+        ] {
+            assert!(DeskMap::build(640, 480, corners).is_none());
+        }
+        assert!(DeskMap::build(u32::MAX, u32::MAX, [(0., 0.); 4]).is_none());
+        assert_ne!(key("A", 640, 480), key("B", 640, 480));
+        assert_ne!(key("A", 640, 480), key("A", 1280, 960));
+    }
+
+    #[test]
+    fn upright_portrait_has_identity_geometry_and_no_row_wrap() {
+        let q = [(80., 50.), (290., 50.), (290., 347.), (80., 347.)];
+        let mut map = DeskMap::build(380, 400, q).unwrap();
+        let mut pixels = vec![0; 380 * 400 * 4];
+        for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            p.copy_from_slice(&[(i % 211) as u8, 21, 49, 255]);
+        }
+        let before = pixels.clone();
+        map.apply(&mut pixels);
+        assert_eq!(before, pixels);
+    }
+}

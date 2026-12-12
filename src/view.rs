@@ -110,6 +110,7 @@ pub struct Frame {
 
 pub struct LiveFrame {
     pub(crate) frame: Frame,
+    pub(crate) corrected: bool,
     recycler: Sender<Vec<u8>>,
     session: usize,
     device: Arc<crate::device_control::LightState>,
@@ -126,6 +127,7 @@ impl LiveFrame {
         device: Arc<crate::device_control::LightState>,
     ) -> Self {
         Self {
+            corrected: false,
             frame: Frame {
                 data,
                 width,
@@ -161,6 +163,9 @@ pub struct OpenCamera {
     pub light: Arc<crate::device_control::LightState>,
     pub focus: Option<crate::device_control::FocusState>,
     pub focus_error: bool,
+    pub desk_key: Option<String>,
+    pub desk_status: &'static str,
+    pub measuring: bool,
 }
 
 pub struct SignalSource {
@@ -169,8 +174,16 @@ pub struct SignalSource {
     pub link: String,
 }
 
+pub struct DeskSample {
+    pub device: Arc<crate::device_control::LightState>,
+    pub key: String,
+    pub corners: crate::doc_scan::desk::Corners,
+}
+
 #[derive(Default)]
 pub struct Shared {
+    pub scanning: AtomicBool,
+    pub desk_sample: Mutex<Option<DeskSample>>,
     pub frame: Mutex<Option<LiveFrame>>,
     pub perf_logging: AtomicBool,
     pub detailed_logging: AtomicBool,
@@ -337,6 +350,7 @@ enum SettingChange {
     Prediction(crate::ink_predict::PredictionSettings),
     SoftwareFocus(bool),
     FocusCalibration(String, i32),
+    Desk(String, Option<crate::doc_scan::desk::Corners>),
     Retention(Option<u32>),
     DetailedLogging(bool),
     PhotoFolder(PathBuf),
@@ -359,6 +373,12 @@ impl SettingChange {
                     .software_focus
                     .positions
                     .insert(device.clone(), *value);
+            }
+            Self::Desk(key, Some(corners)) => {
+                settings.desk_calibration.insert(key.clone(), *corners);
+            }
+            Self::Desk(key, None) => {
+                settings.desk_calibration.remove(key);
             }
             Self::DetailedLogging(value) => settings.detailed_logging = *value,
             Self::Retention(days) => settings.retention_days = *days,
@@ -1378,6 +1398,23 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                                 ui.save_setting(hwnd, SettingChange::SoftwareFocus(enabled));
                                 ui.sync_settings_window();
                             }
+                            settings_window::Action::Desk(reset) => {
+                                let active = ui.shared.link.lock().unwrap().clone();
+                                if let Some(active) = active
+                                    && let Some(key) = active.desk_key
+                                    && !active.measuring
+                                    && ui.model.is_live
+                                    && ui.scan.is_none()
+                                    && !ui.frozen
+                                {
+                                    if reset {
+                                        ui.save_setting(hwnd, SettingChange::Desk(key, None));
+                                    } else {
+                                        ui.control(DeviceCommand::MeasureDesk(active.light));
+                                    }
+                                    ui.sync_settings_window();
+                                }
+                            }
                             settings_window::Action::SaveCalibration => {
                                 ui.save_focus_calibration(hwnd)
                             }
@@ -1931,6 +1968,20 @@ impl Ui {
         let effective = self.effective_settings();
         let settings = effective.software_focus;
         let focus = settings_window::FocusDisplay {
+            desk_status: camera.as_ref().map_or("", |c| c.desk_status),
+            desk_enabled: camera
+                .as_ref()
+                .is_some_and(|c| c.desk_key.is_some() && !c.measuring)
+                && !self.frozen
+                && self.scan.is_none()
+                && !self
+                    .pending_settings
+                    .iter()
+                    .any(|c| matches!(c, SettingChange::Desk(..))),
+            desk_saved: camera
+                .as_ref()
+                .and_then(|c| c.desk_key.as_ref())
+                .is_some_and(|k| effective.desk_calibration.contains_key(k)),
             state: camera.as_ref().and_then(|camera| camera.focus),
             failed: camera.as_ref().is_some_and(|camera| camera.focus_error),
             pending: self.focus_pending,
@@ -2170,6 +2221,23 @@ impl Ui {
         }
     }
     fn device_status(&mut self) {
+        let sample = self.shared.desk_sample.lock().unwrap().take();
+        if let Some(sample) = sample
+            && self.visible
+            && self.scan.is_none()
+            && self
+                .shared
+                .link
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(&sample.device, &c.light))
+        {
+            self.save_setting(
+                HWND(self.handle.0 as *mut _),
+                SettingChange::Desk(sample.key, Some(sample.corners)),
+            );
+        }
         let status = self.shared.status.lock().unwrap().clone();
         if !status.is_empty() && self.model.connection_status != status {
             if self.visible && self.current.is_some() {
@@ -2444,6 +2512,15 @@ impl Ui {
                 }
                 WorkResult::SettingsWritten(generation, written) => {
                     if let Some(change) = self.pending_settings.pop_front() {
+                        if written.is_ok()
+                            && let SettingChange::Desk(key, corners) = &change
+                            && let Some(tx) = self.shared.controls.lock().unwrap().as_ref()
+                        {
+                            let _ = tx.send((
+                                self.camera_session,
+                                DeviceCommand::Desk(key.clone(), *corners),
+                            ));
+                        }
                         if written.is_ok()
                             && let SettingChange::DetailedLogging(enabled) = &change
                         {
