@@ -40,6 +40,9 @@ jobs:
       - name: 构建 Windows x64 安装包
         shell: pwsh
         run: ./scripts/release.ps1 -SkipChecks
+      - name: 验证白板入口关联、覆盖安装及卸载恢复
+        shell: pwsh
+        run: ./scripts/test-whiteboard-install.ps1
       - name: 上传 Windows x64 安装包
         uses: actions/upload-artifact@v6
         with:

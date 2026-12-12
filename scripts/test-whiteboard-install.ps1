@@ -1,0 +1,52 @@
+# 只在一次性的 Windows 托管执行器上测试真实安装包，避免改动开发机的展台设置。
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or !$IsWindows) {
+    throw '此测试仅供 GitHub 托管的 Windows 执行器使用'
+}
+$installer = (Get-Item "$PSScriptRoot/../dist/EasiCam-Setup-*.exe").FullName
+$target = Join-Path $env:RUNNER_TEMP 'EasiCam Test'
+$exe = Join-Path $target 'easicam.exe'
+$original = 'C:\Program Files (x86)\Seewo\EasiCamera.exe'
+$machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry32')
+$key = 'Software\Seewo\EasiCamera'
+if ($machine.OpenSubKey($key) -or (Test-Path $target)) {
+    throw '执行器已有展台，停止安装测试'
+}
+
+function Invoke-Setup([string] $File, [string] $Options) {
+    $process = Start-Process -FilePath $File -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART $Options" -Wait -PassThru
+    if ($process.ExitCode -ne 0) { throw "安装或卸载失败，退出码 $($process.ExitCode)" }
+}
+function Install-Camera([string] $Tasks) {
+    Invoke-Setup $installer "/ALLUSERS /DIR=`"$target`" /TASKS=`"$Tasks`""
+}
+function Assert-Entry([string] $Expected) {
+    $camera = $machine.OpenSubKey($key)
+    $actual = $camera?.GetValue('ExePath')
+    $camera?.Dispose()
+    if ($actual -ne $Expected) { throw "白板入口应为 $Expected，实际为 $actual" }
+}
+function Set-Entry([string] $Value) {
+    $camera = $machine.CreateSubKey($key)
+    $camera.SetValue('ExePath', $Value)
+    $camera.Dispose()
+}
+
+Set-Entry $original
+Install-Camera 'desktopicon'
+Assert-Entry $original
+Install-Camera 'whiteboard'
+Assert-Entry $exe
+# 重装不能把原路径备份覆盖为自己的路径。
+Install-Camera 'whiteboard'
+Install-Camera 'desktopicon'
+Assert-Entry $original
+Install-Camera 'whiteboard'
+Invoke-Setup "$target\unins000.exe" ''
+Assert-Entry $original
+# 第三方更新了入口，卸载时须保留新值。
+Install-Camera 'whiteboard'
+Set-Entry 'C:\NewCamera.exe'
+Invoke-Setup "$target\unins000.exe" ''
+Assert-Entry 'C:\NewCamera.exe'
+$machine.Dispose()
