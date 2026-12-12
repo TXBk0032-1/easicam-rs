@@ -529,14 +529,7 @@ pub(super) fn sync(
             Id::ResetFit,
             focus.calibration_available && !distances.is_empty(),
         );
-        let mut options = settings.enhancement;
-        for (id, feature, _) in FEATURES {
-            window.send(id, BM_SETCHECK, usize::from(*options.switch(feature)), 0);
-        }
-        if window.enhancement_open != options.enabled {
-            window.enhancement_open = options.enabled;
-            window.layout();
-        }
+        window.update_enhancement(settings.enhancement);
         window.update_focus(focus);
         window.update_pressure(model.ink_pressure);
         window.update_prediction(model.prediction);
@@ -1183,6 +1176,15 @@ impl Window {
         }
     }
 
+    fn update_enhancement(&mut self, mut options: crate::enhance::Options) {
+        for (id, feature, _) in FEATURES {
+            self.send(id, BM_SETCHECK, usize::from(*options.switch(feature)), 0);
+        }
+        if self.enhancement_open != options.enabled {
+            self.enhancement_open = options.enabled;
+            self.layout();
+        }
+    }
     fn update_focus(&mut self, focus: FocusDisplay) {
         let state = focus.state;
         let range = state.and_then(|state| state.range);
@@ -1626,6 +1628,47 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enhancement_switch_keeps_choices_and_collapses_children() -> Result<()> {
+        let instance = unsafe { GetModuleHandleW(None)? }.into();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                680,
+                540,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?
+        };
+        let mut window = Window::new(hwnd, hwnd, Page::Capture, instance)?;
+        window.layout();
+        for enabled in [false, true, false] {
+            let mut options = crate::enhance::Options {
+                enabled,
+                shadow: true,
+                ..Default::default()
+            };
+            window.update_enhancement(options);
+            for (id, f, _) in FEATURES {
+                let visible = unsafe { GetWindowLongW(window.child(id), GWL_STYLE) } as u32
+                    & WS_VISIBLE.0
+                    != 0;
+                assert_eq!(visible, enabled || f == Feature::Master);
+                assert!(
+                    matches!(window.command(id as u16,BN_CLICKED as u16),Some(Action::Enhance(g,on)) if g==f && on==*options.switch(f))
+                );
+            }
+        }
+        unsafe { DestroyWindow(hwnd) }
+    }
 
     #[test]
     fn prediction_controls_preserve_drafts_and_apply_all_four_weights() -> Result<()> {
