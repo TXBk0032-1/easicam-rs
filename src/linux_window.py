@@ -13,7 +13,7 @@ from gi.repository import Gdk, GdkPixbuf, GLib, Gst, Gtk
 from linux_canvas import Canvas
 from linux_device import DeviceControls
 from linux_media import Media
-from linux_scan import ScanController
+from linux_scan import ScanController, DeskController
 from linux_settings import choose_recovery, show_about, show_help, show_settings, video_settings
 
 
@@ -63,6 +63,8 @@ class Presenter:
         self.controls = DeviceControls(self.window, self.feedback, self.hardware_action, supported)
         self.scanner = ScanController(executable, self.directory, self.scan_frame, self.feedback,
                                       self.scan_changed, self.register, orientation=self.orientation)
+        self.desk = DeskController(executable, store, self.feedback)
+        self.sample = None
         self.canvas.on_overlay = self.scanner.draw_outline
         self.canvas.frame_transform = self.scanner.draw_frame
         self.recovery = None
@@ -118,6 +120,7 @@ class Presenter:
         return (self.serial, self.last) if self.last is not None else None
 
     def scan_changed(self, active):
+        self.desk.interrupt()
         self.canvas.hide_ink = active
         self.ink_bar.set_sensitive(not active)
         self.area.set_sensitive(not active)
@@ -140,6 +143,8 @@ class Presenter:
         return result
 
     def stop_stream(self, detach=True):
+        self.sample = None
+        self.desk.detach()
         if self.bus is not None:
             self.bus.remove_signal_watch()
         if self.pipeline is not None:
@@ -367,6 +372,12 @@ class Presenter:
         self.canvas.rotate(-1)
 
     def hardware_action(self, name):
+        if name in ("calibrate", "reset_desk"):
+            if self.scanner.active or self.canvas.frozen_frame is not None:
+                self.feedback("请退出扫描和画面锁定后再校正")
+            else:
+                self.desk.request(name == "reset_desk")
+            return
         action = {"capture": self.capture, "rotate": self.rotate_left,
                   "zoom_in": lambda: self.canvas.zoom(1.2),
                   "zoom_out": lambda: self.canvas.zoom(1/1.2),
@@ -416,11 +427,18 @@ class Presenter:
             pixbuf = self.sink.get_property("last-pixbuf")
             if pixbuf is None and self.last is None and now >= self.first_deadline:
                 self.fail_stream("展台未返回首帧，正在重新协商。")
-            elif pixbuf is not None and pixbuf != self.last:
-                self.last = pixbuf
-                self.serial += 1
-                self.frames += 1
-                self.canvas.queue_draw()
+            else:
+                fresh = pixbuf is not None and pixbuf != self.sample
+                if fresh:
+                    self.sample = pixbuf
+                frame = pixbuf if fresh else None
+                if self.controls.profile.get("trapezoid") and not self.scanner.active:
+                    frame = self.desk.tick(self.active_key, frame)
+                if frame is not None:
+                    self.last = frame
+                    self.serial += 1
+                    self.frames += 1
+                    self.canvas.queue_draw()
         elif now - self.last_probe >= 3 and self.args.mode != "demo":
             self.last_probe = now
             if self.devices():
@@ -469,6 +487,7 @@ class Presenter:
         if self.smoke_timeout:
             GLib.source_remove(self.smoke_timeout)
         self.stop_stream()
+        self.desk.close()
         self.scanner.close()
         self.controls.close()
         self.media.close()

@@ -2,6 +2,7 @@
 //! 命令和回复各占一行 JSON，有图像时随后传输 RGB 像素。
 
 use easicam::camera::RESERVED_RESOLUTIONS;
+use easicam::doc_scan::desk::{Corners, DeskMap, Reference};
 use easicam::doc_scan::flow::{Flow, Status, Step};
 use easicam::doc_scan::{self, Kind, Pixels, Quad};
 use serde::{Deserialize, Serialize};
@@ -20,11 +21,30 @@ enum Mode {
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum Command {
-    Start { mode: Mode, width: u32, height: u32 },
-    Poll { fresh: bool },
-    Frame { stride: usize, channels: usize },
+    Start {
+        mode: Mode,
+        width: u32,
+        height: u32,
+    },
+    Poll {
+        fresh: bool,
+    },
+    Frame {
+        stride: usize,
+        channels: usize,
+    },
     Enhance,
-    Saved { ok: bool },
+    Saved {
+        ok: bool,
+    },
+    Desk {
+        width: u32,
+        height: u32,
+        stride: usize,
+        channels: usize,
+        reference: Option<u64>,
+        corners: Option<Corners>,
+    },
     Stop,
 }
 
@@ -177,6 +197,8 @@ fn rgb_bytes(data: &[u8]) -> Vec<u8> {
 
 fn serve(mut reader: impl BufRead, mut writer: impl Write) -> io::Result<()> {
     let mut scan = None;
+    let mut measuring: Option<((u64, u32, u32), Reference)> = None;
+    let mut desk: Option<((u32, u32, Corners), DeskMap)> = None;
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -195,12 +217,64 @@ fn serve(mut reader: impl BufRead, mut writer: impl Write) -> io::Result<()> {
         let mut size = None;
         let mut rgb = Vec::new();
         match command {
+            Command::Desk {
+                width,
+                height,
+                stride,
+                channels,
+                reference,
+                corners,
+            } => {
+                if !(16..=8192).contains(&width)
+                    || !(16..=8192).contains(&height)
+                    || u64::from(width) * u64::from(height) > 1 << 24
+                {
+                    return Err(invalid("unsupported desk size"));
+                }
+                let mut frame = read_rgb(&mut reader, width, height, stride, channels)?;
+                let mut detected = None;
+                let mut message = None;
+                if let Some(ticket) = reference {
+                    let key = (ticket, width, height);
+                    if measuring.as_ref().is_none_or(|(last, _)| *last != key) {
+                        measuring = Some((key, Reference::default()));
+                    }
+                    match measuring.as_mut().unwrap().1.observe(&frame) {
+                        Ok(points) => detected = points,
+                        Err(e) => message = Some(e),
+                    }
+                }
+                if let Some(q) = corners {
+                    let key = (width, height, q);
+                    if desk.as_ref().is_none_or(|(last, _)| *last != key) {
+                        desk = DeskMap::build(width, height, q).map(|map| (key, map));
+                    }
+                    if let Some((_, map)) = desk.as_mut() {
+                        map.apply(&mut frame.data);
+                        rgb = rgb_bytes(&frame.data);
+                    } else {
+                        message = Some("无法建立校正表，使用原画");
+                    }
+                }
+                serde_json::to_writer(
+                    &mut writer,
+                    &serde_json::json!({"bytes":rgb.len(),"corners":detected,"error":message}),
+                )?;
+                writer.write_all(b"\n")?;
+                writer.write_all(&rgb)?;
+                writer.flush()?;
+                continue;
+            }
             Command::Start {
                 mode,
                 width,
                 height,
             } => scan = Some(Scan::new(mode, width, height)?),
-            Command::Stop => scan = None,
+            Command::Stop => {
+                desk = None;
+                measuring = None;
+                scan = None;
+            }
             _ => {
                 let state = scan
                     .as_mut()
@@ -223,7 +297,7 @@ fn serve(mut reader: impl BufRead, mut writer: impl Write) -> io::Result<()> {
                         }
                     }
                     Command::Saved { ok } => state.flow.saved(ok, Instant::now()),
-                    Command::Start { .. } | Command::Stop => unreachable!(),
+                    Command::Start { .. } | Command::Desk { .. } | Command::Stop => unreachable!(),
                 }
             }
         }

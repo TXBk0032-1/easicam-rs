@@ -774,6 +774,14 @@ class DeviceControls:
             lamp.connect("clicked", lambda *_: attempt(
                 lambda: self.video.put(BACKLIGHT, int(not self.video.get(BACKLIGHT)))))
             add("照明", lamp)
+        if self.profile["trapezoid"]:
+            tools = Gtk.Box(spacing=6)
+            for label, action in (("用 A4 纸校正", "calibrate"), ("恢复原画", "reset_desk")):
+                control = Gtk.Button(label=label)
+                control.connect("clicked", lambda _, name=action: self.on_action(name))
+                tools.pack_start(control, False, False, 0)
+            add("梯形校正", tools)
+            feedback.set_text("平放整张 A4 纸，四边留空。校正仅用于当前分辨率。")
         grid.attach(feedback, 0, row, 2, 1)
         dialog.show_all()
 

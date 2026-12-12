@@ -378,3 +378,105 @@ class ScanController:
             self.next_poll = monotonic() + 0.075
             fresh = sample if sample is not None and sample[0] != self.seen else None
             self._submit("poll", self._poll, fresh, sample=fresh)
+
+
+class DeskController:
+    """复用 Rust 的全幅校正。后台最多一帧，切换设备或进入扫描时作废迟到的结果。"""
+
+    def __init__(self, executable, store, feedback):
+        self.store, self.feedback = store, feedback
+        self.worker = _Worker(executable)
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="desk")
+        self.generation = 0
+        self.key = self.corners = self.future = self.reference = None
+
+    def interrupt(self):
+        self.generation += 1
+        self.reference = None
+
+    def detach(self):
+        self.interrupt()
+        if self.key is not None and self.worker.process is not None:
+            self.executor.submit(self.worker.exchange, "stop")
+        self.key = self.corners = None
+
+    def _save(self, corners):
+        maps = self.store.settings["desk_calibration"]
+        if corners is None:
+            maps.pop(self.key, None)
+        else:
+            maps[self.key] = corners
+        self.store.save_settings({"desk_calibration": maps})
+        self.corners = corners
+        self.feedback("已启用当前分辨率的桌面校正" if corners else "已恢复原画")
+
+    def request(self, reset):
+        if not self.key:
+            self.feedback("请等待展台返回画面")
+            return
+        self.interrupt()
+        if reset:
+            try:
+                self._save(None)
+                self.executor.submit(self.worker.exchange, "stop")
+            except (ValueError, OSError) as error:
+                self.feedback(str(error))
+        else:
+            self.reference = self.generation
+            self.feedback("正在检测 A4 纸，请保持静止…")
+
+    def _process(self, pixbuf, reference, corners):
+        w, h = pixbuf.get_width(), pixbuf.get_height()
+        stride, channels = pixbuf.get_rowstride(), pixbuf.get_n_channels()
+        length = (h - 1) * stride + w * channels
+        raw = memoryview(pixbuf.get_pixels())[:length]
+        if len(raw) != length:
+            raise OSError("画面数据不完整")
+        reply, data = self.worker.exchange("desk", raw, max_bytes=w*h*3, width=w, height=h,
+                                           stride=stride, channels=channels,
+                                           reference=reference, corners=corners)
+        if data:
+            if len(data) != w*h*3:
+                raise OSError("校正画面数据不完整")
+            pixbuf = GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(data),
+                      GdkPixbuf.Colorspace.RGB, False, 8, w, h, w*3)
+        return reply, pixbuf
+
+    def tick(self, device, fresh):
+        if fresh is not None:
+            key = "{}@{}x{}".format(device, fresh.get_width(), fresh.get_height())
+            if self.key != key:
+                self.interrupt()
+                self.key = key
+                self.corners = self.store.settings["desk_calibration"].get(key)
+        result = None
+        if self.future is not None and self.future[0].done():
+            future, generation = self.future
+            self.future = None
+            if generation == self.generation:
+                try:
+                    reply, result = future.result()
+                    if reply["error"]:
+                        self.reference = None
+                        if self.corners and not reply["bytes"]:
+                            self.corners = None
+                        self.feedback(reply["error"])
+                    elif reply["corners"]:
+                        self.reference = None
+                        self._save(reply["corners"])
+                except (ValueError, OSError) as error:
+                    self.reference = None
+                    if result is None:
+                        self.corners = None
+                    self.feedback(str(error))
+        if self.reference is None and not self.corners:
+            return fresh
+        if fresh is not None and self.future is None:
+            job = self.executor.submit(self._process, fresh, self.reference, self.corners)
+            self.future = job, self.generation
+        return result if self.corners else fresh
+
+    def close(self):
+        self.worker.close()
+        self.executor.shutdown(wait=True)
+        self.worker.reap()

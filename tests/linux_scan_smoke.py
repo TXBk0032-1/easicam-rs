@@ -2,11 +2,13 @@
 
 from pathlib import Path
 import sys
+from time import sleep, monotonic
 from tempfile import TemporaryDirectory
-from time import monotonic, sleep
+
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from linux_scan import GdkPixbuf, GLib, ScanController
+from linux_scan import GdkPixbuf, GLib, ScanController, DeskController
+from linux_settings import SettingsStore
 
 
 def document():
@@ -30,10 +32,51 @@ def wait(controller, predicate, timeout):
     return predicate()
 
 
+def test_desk(executable, folder, frame):
+    store = SettingsStore(Path(folder) / "photos", Path(folder) / "config")
+    messages = []
+    desk = DeskController(executable, store, messages.append)
+
+    def result(device):
+        end = monotonic() + 8
+        out = desk.tick(device, frame)
+        while desk.future is not None and monotonic() < end:
+            sleep(0.01)
+            out = desk.tick(device, None) or out
+        assert desk.future is None, messages
+        return out
+
+    try:
+        assert result("A") == frame
+        desk.request(False)
+        for _ in range(3):
+            result("A")
+        assert "A@400x300" in store.settings["desk_calibration"], messages
+        corrected = result("A")
+        assert corrected is not None and corrected.get_width() == 400
+        assert corrected.get_height() == 300 and corrected is not frame
+        assert result("B") == frame
+        assert desk.corners is None
+        result("A")
+        assert desk.corners
+        desk.request(True)
+        assert not store.settings["desk_calibration"]
+        assert result("A") == frame
+        desk.request(False)
+        desk.tick("A", frame)
+        desk.detach()
+        assert result("B") == frame
+        assert not store.settings["desk_calibration"]
+    finally:
+        desk.close()
+
+
 def main():
     executable = Path(sys.argv[1]).resolve()
     serial, frame = 0, document()
     saved, messages, changes = [], [], []
+    with TemporaryDirectory() as folder:
+        test_desk(executable, folder, frame)
     with TemporaryDirectory() as folder:
         controller = ScanController(executable, Path(folder), lambda: (serial, frame),
                                     messages.append, changes.append, saved.append,

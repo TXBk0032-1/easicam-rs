@@ -3,6 +3,7 @@
 from copy import deepcopy
 from datetime import date, datetime
 import errno
+import math
 import json
 import os
 from pathlib import Path
@@ -124,6 +125,7 @@ class SettingsStore:
             "retention_days": _DEFAULT_RETENTION,
             "camera_device": None,
             "video_profiles": {},
+            "desk_calibration": {},
             "resolution": None,
             "prefer_high_frame_rate": True,
             "appearance": "light",
@@ -157,6 +159,14 @@ class SettingsStore:
         rate = raw.get("prefer_high_frame_rate")
         if isinstance(rate, bool):
             result["prefer_high_frame_rate"] = rate
+        maps = raw.get("desk_calibration")
+        if isinstance(maps, dict):
+            result["desk_calibration"] = {
+                key: points for key, points in maps.items()
+                if isinstance(key, str) and isinstance(points, list) and len(points) == 4
+                and all(isinstance(p, list) and len(p) == 2
+                        and all(type(x) in (float, int) and 0 <= x <= 8192 and math.isfinite(x)
+                                for x in p) for p in points)}
         profiles = raw.get("video_profiles")
         if isinstance(profiles, dict):
             result["video_profiles"] = {
