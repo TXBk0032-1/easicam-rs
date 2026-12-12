@@ -727,8 +727,39 @@ fn cut(stroke: &Stroke, ground: &Swept, tolerance: f32) -> Option<Vec<Stroke>> {
             .any(|&p| distance(points[0], p) > tolerance);
     // 损坏的恢复文件可能含有极端坐标，片段的起笔距离仍需可序列化。
     let advance = |distance: f32, segment: f32| (distance + segment).min(f32::MAX);
+    // 长斜线常与橡皮的外框重叠，但实际相交的线段很少。
+    // 对两个端点都在同一条边外的线段，只累加行程，不做逐边裁剪和压感插值。
+    let max_radius = f64::from(radius(Some(1.0)).max(min_radius));
+    let [left, top, right, bottom] = ground
+        .bounds
+        .map(|[l, t, r, b]| {
+            [
+                (l - max_radius) as f32,
+                (t - max_radius) as f32,
+                (r + max_radius) as f32,
+                (b + max_radius) as f32,
+            ]
+        })
+        .unwrap_or([
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::INFINITY,
+        ]);
     for k in 0..points.len() - 1 {
-        let (a, b, pa, pb) = (points[k], points[k + 1], pressure(k), pressure(k + 1));
+        let (a, b) = (points[k], points[k + 1]);
+        let len = distance(a, b);
+        let next = advance(traveled, len);
+        if traveled >= taper
+            && (a.x < left && b.x < left
+                || a.x > right && b.x > right
+                || a.y < top && b.y < top
+                || a.y > bottom && b.y > bottom)
+        {
+            traveled = next;
+            continue;
+        }
+        let (pa, pb) = (pressure(k), pressure(k + 1));
         let at = |t: f32| {
             let p = Point {
                 x: a.x + (b.x - a.x) * t,
@@ -736,8 +767,6 @@ fn cut(stroke: &Stroke, ground: &Swept, tolerance: f32) -> Option<Vec<Stroke>> {
             };
             (p, pa.zip(pb).map(|(pa, pb)| pa + (pb - pa) * t))
         };
-        let len = distance(a, b);
-        let next = advance(traveled, len);
         let mut ra = radius(pa);
         let mut rb = radius(pb);
         let hit = if tapers && traveled < taper {

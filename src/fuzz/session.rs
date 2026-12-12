@@ -617,7 +617,9 @@ fn cached_eraser_agrees_with_exact_cuts() {
             }
             let (a, b) = (point(&mut rng), point(&mut rng));
             let half = (rng.f32_in(0.0, 3.0), rng.f32_in(0.0, 3.0));
-            let swept = Swept::new(a, b, half);
+            let mut swept = Swept::new(a, b, half);
+            // 参照路径跳过整笔和线段两层粗筛，逐段走半平面裁剪。
+            swept.bounds = None;
             let tolerance = *rng.pick(&[0.01, 0.25, 4.0]);
             let mut expected = Vec::new();
             let mut hits = 0;
