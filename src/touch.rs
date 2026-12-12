@@ -113,7 +113,33 @@ pub enum Role {
     Resting,
 }
 
+/// 在屏幕坐标中滤波，独立维护每个触点。速度越快，当前采样占比越大。
+struct Stabilizer {
+    point: Point,
+    time: f64,
+}
+impl Stabilizer {
+    fn push(&mut self, s: Sample, dip: f32) -> Point {
+        let dt = (s.time - self.time) as f32;
+        self.time = s.time;
+        let gap = dist(s.point, self.point);
+        if (0.25..=48.).contains(&dt) && dip > 0. && gap > 0. {
+            let speed = gap / (dip * dt);
+            let blend = (dt / (dt + 12.) + speed * 1.35).clamp(0., 1.);
+            let retained = (1. - blend).min(1.25 * dip / gap);
+            self.point = Point {
+                x: s.point.x + (self.point.x - s.point.x) * retained,
+                y: s.point.y + (self.point.y - s.point.y) * retained,
+            };
+        } else {
+            self.point = s.point;
+        }
+        self.point
+    }
+}
+
 struct Contact {
+    steady: Option<Stabilizer>,
     device: Device,
     region: Region,
     role: Role,
@@ -138,6 +164,7 @@ struct Contact {
 /// Every contact on the pictures.
 #[derive(Default)]
 pub struct Touches {
+    pub steady_ink: bool,
     contacts: BTreeMap<u32, Contact>,
     /// Each moving picture's gesture as last applied: the centre of its
     /// contacts and their mean distance from it.
@@ -426,6 +453,10 @@ impl Touches {
                 independent_eraser,
                 at: now,
                 tip: Predictor::default(),
+                steady: self.steady_ink.then_some(Stabilizer {
+                    point: s.point,
+                    time: s.time,
+                }),
                 pressure: None,
                 ink_pressure: settings.ink_pressure,
                 arrived: now,
@@ -491,7 +522,11 @@ impl Touches {
         let s = c.last;
         match c.role {
             Role::Ink => {
-                let (q, scale) = to_image(&i.transform, &c.region, s.point);
+                let point = c
+                    .steady
+                    .as_mut()
+                    .map_or(s.point, |f| f.push(s, settings.dip));
+                let (q, scale) = to_image(&i.transform, &c.region, point);
                 let pressure = if c.device == Device::Pen && c.ink_pressure > 0 {
                     pen_pressure(&mut c.pressure, s)
                         .map(|p| apply_pressure_strength(p, c.ink_pressure))
@@ -504,7 +539,7 @@ impl Touches {
                     i.pen_begin(id, q, settings.color, settings.width / scale, pressure);
                     c.tip.reset();
                 }
-                c.tip.push(s.time, s.point.x, s.point.y);
+                c.tip.push(s.time, point.x, point.y);
                 c.arrived = Instant::now();
             }
             Role::Erase((w, h)) => {
@@ -565,6 +600,10 @@ impl Touches {
             if canceled {
                 i.cancel_stroke(id);
             } else {
+                if c.steady.is_some_and(|f| f.point != c.last.point) {
+                    let (point, _) = to_image(&i.transform, &c.region, c.last.point);
+                    i.finish_at(id, point);
+                }
                 i.pen_end(id);
             }
         }
@@ -713,6 +752,39 @@ mod tests {
 
     fn image_under(s: &Session, r: &Region, p: Point) -> Point {
         to_image(&s.current().transform, r, p).0
+    }
+
+    #[test]
+    fn smoothing_reduces_jitter_and_preserves_real_endpoints() {
+        let (mut s, r) = board();
+        let mut t = Touches {
+            steady_ink: true,
+            ..Default::default()
+        };
+        t.down(&mut s, &PEN, r, 1, Device::Pen, at(10., 100., 0.));
+        for n in 1..20 {
+            t.moved(
+                &mut s,
+                &PEN,
+                1,
+                at(
+                    10. + n as f32,
+                    100. + if n % 2 == 0 { 0.6 } else { -0.6 },
+                    n as f64 * 10.,
+                ),
+            );
+        }
+        t.up(&mut s, 1, false);
+        let pts = &s.current().strokes[0].points;
+        assert_eq!(pts[0], Point { x: 10., y: 100. });
+        assert_eq!(pts[19], image_under(&s, &r, Point { x: 29., y: 99.4 }));
+        assert!(pts[1..19].iter().all(|p| (p.y - 100.).abs() < 0.48));
+        let mut filter = Stabilizer {
+            point: pts[19],
+            time: 190.,
+        };
+        let fast = at(250., 65., 194.);
+        assert_eq!(filter.push(fast, 1.), fast.point);
     }
 
     #[test]

@@ -414,6 +414,13 @@ impl Instance {
             }
         }
     }
+    pub(crate) fn finish_at(&mut self, pointer: u32, point: Point) {
+        if let Some((_, s)) = self.pending.iter_mut().find(|(id, _)| *id == pointer)
+            && let Some(last) = s.points.last_mut()
+        {
+            *last = point;
+        }
+    }
     pub fn pen_end(&mut self, pointer: u32) {
         if let Some(at) = self.pending.iter().position(|(p, _)| *p == pointer) {
             let (_, s) = self.pending.remove(at);

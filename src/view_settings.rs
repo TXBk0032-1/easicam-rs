@@ -48,7 +48,7 @@ impl Page {
         match self {
             Self::Camera => 715,
             Self::Capture => 350,
-            Self::Display => 275,
+            Self::Display => 355,
             Self::Prediction => 470,
             Self::Files => 438,
         }
@@ -63,6 +63,7 @@ pub(super) enum Action {
     SaveCalibration,
     Desk(bool),
     InkPressure(u8),
+    SteadyInk(bool),
     Prediction(PredictionSettings),
 }
 
@@ -102,6 +103,7 @@ enum Id {
     Pressure,
     PressureValue,
     ApplyPressure,
+    SteadyInk,
     Photos,
     Data,
     OpenPhotos,
@@ -457,6 +459,12 @@ pub(super) fn sync(
             usize::from(settings.auto_denoise),
             0,
         );
+        window.send(
+            Id::SteadyInk,
+            BM_SETCHECK,
+            usize::from(settings.steady_ink),
+            0,
+        );
         let detailed = settings.detailed_logging;
         window.combo(
             Id::LogLevel,
@@ -653,6 +661,20 @@ impl Window {
                 None,
                 "0% 等宽，100% 完整压感。应用到新笔画。",
                 [x, 227, 0, 42],
+            ),
+            (
+                display,
+                CheckBox,
+                Some(Id::SteadyInk),
+                "慢速书写防抖",
+                [x, 270, 240, 28],
+            ),
+            (
+                display,
+                Label,
+                None,
+                "轻微平滑慢写时的抖动，保留起笔和收笔位置。",
+                [x, 306, 0, 46],
             ),
             (files, Label, None, "照片位置", [x, 79, 0, 24]),
             (files, Path, Some(Id::Photos), "", [x, 104, 0, 27]),
@@ -1169,6 +1191,9 @@ impl Window {
             id if id == Id::Auto as u16 => Action::Focus(FocusCommand::Auto),
             id if id == Id::Lock as u16 => Action::Focus(FocusCommand::Lock),
             id if id == Id::Refresh as u16 => Action::Focus(FocusCommand::Read),
+            id if id == Id::SteadyInk as u16 => {
+                Action::SteadyInk(self.send(Id::SteadyInk, BM_GETCHECK, 0, 0) != 0)
+            }
             id if id == Id::Denoise as u16 => Action::Command(Command::SetAutoDenoise(
                 self.send(Id::Denoise, BM_GETCHECK, 0, 0) != 0,
             )),

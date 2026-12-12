@@ -351,6 +351,7 @@ enum SettingChange {
     Presenter(String),
     Video(String, crate::storage::VideoPreference),
     InkPressure(u8),
+    SteadyInk(bool),
     Prediction(crate::ink_predict::PredictionSettings),
     SoftwareFocus(bool),
     FocusCalibration(String, i32),
@@ -371,6 +372,7 @@ impl SettingChange {
                 settings.device_link = Some(link.clone());
             }
             Self::Video(path, pref) => settings.set_video(path, *pref),
+            Self::SteadyInk(on) => settings.steady_ink = *on,
             Self::InkPressure(strength) => settings.ink_pressure = *strength,
             Self::Prediction(value) => settings.prediction = *value,
             Self::SoftwareFocus(enabled) => settings.software_focus.enabled = *enabled,
@@ -1476,6 +1478,10 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                                 ui.sync_settings();
                                 ui.invalidate(hwnd);
                             }
+                            settings_window::Action::SteadyInk(on) => {
+                                ui.save_setting(hwnd, SettingChange::SteadyInk(on));
+                                ui.sync_settings();
+                            }
                             settings_window::Action::InkPressure(strength) => {
                                 ui.save_setting(hwnd, SettingChange::InkPressure(strength));
                                 ui.sync_settings();
@@ -2009,6 +2015,7 @@ impl Ui {
                 camera::high_frame_rate_for(&active.path, pref.high);
             self.model.preferred_resolution = pref.resolution;
         }
+        self.touches.steady_ink = settings.steady_ink;
         self.model.ink_pressure = settings.ink_pressure.min(100);
         self.model.appearance = settings.appearance;
         self.model.prediction = settings.prediction;
