@@ -9,6 +9,15 @@
 //! presenter window and renderer (`view`) and the platform layer tying them to the main
 //! loop (`platform`).
 
+/// 预发布展示名沿用 alpha0.1 的编号习惯，包版本继续使用 Cargo 的完整版本号。
+pub fn display_version() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    match version.strip_prefix("0.1.0-alpha.") {
+        Some(number) => format!("alpha0.{number}"),
+        None => version.to_owned(),
+    }
+}
+
 pub mod camera;
 pub mod canvas;
 #[cfg(any(windows, test))]

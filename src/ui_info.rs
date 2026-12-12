@@ -106,7 +106,7 @@ impl Model {
                 self.appearance.form_bg()
             }
         };
-        let text = |c: &mut dyn Canvas, content, top, size, color| {
+        let text = |c: &mut dyn Canvas, content: &str, top, size, color| {
             c.text(
                 content,
                 Rect::new(r.x + 24.0 * s, r.y + top * s, r.w - 48.0 * s, 24.0 * s),
@@ -149,7 +149,13 @@ impl Model {
                 }
             }
             InfoDialog::About => {
-                text(c, "EasiCam Rust", 74.0, 19.0, heading);
+                text(
+                    c,
+                    &format!("EasiCam {}", crate::display_version()),
+                    74.0,
+                    19.0,
+                    heading,
+                );
                 text(c, "原生 Windows 视频展台", 101.0, 15.0, theme::LABEL);
                 text(
                     c,

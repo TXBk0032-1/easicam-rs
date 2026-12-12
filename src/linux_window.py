@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import logging
+import os
 from pathlib import Path
 import tempfile
 import subprocess
@@ -355,7 +356,7 @@ class Presenter:
                    ("打开照片目录", lambda: self.open_folder(Path(self.store.settings["photo_dir"]))),
                    ("打开数据目录", lambda: self.open_folder(self.store.root)),
                    ("最小化", self.window.iconify), ("重连展台", self.restart), ("帮助", lambda: show_help(Gtk, self.window)),
-                   ("关于", lambda: show_about(Gtk, self.window, "0.1.0")),
+                   ("关于", lambda: show_about(Gtk, self.window, os.environ.get("EASICAM_VERSION"))),
                    ("结束会话", self.end_session)])
 
     def toggle_fullscreen(self):

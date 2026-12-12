@@ -65,6 +65,7 @@ fn main() -> std::process::ExitCode {
     let ids = serde_json::to_string(easicam::camera::PRESENTERS).expect("展台表可序列化");
     let error = Command::new("/usr/bin/python3")
         .arg("-I")
+        .env("EASICAM_VERSION", easicam::display_version())
         .arg(modules.join("linux_preview.py"))
         .arg(ids)
         .arg(exe)
