@@ -15,7 +15,9 @@ use crate::ipc::Command;
 use crate::mf::{self, Camera, MfThread, Read};
 use crate::pool::FramePool;
 use crate::resident::{Heartbeat, Msg, Platform};
-use crate::software_focus::{Burst, Decision, Lens, SHUTTER_TIMEOUT, Search};
+use crate::software_focus::{
+    AutoWatch, Burst, CalibrationRun, Decision, Lens, SHUTTER_TIMEOUT, Search,
+};
 use crate::state::{Effect, Event};
 use crate::still::{self, Calibration, Correction};
 use crate::storage::{Pixels, SoftwareFocusSettings};
@@ -80,6 +82,7 @@ pub enum DeviceCommand {
     Focus(FocusCommand, Arc<LightState>),
     SoftwareFocus(SoftwareFocusSettings, Option<String>),
     MeasureDesk(Arc<LightState>),
+    Fit(Arc<LightState>, u16, i32),
     Desk(String, Option<Calibration>),
     Still(Arc<LightState>, Sender<Shot>),
     /// 切换信号源或采集档位后清空切换前排队的帧。
@@ -199,6 +202,9 @@ impl LivePlatform {
                     software_focus: settings.software_focus,
                     focus_managed: false,
                     focus_search: None,
+                    fit: None,
+                    watch: None,
+                    deferred_focus: None,
                     focus_restore: None,
                     preview_started: Instant::now(),
                 }
@@ -424,6 +430,9 @@ struct Capture {
     software_focus: SoftwareFocusSettings,
     focus_managed: bool,
     focus_search: Option<Search>,
+    fit: Option<CalibrationRun>,
+    watch: Option<AutoWatch>,
+    deferred_focus: Option<(SoftwareFocusSettings, Option<String>)>,
     focus_restore: Option<i32>,
     preview_started: Instant,
 }
@@ -888,8 +897,9 @@ impl Capture {
     fn desk_status(&self, status: &'static str) {
         if let Some(c) = self.shared.link.lock().unwrap().as_mut() {
             c.desk_status = status;
-            c.measuring =
-                self.measuring.is_some() || matches!(self.exposure, Some(Exposure::Calibrate(_)));
+            c.measuring = self.fit.is_some()
+                || self.measuring.is_some()
+                || matches!(self.exposure, Some(Exposure::Calibrate(_)));
         }
         self.view.post(WM_APP_DEVICE);
     }
@@ -1109,6 +1119,13 @@ impl Capture {
     /// Read one sample into a pool buffer and hand it to the window.
     fn read_one(&mut self) -> Read {
         self.poll_exposure();
+        if self.measuring.is_none()
+            && self.exposure.is_none()
+            && self.fit.is_none()
+            && let Some((settings, key)) = self.deferred_focus.take()
+        {
+            self.configure_software_focus(settings, key.as_deref());
+        }
         let (Some(cam), Some(session)) = (&self.cam, self.window_session) else {
             return Read::Lost;
         };
@@ -1150,7 +1167,25 @@ impl Capture {
         let now = Instant::now();
         let ready = self.lens.ready(now);
         // 独立引脚曝光期间禁止发起下一次试探。决策帧本身也不能用于快门备份。
-        let focus = if self.exposure.is_none() {
+        let scanning = self.shared.scanning.load(Ordering::Acquire);
+        let calibration = self.fit.as_mut().and_then(|fit| {
+            if scanning {
+                Some(Decision::Finish(fit.origin()))
+            } else if ready {
+                fit.observe(&frame.data, frame.width, frame.height, now)
+            } else {
+                None
+            }
+        });
+        let idle = self.fit.is_none() && self.exposure.is_none() && self.measuring.is_none();
+        let auto = if idle && ready {
+            self.watch
+                .as_mut()
+                .and_then(|a| a.check(&frame.data, frame.width, frame.height, now))
+        } else {
+            None
+        };
+        let focus = if idle {
             self.focus_search
                 .as_mut()
                 .and_then(|search| search.observe(&frame.data, frame.width, frame.height, now))
@@ -1158,7 +1193,6 @@ impl Capture {
             None
         };
         // 对焦和 A4 标定永远观察原始图像。自动扫描另行按纸张裁剪，避免二次插值或误识别填充边缘。
-        let scanning = self.shared.scanning.load(Ordering::Acquire);
         if scanning
             || self
                 .shutter
@@ -1169,6 +1203,7 @@ impl Capture {
         }
         let (replace, finish) = self.shutter.as_mut().map_or((false, false), |s| {
             let stable = ready
+                && self.watch.is_none()
                 && focus.is_none()
                 && self.focus_restore.is_none()
                 && self
@@ -1178,7 +1213,7 @@ impl Capture {
             s.burst
                 .observe(&frame.data, frame.width, frame.height, stable)
         });
-        if let Some(reference) = self.measuring.as_mut() {
+        if ready && let Some(reference) = self.measuring.as_mut() {
             let picture = crate::storage::Pixels {
                 width: cam.width,
                 height: cam.height,
@@ -1256,7 +1291,20 @@ impl Capture {
                 frames * cam.frame_len()
             );
         }
-        if let Some(value) = self.focus_restore.take() {
+        if let Some(decision) = calibration {
+            self.advance_fit(decision);
+        } else if let Some(lock) = auto {
+            self.watch = None;
+            if lock
+                && let Some(state) = self.cam.as_ref().and_then(|cam| cam.read_focus().ok())
+                && state.mode == Some(crate::device_control::FocusMode::Auto)
+                && state
+                    .range
+                    .is_some_and(|r| r.manual && r.align(state.value) == state.value)
+            {
+                self.restore_software_focus(state.value);
+            }
+        } else if let Some(value) = self.focus_restore.take() {
             self.restore_software_focus(value);
         } else if let Some(decision) = focus {
             self.advance_focus(decision);
@@ -1351,10 +1399,43 @@ impl Capture {
             | DeviceCommand::SoftwareFocus(..) => {
                 unreachable!("设备与窗口生命周期独立处理")
             }
+            DeviceCommand::Fit(device, cm, value) => {
+                let run = self
+                    .cam
+                    .as_ref()
+                    .filter(|cam| Arc::ptr_eq(&device, cam.light_state()))
+                    .and_then(|cam| cam.read_focus().ok())
+                    .filter(|s| s.matches_manual(value))
+                    .and_then(|s| s.range)
+                    .and_then(|range| {
+                        CalibrationRun::new(
+                            cm,
+                            value,
+                            range.min,
+                            range.max,
+                            range.step,
+                            Instant::now(),
+                        )
+                    });
+                if *streaming
+                    && self.focus_free()
+                    && self.shutter.is_none()
+                    && self.software_focus.enabled
+                    && !self.shared.scanning.load(Ordering::Acquire)
+                    && let Some(run) = run
+                {
+                    self.cancel_focus_probe();
+                    self.fit = Some(run);
+                    self.desk_status("正在标定焦点，请保持纸张静止…");
+                } else {
+                    self.update_status("无法标定，请选手动焦点并为两侧各留一个步长".into());
+                }
+            }
             DeviceCommand::Still(device, tx) => {
                 if *streaming
                     && self.exposure.is_none()
                     && self.shutter.is_none()
+                    && self.fit.is_none()
                     && self.measuring.is_none()
                     && !self.shared.scanning.load(Ordering::Acquire)
                     && self
@@ -1375,6 +1456,7 @@ impl Capture {
             }
             DeviceCommand::MeasureDesk(device) => {
                 if *streaming
+                    && self.focus_free()
                     && self.shutter.is_none()
                     && self.exposure.is_none()
                     && self.cam.as_ref().is_some_and(|c| {
@@ -1420,7 +1502,55 @@ impl Capture {
         }
     }
 
+    fn focus_free(&self) -> bool {
+        self.measuring.is_none()
+            && self.exposure.is_none()
+            && self.fit.is_none()
+            && self.watch.is_none()
+            && self.focus_restore.is_none()
+            && self.focus_search.as_ref().is_none_or(|s| !s.busy())
+    }
+
+    fn advance_fit(&mut self, decision: Decision) {
+        if let Decision::Probe(value) = decision
+            && !self.write_focus(FocusCommand::Manual(value)).1
+        {
+            return;
+        }
+        let Some(fit) = self.fit.take() else { return };
+        let (state, failed) = self.write_focus(FocusCommand::Manual(fit.origin()));
+        self.report_software_focus(state, failed);
+        if !failed && fit.result.is_some() {
+            self.start_focus_check(Some(fit.origin()), state);
+            self.update_prior();
+        }
+        if !failed
+            && let Some(point) = fit.result
+            && let Some(cam) = &self.cam
+            && let Some(c) = self.shared.link.lock().unwrap().as_ref()
+        {
+            *self.shared.focus_point.lock().unwrap() = Some(crate::view::PointResult {
+                device: c.light.clone(),
+                key: desk::key(&c.path, cam.width, cam.height),
+                point,
+            });
+        }
+        self.desk_status(if !failed && fit.result.is_some() {
+            "已测得两侧焦点响应。"
+        } else {
+            "标定未通过，请检查手动焦点、光照和纸面细节。"
+        });
+    }
+
     fn focus(&mut self, command: FocusCommand, camera: &Arc<LightState>) {
+        if self.fit.is_some()
+            || self.measuring.is_some()
+            || self.exposure.is_some()
+            || self.shutter.is_some()
+        {
+            self.view.post(WM_APP_FOCUS);
+            return;
+        }
         let current = self.shared.link.lock().unwrap().clone();
         if current
             .as_ref()
@@ -1495,16 +1625,36 @@ impl Capture {
         });
     }
 
+    fn update_prior(&mut self) {
+        if let Some(s) = &mut self.focus_search
+            && let Some(cam) = &self.cam
+            && let Some(c) = self.shared.link.lock().unwrap().as_ref()
+        {
+            let key = desk::key(&c.path, cam.width, cam.height);
+            s.prior = self
+                .software_focus
+                .points
+                .get(&key)
+                .filter(|_| self.software_focus.predictive)
+                .and_then(|v| v.iter().min_by_key(|p| p.value.abs_diff(s.origin)))
+                .copied();
+        }
+    }
     fn configure_software_focus(
         &mut self,
         settings: SoftwareFocusSettings,
         recalibrated: Option<&str>,
     ) {
         let active = self.shared.link.lock().unwrap().clone();
+        if self.measuring.is_some() || self.exposure.is_some() || self.fit.is_some() {
+            self.deferred_focus = Some((settings, recalibrated.map(str::to_owned)));
+            return;
+        }
         let before = active
             .as_ref()
             .and_then(|active| self.saved_focus(&active.path));
         self.software_focus = settings;
+        self.update_prior();
         let after = active
             .as_ref()
             .and_then(|active| self.saved_focus(&active.path));
@@ -1535,6 +1685,7 @@ impl Capture {
             self.write_focus(FocusCommand::Manual(value))
         };
         self.start_focus_check(Some(value), focus.filter(|_| !failed));
+        self.update_prior();
         let mismatch = !self.focus_managed;
         let focus = if mismatch {
             self.write_focus(FocusCommand::Auto).0.or(focus)
@@ -1580,6 +1731,12 @@ impl Capture {
     }
 
     fn cancel_focus_probe(&mut self) {
+        self.watch = None;
+        if let Some(fit) = self.fit.take() {
+            let (focus, failed) = self.write_focus(FocusCommand::Manual(fit.origin()));
+            self.report_software_focus(focus, failed);
+            self.desk_status("已取消焦点标定");
+        }
         if let Some(search) = self.focus_search.take()
             && search.position != search.origin
         {
@@ -1614,6 +1771,7 @@ impl Capture {
                         .or(state);
                 } else {
                     self.focus_managed = false;
+                    self.watch = Some(AutoWatch::new(Instant::now()));
                 }
                 self.report_software_focus(state, failed);
             }
@@ -1629,6 +1787,7 @@ impl Capture {
                 let (mut state, failed) = self.write_focus(FocusCommand::Manual(value));
                 if !failed {
                     self.focus_search = Some(search.monitor(value, Instant::now()));
+                    self.update_prior();
                 } else if value != search.origin {
                     state = self
                         .write_focus(FocusCommand::Manual(search.origin))

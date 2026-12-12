@@ -176,6 +176,11 @@ pub struct SignalSource {
     pub link: String,
 }
 
+pub struct PointResult {
+    pub device: Arc<crate::device_control::LightState>,
+    pub key: String,
+    pub point: crate::storage::FocusPoint,
+}
 pub struct DeskSample {
     pub device: Arc<crate::device_control::LightState>,
     pub key: String,
@@ -186,6 +191,7 @@ pub struct DeskSample {
 pub struct Shared {
     pub scanning: AtomicBool,
     pub desk_sample: Mutex<Option<DeskSample>>,
+    pub focus_point: Mutex<Option<PointResult>>,
     pub frame: Mutex<Option<LiveFrame>>,
     pub perf_logging: AtomicBool,
     pub detailed_logging: AtomicBool,
@@ -354,6 +360,8 @@ enum SettingChange {
     SteadyInk(bool),
     Prediction(crate::ink_predict::PredictionSettings),
     SoftwareFocus(bool),
+    PredictFocus(bool),
+    Distance(String, Option<crate::storage::FocusPoint>),
     FocusCalibration(String, i32),
     Desk(String, Option<Calibration>),
     Retention(Option<u32>),
@@ -375,6 +383,18 @@ impl SettingChange {
             Self::SteadyInk(on) => settings.steady_ink = *on,
             Self::InkPressure(strength) => settings.ink_pressure = *strength,
             Self::Prediction(value) => settings.prediction = *value,
+            Self::PredictFocus(on) => settings.software_focus.predictive = *on,
+            Self::Distance(key, point) => {
+                let points = &mut settings.software_focus.points;
+                if let Some(p) = point {
+                    let group = points.entry(key.clone()).or_default();
+                    group.retain(|x| x.cm != p.cm);
+                    group.push(*p);
+                    group.sort_by_key(|x| x.cm);
+                } else {
+                    points.remove(key);
+                }
+            }
             Self::SoftwareFocus(enabled) => settings.software_focus.enabled = *enabled,
             Self::FocusCalibration(device, value) => {
                 settings
@@ -1470,6 +1490,62 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                                     ui.sync_settings_window();
                                 }
                             }
+                            settings_window::Action::PredictFocus(on) => {
+                                ui.save_setting(hwnd, SettingChange::PredictFocus(on));
+                                ui.sync_settings_window();
+                            }
+                            settings_window::Action::Recall(cm) => {
+                                let active = ui.shared.link.lock().unwrap().clone();
+                                if let Some(c) = active
+                                    && let Some(f) = &ui.current
+                                    && Arc::ptr_eq(&c.light, &f.device)
+                                    && !c.measuring
+                                    && !ui.frozen
+                                    && ui.scan.is_none()
+                                    && ui.pending_photo.is_none()
+                                    && let Some(range) =
+                                        c.focus.and_then(|s| s.range).filter(|r| r.manual)
+                                {
+                                    let key =
+                                        crate::doc_scan::desk::key(&c.path, f.width, f.height);
+                                    if let Some(v) = ui
+                                        .effective_settings()
+                                        .software_focus
+                                        .position_for_distance(&key, cm, range.step)
+                                        .filter(|v| (range.min..=range.max).contains(v))
+                                    {
+                                        ui.change_focus(
+                                            crate::device_control::FocusCommand::Manual(
+                                                range.align(v),
+                                            ),
+                                        );
+                                    } else {
+                                        ui.toast(hwnd, "请先标定该距离或两侧距离");
+                                    }
+                                }
+                            }
+                            settings_window::Action::Distance(cm) => {
+                                let active = ui.shared.link.lock().unwrap().clone();
+                                if let Some(c) = active
+                                    && let Some(f) = &ui.current
+                                    && Arc::ptr_eq(&c.light, &f.device)
+                                    && !c.measuring
+                                    && !ui.frozen
+                                    && ui.scan.is_none()
+                                    && ui.pending_photo.is_none()
+                                {
+                                    if let Some(cm) = cm
+                                        && let Some(state) =
+                                            c.focus.filter(|s| s.matches_manual(s.value))
+                                    {
+                                        ui.control(DeviceCommand::Fit(c.light, cm, state.value));
+                                    } else if cm.is_none() {
+                                        let key =
+                                            crate::doc_scan::desk::key(&c.path, f.width, f.height);
+                                        ui.save_setting(hwnd, SettingChange::Distance(key, None));
+                                    }
+                                }
+                            }
                             settings_window::Action::SaveCalibration => {
                                 ui.save_focus_calibration(hwnd)
                             }
@@ -2037,6 +2113,10 @@ impl Ui {
         let effective = self.effective_settings();
         let settings = &effective.software_focus;
         let focus = settings_window::FocusDisplay {
+            calibration_available: !self.frozen
+                && self.scan.is_none()
+                && self.pending_photo.is_none()
+                && camera.as_ref().is_some_and(|c| !c.measuring),
             desk_status: camera.as_ref().map_or("", |c| c.desk_status),
             desk_enabled: camera
                 .as_ref()
@@ -2059,12 +2139,28 @@ impl Ui {
                 .as_ref()
                 .and_then(|camera| settings.saved_position(&camera.path)),
         };
+        let distances = camera
+            .as_ref()
+            .zip(self.current.as_ref())
+            .and_then(|(c, f)| {
+                settings
+                    .points
+                    .get(&crate::doc_scan::desk::key(&c.path, f.width, f.height))
+            })
+            .map(|v| {
+                v.iter()
+                    .map(|p| format!("{} cm → {}", p.cm, p.value))
+                    .collect::<Vec<_>>()
+                    .join("，")
+            })
+            .unwrap_or_default();
         drop(camera);
         settings_window::sync(
             &self.model,
             &self.store.data_dir().to_string_lossy(),
             focus,
             &effective,
+            &distances,
         );
     }
 
@@ -2290,6 +2386,22 @@ impl Ui {
         }
     }
     fn device_status(&mut self) {
+        let point = self.shared.focus_point.lock().unwrap().take();
+        if let Some(p) = point
+            && self.visible
+            && self
+                .shared
+                .link
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(&c.light, &p.device))
+        {
+            self.save_setting(
+                HWND(self.handle.0 as *mut _),
+                SettingChange::Distance(p.key, Some(p.point)),
+            );
+        }
         let sample = self.shared.desk_sample.lock().unwrap().take();
         if let Some(sample) = sample
             && self.visible
@@ -2637,6 +2749,8 @@ impl Ui {
                             && matches!(
                                 change,
                                 SettingChange::SoftwareFocus(_)
+                                    | SettingChange::PredictFocus(_)
+                                    | SettingChange::Distance(..)
                                     | SettingChange::FocusCalibration(..)
                             )
                         {
@@ -2656,6 +2770,9 @@ impl Ui {
                             match written {
                                 Ok(()) if matches!(change, SettingChange::PhotoFolder(_)) => {
                                     self.toast(hwnd, "照片保存位置已更新");
+                                }
+                                Ok(()) if matches!(change, SettingChange::Distance(..)) => {
+                                    self.toast(hwnd, "距离标定记录已更新")
                                 }
                                 Ok(()) if matches!(change, SettingChange::FocusCalibration(..)) => {
                                     self.toast(hwnd, "已保存桌面焦点");

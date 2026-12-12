@@ -66,14 +66,42 @@ pub struct Settings {
     pub auto_denoise: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusPoint {
+    pub cm: u16,
+    pub value: i32,
+    pub step: i32,
+    pub curvature: u16,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SoftwareFocusSettings {
     pub enabled: bool,
     pub positions: BTreeMap<String, i32>,
+    pub predictive: bool,
+    pub points: BTreeMap<String, Vec<FocusPoint>>,
 }
 
 impl SoftwareFocusSettings {
+    /// 近轴近似下用物距的倒数做局部插值，不外推到标定区间以外。
+    pub fn position_for_distance(&self, key: &str, cm: u16, step: i32) -> Option<i32> {
+        let points = self.points.get(key)?;
+        let valid = || {
+            points
+                .iter()
+                .filter(|p| p.step == step && step > 0 && (5..=200).contains(&p.cm))
+        };
+        let a = valid().filter(|p| p.cm <= cm).max_by_key(|p| p.cm)?;
+        let b = valid().filter(|p| p.cm >= cm).min_by_key(|p| p.cm)?;
+        if a.cm == b.cm {
+            return Some(a.value);
+        }
+        let inverse = |d: u16| 1.0 / f64::from(d);
+        let t = (inverse(cm) - inverse(a.cm)) / (inverse(b.cm) - inverse(a.cm));
+        Some((f64::from(a.value) * (1. - t) + f64::from(b.value) * t).round() as i32)
+    }
+
     pub fn saved_position(&self, path: &str) -> Option<i32> {
         self.positions
             .get(&crate::layout::device_instance(path))
@@ -2707,6 +2735,32 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn distance_lookup_stays_within_calibrated_device_and_range() {
+        let mut s = SoftwareFocusSettings::default();
+        s.points.insert(
+            "a".into(),
+            vec![
+                FocusPoint {
+                    cm: 60,
+                    value: 20,
+                    step: 5,
+                    curvature: 80,
+                },
+                FocusPoint {
+                    cm: 20,
+                    value: 80,
+                    step: 5,
+                    curvature: 90,
+                },
+            ],
+        );
+        assert_eq!(s.position_for_distance("a", 30, 5), Some(50));
+        assert_eq!(s.position_for_distance("a", 60, 5), Some(20));
+        for (key, cm, step) in [("b", 30, 5), ("a", 61, 5), ("a", 30, 2)] {
+            assert_eq!(s.position_for_distance(key, cm, step), None);
+        }
+    }
     #[test]
     fn prediction_defaults_and_custom_weights_survive_restart() {
         use crate::ink_predict::{PredictionMode, PredictionSettings};

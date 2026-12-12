@@ -46,7 +46,7 @@ impl Page {
 
     fn height(self) -> i32 {
         match self {
-            Self::Camera => 715,
+            Self::Camera => 1050,
             Self::Capture => 350,
             Self::Display => 355,
             Self::Prediction => 470,
@@ -60,6 +60,9 @@ pub(super) enum Action {
     Command(Command),
     Focus(FocusCommand),
     SoftwareFocus(bool),
+    PredictFocus(bool),
+    Distance(Option<u16>),
+    Recall(u16),
     SaveCalibration,
     Desk(bool),
     InkPressure(u8),
@@ -73,6 +76,7 @@ pub(super) struct FocusDisplay {
     pub pending: bool,
     pub failed: bool,
     pub experimental: bool,
+    pub calibration_available: bool,
     pub saved_position: Option<i32>,
     pub desk_status: &'static str,
     pub desk_enabled: bool,
@@ -95,6 +99,12 @@ enum Id {
     Status,
     SoftwareFocus,
     SaveCalibration,
+    PredictFocus,
+    Distance,
+    Fit,
+    ResetFit,
+    Recall,
+    Points,
     CalibrationStatus,
     Desk,
     DeskReset,
@@ -375,6 +385,7 @@ pub(super) fn sync(
     data_path: &str,
     focus: FocusDisplay,
     settings: &crate::storage::Settings,
+    distances: &str,
 ) {
     with_window(|window| {
         window.camera_open = model.current_camera.is_some() && model.is_live;
@@ -477,6 +488,24 @@ pub(super) fn sync(
         );
         window.text_if_changed(Id::Photos, &model.storage_path);
         window.text_if_changed(Id::Data, data_path);
+        window.send(
+            Id::PredictFocus,
+            BM_SETCHECK,
+            usize::from(settings.software_focus.predictive),
+            0,
+        );
+        window.text_if_changed(
+            Id::Points,
+            if distances.is_empty() {
+                "当前设备及分辨率还没有距离标定。"
+            } else {
+                distances
+            },
+        );
+        window.enable(
+            Id::ResetFit,
+            focus.calibration_available && !distances.is_empty(),
+        );
         window.update_focus(focus);
         window.update_pressure(model.ink_pressure);
         window.update_prediction(model.prediction);
@@ -637,6 +666,44 @@ impl Window {
                 [x + 137, 619, 96, 31],
             ),
             (camera, Label, Some(Id::DeskStatus), "", [x, 660, 0, 52]),
+            (
+                camera,
+                CheckBox,
+                Some(Id::PredictFocus),
+                "两帧估焦（实验性）",
+                [x, 722, 240, 28],
+            ),
+            (
+                camera,
+                Label,
+                None,
+                "启用软件对焦并保存桌面焦点。手动调清细字，输入镜头到纸面的厘米数。标定会向两侧各试一步再回位。",
+                [x, 760, 0, 78],
+            ),
+            (camera, Edit, Some(Id::Distance), "", [x, 842, 60, 28]),
+            (camera, Label, None, "厘米", [x + 68, 845, 45, 25]),
+            (
+                camera,
+                Button,
+                Some(Id::Fit),
+                "标定此距离",
+                [x + 115, 840, 102, 32],
+            ),
+            (
+                camera,
+                Button,
+                Some(Id::ResetFit),
+                "清除记录",
+                [x + 225, 840, 92, 32],
+            ),
+            (
+                camera,
+                Button,
+                Some(Id::Recall),
+                "按距离调焦（标定范围内）",
+                [x, 882, 240, 32],
+            ),
+            (camera, Label, Some(Id::Points), "", [x, 924, 0, 116]),
             (display, Label, None, "主题", [x, 79, 0, 24]),
             (display, Combo, Some(Id::Theme), "", [x, 104, 168, 120]),
             (display, Label, None, "笔压强度", [x, 155, 0, 24]),
@@ -1090,6 +1157,11 @@ impl Window {
         for id in [Id::Value, Id::Slider, Id::Apply] {
             self.enable(id, editable);
         }
+        self.enable(
+            Id::Fit,
+            editable && focus.experimental && focus.calibration_available && !focus.failed,
+        );
+        self.enable(Id::Recall, editable && focus.calibration_available);
         self.enable(Id::Desk, self.camera_open && focus.desk_enabled);
         self.enable(
             Id::DeskReset,
@@ -1199,6 +1271,26 @@ impl Window {
             )),
             id if id == Id::SoftwareFocus as u16 => {
                 Action::SoftwareFocus(self.send(Id::SoftwareFocus, BM_GETCHECK, 0, 0) != 0)
+            }
+            id if id == Id::PredictFocus as u16 => {
+                Action::PredictFocus(self.send(Id::PredictFocus, BM_GETCHECK, 0, 0) != 0)
+            }
+            id if id == Id::ResetFit as u16 => Action::Distance(None),
+            id if id == Id::Fit as u16 || id == Id::Recall as u16 => {
+                let Some(cm) = read_text(self.child(Id::Distance))
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|cm| (5..=200).contains(cm))
+                else {
+                    self.text(Id::Points, "请输入 5 至 200 之间的整数厘米数。");
+                    return None;
+                };
+                if id == Id::Recall as u16 {
+                    Action::Recall(cm)
+                } else {
+                    Action::Distance(Some(cm))
+                }
             }
             id if id == Id::SaveCalibration as u16 => Action::SaveCalibration,
             id if id == Id::Desk as u16 => Action::Desk(false),

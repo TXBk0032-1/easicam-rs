@@ -1,4 +1,5 @@
 //! 从直播亮度边缘判断是否值得进行一次小范围对比度对焦。
+use crate::storage::FocusPoint;
 use std::time::{Duration, Instant};
 
 const INTERVAL: Duration = Duration::from_millis(200);
@@ -46,13 +47,21 @@ fn sample(data: &[u8], width: usize, height: usize) -> Option<Sample> {
     let fine_radius = (radius / 3).max(1);
     let coarse_radius = (radius * 4).min(width.min(height) / 4);
     let mut outlines = 0;
+    let mut soft = 0;
     let mut scene = [0u16; 24];
     let (mut fine, mut broad, mut edges) = (0, 0, 0);
     // 取画面中央网格的细边缘与宽边缘。宽边缘用于判断纹理和检测场景变化。
     for gy in 0..32 {
         for gx in 0..48 {
-            let x = width / 4 + gx * width / 96;
-            let y = height / 4 + gy * height / 64;
+            // 固定的分层错位采样覆盖 24 个区域，避免等间距横线、方格与采样周期重合。
+            let k = (gy * 48 + gx) as u32;
+            let offset = |salt: u32| (k.wrapping_mul(salt) >> 24) as usize;
+            let coordinate = |n: usize, i: usize, j: usize, count: usize| {
+                let margin = coarse_radius.max(n / 8);
+                margin + (i * 256 + j) * (n - 2 * margin) / (count * 256)
+            };
+            let x = coordinate(width, gx, offset(0x9e3779b9), 48);
+            let y = coordinate(height, gy, offset(0x7f4a7c15), 32);
             let left = luma(x - radius, y);
             let right = luma(x + radius, y);
             let top = luma(x, y - radius);
@@ -66,6 +75,7 @@ fn sample(data: &[u8], width: usize, height: usize) -> Option<Sample> {
                 .max((luma(x, y - coarse_radius) - luma(x, y + coarse_radius)).abs());
             outlines += i32::from(coarse >= 40);
             let wide = bh.max(bv);
+            soft += i32::from(coarse >= 12 && wide < 10 && coarse > 2 * wide);
             if wide >= 15 {
                 let narrow = if bh >= bv {
                     (luma(x - fine_radius, y) - luma(x + fine_radius, y)).abs()
@@ -78,7 +88,9 @@ fn sample(data: &[u8], width: usize, height: usize) -> Option<Sample> {
             }
         }
     }
-    let severe = outlines >= 45 && (edges < 45 || broad < edges * 40 * 40);
+    // 仍可分辨远距离轮廓、近距离梯度却消失时，不能当成白纸放行。
+    let severe =
+        (outlines >= 45 && (edges < 8 || broad < edges * 40 * 40)) || (soft >= 300 && edges < 8);
     (edges >= 45 || severe).then(|| Sample {
         // 平缓亮度变化的分数接近 1，锐利边缘的细尺度梯度更集中。
         sharpness: if edges < 45 {
@@ -114,6 +126,10 @@ pub(crate) struct Search {
     probes: u8,
     monitor: Option<(Instant, Option<Sample>)>,
     best: (i32, f32),
+    peak: Option<Sample>,
+    pub prior: Option<FocusPoint>,
+    jump: bool,
+    last_peak: Option<Sample>,
 }
 
 impl Search {
@@ -142,11 +158,17 @@ impl Search {
             probes: 0,
             monitor: None,
             best: (origin, 0.0),
+            peak: None,
+            prior: None,
+            jump: false,
+            last_peak: None,
         })
     }
 
     /// 在同一页上不反复试探。冷却后换页可以重新爬山，严重失焦随时交给自动。
     pub(crate) fn monitor(mut self, value: i32, now: Instant) -> Self {
+        self.last_peak = self.peak.take();
+        self.jump = false;
         self.origin = value;
         self.position = value;
         self.monitor = Some((now + Duration::from_secs(3), self.baseline));
@@ -203,7 +225,36 @@ impl Search {
                 return Some(Decision::Finish(self.origin));
             }
             let energy = previous.energy.min(current.energy);
+            if self.probes == 1
+                && let Some(prior) = self.prior
+                && let Some(target) = predict(
+                    prior,
+                    self.origin,
+                    self.direction,
+                    base,
+                    Sample { energy, ..current },
+                )
+                && (self.min..=self.max).contains(&target)
+            {
+                if energy > self.best.1 * 1.05 {
+                    self.best = (self.position, energy);
+                    self.peak = Some(current);
+                }
+                self.direction = if target > self.origin {
+                    self.direction.abs()
+                } else {
+                    -self.direction.abs()
+                };
+                self.jump = true;
+                return Some(self.move_to(target, now));
+            }
+            if std::mem::take(&mut self.jump) && energy <= self.best.1 * 1.05 {
+                // 预测未改善，回到已验证位置并沿相邻步长继续，不把预测值当成最终焦点。
+                self.position = self.best.0;
+                return Some(self.next_probe(now));
+            }
             if energy > self.best.1 * 1.05 {
+                self.peak = Some(current);
                 self.best = (self.position, energy);
                 return Some(self.next_probe(now));
             }
@@ -218,12 +269,26 @@ impl Search {
 
         if let (Some((_, reference)), Some(s)) = (&mut self.monitor, current) {
             reference.get_or_insert(s);
+            if s.sharpness >= BLUR
+                && !s.severe
+                && self
+                    .last_peak
+                    .is_none_or(|old| !old.same_scene(s) || s.sharpness > old.sharpness)
+            {
+                self.last_peak = Some(s);
+            }
         }
         let Some(current) = current.filter(|s| {
             s.sharpness < BLUR
                 && (s.severe
                     || self.monitor.is_none_or(|(until, reference)| {
-                        now >= until && reference.is_some_and(|base| !base.same_scene(*s))
+                        now >= until
+                            && (reference.is_some_and(|base| !base.same_scene(*s))
+                                || self.last_peak.is_some_and(|peak| {
+                                    peak.same_scene(*s)
+                                        && s.sharpness < peak.sharpness * 0.80
+                                        && s.energy < peak.energy * 0.76
+                                }))
                     }))
         }) else {
             self.previous = None;
@@ -247,9 +312,19 @@ impl Search {
             return Some(Decision::Auto);
         }
         self.monitor = None;
+        self.peak = Some(current);
         self.baseline = Some(current);
         self.best = (self.origin, current.energy);
         Some(self.next_probe(now))
+    }
+
+    fn move_to(&mut self, position: i32, now: Instant) -> Decision {
+        self.probes += 1;
+        self.position = position;
+        self.previous = None;
+        self.next_sample = now + SETTLE;
+        self.settle_frames = 3;
+        Decision::Probe(position)
     }
 
     fn next_probe(&mut self, now: Instant) -> Decision {
@@ -257,15 +332,157 @@ impl Search {
             && let Some(position) = self.position.checked_add(self.direction)
             && (self.min..=self.max).contains(&position)
         {
-            self.probes += 1;
-            self.position = position;
-            self.previous = None;
-            self.next_sample = now + SETTLE;
-            self.settle_frames = 3;
-            Decision::Probe(position)
+            self.move_to(position, now)
         } else {
             Decision::Finish(self.best.0)
         }
+    }
+}
+
+/// 近峰值处近似 ln(细边缘能量) = 常数 - k × 距离最佳位置的步数²。
+/// 由同场景两个已知镜头位置消去常数。最多跨四格，超出标定范围时继续爬山。
+fn predict(prior: FocusPoint, origin: i32, delta: i32, a: Sample, b: Sample) -> Option<i32> {
+    if delta == 0
+        || prior.step != delta.abs()
+        || prior.value.abs_diff(origin) > prior.step.unsigned_abs().saturating_mul(6)
+        || a.severe
+        || b.severe
+        || !a.same_scene(b)
+        || a.energy <= 0.
+        || b.energy <= 0.
+        || !(15..=1250).contains(&prior.curvature)
+    {
+        return None;
+    }
+    let change = (b.energy / a.energy).ln();
+    if !(0.08..=1.6).contains(&change.abs()) {
+        return None;
+    }
+    let steps = 0.5 * (1. + change * 1000. / prior.curvature as f32);
+    if !(1.5..=4.4).contains(&steps.abs()) {
+        return None;
+    }
+    origin.checked_add(delta.checked_mul(steps.round() as i32)?)
+}
+
+/// 在用户已调清的中心位置和两个相邻位置，各取两帧稳定图像。只保留响应参数。
+pub(crate) struct CalibrationRun {
+    point: FocusPoint,
+    center: Option<Sample>,
+    left: Option<f32>,
+    prev: Option<Sample>,
+    pub result: Option<FocusPoint>,
+    next: Instant,
+    end: Instant,
+}
+impl CalibrationRun {
+    pub fn new(cm: u16, value: i32, min: i32, max: i32, step: i32, now: Instant) -> Option<Self> {
+        if !(5..=200).contains(&cm)
+            || step <= 0
+            || value.checked_sub(step)? < min
+            || value.checked_add(step)? > max
+        {
+            return None;
+        }
+        Some(Self {
+            point: FocusPoint {
+                cm,
+                value,
+                step,
+                curvature: 0,
+            },
+            center: None,
+            left: None,
+            prev: None,
+            result: None,
+            next: now,
+            end: now + Duration::from_secs(6),
+        })
+    }
+    pub fn origin(&self) -> i32 {
+        self.point.value
+    }
+    pub fn observe(&mut self, data: &[u8], w: u32, h: u32, now: Instant) -> Option<Decision> {
+        if now >= self.end {
+            return Some(Decision::Finish(self.origin()));
+        }
+        if now < self.next {
+            return None;
+        }
+        self.next = now + Duration::from_millis(100);
+        self.consider(sample(data, w as _, h as _))
+    }
+    fn consider(&mut self, s: Option<Sample>) -> Option<Decision> {
+        let done = Some(Decision::Finish(self.origin()));
+        let Some(s) = s.filter(|s| !s.severe && s.energy > 0.) else {
+            return done;
+        };
+        let a = self.prev.replace(s)?;
+        if !s.same_scene(a) || (s.energy / a.energy - 1.).abs() > 0.12 {
+            return done;
+        }
+        self.prev = None;
+        let energy = (s.energy + a.energy) * 0.5;
+        let Some(center) = self.center else {
+            if s.sharpness < BLUR {
+                return done;
+            }
+            self.center = Some(Sample { energy, ..s });
+            return Some(Decision::Probe(self.origin() - self.point.step));
+        };
+        if !center.same_scene(a) || !center.same_scene(s) {
+            return done;
+        }
+        let loss = (center.energy / energy).ln();
+        if !(0.015..=1.25).contains(&loss) {
+            return done;
+        }
+        let Some(left) = self.left else {
+            self.left = Some(loss);
+            return Some(Decision::Probe(self.origin() + self.point.step));
+        };
+        if left.max(loss) <= left.min(loss) * 3. {
+            self.point.curvature = ((left + loss) * 500.).round() as u16;
+            self.result = Some(self.point);
+        }
+        done
+    }
+}
+
+/// 硬件接管后等待稳定清晰的连续图像，只有软件发起的接管才允许回锁。
+pub(crate) struct AutoWatch {
+    next: Instant,
+    end: Instant,
+    last: Option<Sample>,
+    count: u8,
+}
+impl AutoWatch {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            next: now + Duration::from_millis(650),
+            end: now + Duration::from_secs(5),
+            last: None,
+            count: 0,
+        }
+    }
+    pub fn check(&mut self, data: &[u8], w: u32, h: u32, now: Instant) -> Option<bool> {
+        if now >= self.end {
+            return Some(false);
+        }
+        if now < self.next {
+            return None;
+        }
+        self.next = now + INTERVAL;
+        let cur = sample(data, w as _, h as _).filter(|s| !s.severe && s.sharpness >= BLUR);
+        self.count = if self.last.zip(cur).is_some_and(|(a, b)| {
+            a.same_scene(b) && (a.sharpness - b.sharpness).abs() < 0.1 * a.sharpness
+        }) {
+            self.count + 1
+        } else {
+            0
+        };
+        self.last = cur;
+        (self.count >= 2).then_some(true)
     }
 }
 
@@ -366,6 +583,121 @@ mod tests {
 
     fn feed(search: &mut Search, frame: &[u8], now: Instant) -> Option<Decision> {
         (0..3).find_map(|_| search.observe(frame, 640, 360, now))
+    }
+
+    #[test]
+    fn sharp_ruled_pages_and_heavy_blur_do_not_alias() {
+        let mut data = vec![230; 1920 * 1080 * 4];
+        for gap in [44, 80, 90, 120] {
+            for offset in 0..16 {
+                data.fill(230);
+                for y in (offset..1080).step_by(gap) {
+                    data[y * 7680..(y + 1) * 7680].fill(40);
+                }
+                let mut burst = Burst::default();
+                assert!(
+                    (0..3).any(|_| burst.observe(&data, 1920, 1080, true).1),
+                    "gap={gap} offset={offset}"
+                );
+            }
+        }
+        let row = (0..1920usize)
+            .flat_map(|i| {
+                let v = (0..81).filter(|k| (i + 90 + k - 40) % 90 < 45).count();
+                [(40 + v * 180 / 81) as u8; 4]
+            })
+            .collect::<Vec<_>>();
+        let page = row.repeat(1080);
+        assert!(sample(&page, 1920, 1080).is_some_and(|v| v.severe));
+    }
+
+    #[test]
+    fn fit_two_sides_and_verify_a_predicted_jump() {
+        let now = Instant::now();
+        let mut run = CalibrationRun::new(35, 50, 0, 100, 5, now).unwrap();
+        assert!(CalibrationRun::new(35, 0, 0, 100, 5, now).is_none());
+        let s = sample(&chart(1), 640, 360).unwrap();
+        let flank = Sample {
+            energy: s.energy * (-0.1f32).exp(),
+            ..s
+        };
+        for (v, expected) in [
+            (s, Decision::Probe(45)),
+            (flank, Decision::Probe(55)),
+            (flank, Decision::Finish(50)),
+        ] {
+            assert_eq!(run.consider(Some(v)), None);
+            assert_eq!(run.consider(Some(v)), Some(expected));
+        }
+        let model = run.result.unwrap();
+        assert_eq!(model.curvature, 100);
+        let mut search = Search::new(65, 0, 100, 5, now).unwrap();
+        search.prior = Some(model);
+        let baseline = Sample {
+            sharpness: 1.,
+            energy: s.energy * (-0.9f32).exp(),
+            ..s
+        };
+        let next = Sample {
+            energy: s.energy * (-0.4f32).exp(),
+            ..baseline
+        };
+        for _ in 0..2 {
+            assert_eq!(search.consider(Some(baseline), now), None);
+        }
+        assert_eq!(
+            search.consider(Some(baseline), now),
+            Some(Decision::Probe(60))
+        );
+        assert_eq!(search.consider(Some(next), now), None);
+        assert_eq!(search.consider(Some(next), now), Some(Decision::Probe(50)));
+        assert_eq!(search.consider(Some(baseline), now), None);
+        assert_eq!(
+            search.consider(Some(baseline), now),
+            Some(Decision::Probe(55))
+        );
+        assert!(
+            predict(
+                model,
+                65,
+                -5,
+                baseline,
+                Sample {
+                    scene: [0; 24],
+                    ..next
+                }
+            )
+            .is_none()
+        );
+        assert!(predict(model, 65, 1, baseline, next).is_none());
+    }
+
+    #[test]
+    fn auto_watch_requires_stable_texture_and_can_time_out() {
+        let now = Instant::now();
+        let mut watch = AutoWatch::new(now);
+        let s = chart(1);
+        for i in 1..=3 {
+            assert_eq!(
+                watch.check(&s, 640, 360, now + Duration::from_secs(i)),
+                (i == 3).then_some(true)
+            );
+        }
+        assert_eq!(
+            AutoWatch::new(now).check(&s, 640, 360, now + Duration::from_secs(6)),
+            Some(false)
+        );
+        let mut search = Search::new(55, 0, 100, 5, now).unwrap().monitor(50, now);
+        let mut a = sample(&s, 640, 360).unwrap();
+        search.consider(Some(a), now);
+        a.sharpness = 1.;
+        a.energy *= 0.45;
+        for i in 4..=6 {
+            assert_eq!(
+                search.consider(Some(a), now + Duration::from_secs(i)),
+                (i == 6).then_some(Decision::Probe(45))
+            );
+        }
     }
 
     #[test]
