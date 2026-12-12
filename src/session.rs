@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod strokes;
+pub use strokes::Strokes;
+
 pub const MIN_ZOOM: f32 = 0.1;
 pub const MAX_ZOOM: f32 = 16.0;
 
@@ -61,71 +64,32 @@ pub struct Stroke {
     pub id: u64,
 }
 
+/// 保留原始点集范围和最大压感半径。擦除时的最小半径要按当时的缩放再算。
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct StrokeBounds {
-    left: f64,
-    top: f64,
-    right: f64,
-    bottom: f64,
-}
-
-impl StrokeBounds {
-    fn point(point: Point) -> Option<Self> {
-        (point.x.is_finite() && point.y.is_finite()).then_some(Self {
-            left: point.x as f64,
-            top: point.y as f64,
-            right: point.x as f64,
-            bottom: point.y as f64,
-        })
-    }
-
-    fn from_points(points: &[Point]) -> Option<Self> {
-        let (&first, rest) = points.split_first()?;
-        let mut bounds = Self::point(first)?;
-        for &point in rest {
-            if !bounds.include(point) {
-                return None;
-            }
-        }
-        Some(bounds)
-    }
-
-    fn include(&mut self, point: Point) -> bool {
-        if !(point.x.is_finite() && point.y.is_finite()) {
-            return false;
-        }
-        let (x, y) = (point.x as f64, point.y as f64);
-        self.left = self.left.min(x);
-        self.top = self.top.min(y);
-        self.right = self.right.max(x);
-        self.bottom = self.bottom.max(y);
-        true
-    }
-
-    fn intersects(self, other: Self, margin: f32) -> bool {
-        if !margin.is_finite() {
-            return true;
-        }
-        let margin = margin as f64;
-        self.right + margin >= other.left
-            && self.left - margin <= other.right
-            && self.bottom + margin >= other.top
-            && self.top - margin <= other.bottom
-    }
+pub(crate) struct StrokeBounds {
+    pub min: Point,
+    pub max: Point,
+    pub radius: f32,
 }
 
 impl Stroke {
     fn bounds(&self) -> Option<StrokeBounds> {
-        StrokeBounds::from_points(&self.points)
-    }
-
-    fn may_intersect(&self, ground: &Swept, tolerance: f32) -> bool {
-        let (Some(stroke), Some(ground)) = (self.bounds(), ground.bounds) else {
-            // 几何数据无效或为空时，交给精确算法处理。
-            return true;
-        };
-        let max_radius = (self.width.max(0.0) * 0.5 * 1.75).max(tolerance * (0.1 / INK_TOLERANCE));
-        stroke.intersects(ground, max_radius)
+        let mut min = *self.points.first()?;
+        let mut max = min;
+        for &Point { x, y } in &self.points {
+            if !(x.is_finite() && y.is_finite()) {
+                return None;
+            }
+            min.x = min.x.min(x);
+            min.y = min.y.min(y);
+            max.x = max.x.max(x);
+            max.y = max.y.max(y);
+        }
+        Some(StrokeBounds {
+            min,
+            max,
+            radius: self.width.max(0.0) * 0.5 * pressure_scale(1.0),
+        })
     }
 }
 
@@ -377,10 +341,7 @@ pub struct Instance {
     pub id: u64,
     pub source: Source,
     pub transform: ViewTransform,
-    pub strokes: Vec<Stroke>,
-    /// 只有改变已完成笔画前缀的操作才更新，供渲染器验证缓存。
-    #[serde(skip)]
-    ink_epoch: u64,
+    pub strokes: Strokes,
     /// Older files kept a full copy of the strokes per step; those are dropped.
     #[serde(default, rename = "edits")]
     history: Vec<Edit>,
@@ -406,8 +367,7 @@ impl Instance {
             id,
             source,
             transform: ViewTransform::default(),
-            strokes: vec![],
-            ink_epoch: 0,
+            strokes: Strokes::default(),
             history: vec![],
             pending: vec![],
         }
@@ -415,7 +375,7 @@ impl Instance {
     #[cfg(any(windows, test))]
     pub(crate) fn ink_prefix(&self, n: usize) -> Option<(u64, u64)> {
         let last = self.strokes.get(n.checked_sub(1)?)?;
-        Some((self.ink_epoch, last.id))
+        Some((self.strokes.epoch, last.id))
     }
     fn record(&mut self, edit: Edit) {
         if self.history.len() >= UNDO_LIMIT {
@@ -458,7 +418,7 @@ impl Instance {
         if let Some(at) = self.pending.iter().position(|(p, _)| *p == pointer) {
             let (_, s) = self.pending.remove(at);
             self.record(Edit::Added);
-            self.strokes.push(s);
+            self.strokes.push_finished(s);
         }
     }
     pub fn cancel_stroke(&mut self, pointer: u32) {
@@ -470,8 +430,7 @@ impl Instance {
     pub fn clear(&mut self) {
         self.cancel_strokes();
         if !self.strokes.is_empty() {
-            self.ink_epoch = stroke_id();
-            let all = std::mem::take(&mut self.strokes);
+            let all = std::mem::take(&mut self.strokes).items;
             self.record(Edit::Cleared(all));
         }
     }
@@ -479,7 +438,6 @@ impl Instance {
         let Some(edit) = self.history.pop() else {
             return false;
         };
-        self.ink_epoch = stroke_id();
         // 撤销之后继续擦时另起一步，不能回头合并更早的编辑。
         if let Some(Edit::Cut { sweep, .. }) = self.history.last_mut() {
             *sweep = None;
@@ -497,7 +455,7 @@ impl Instance {
             }
             Edit::Cleared(mut all) => {
                 all.append(&mut self.strokes);
-                self.strokes = all;
+                self.strokes = all.into();
             }
             // Without the pieces the rest is as it was, less what was cut.
             Edit::Cut { removed, added, .. } => {
@@ -551,15 +509,15 @@ impl Instance {
         tolerance: f32,
     ) -> usize {
         let ground = Swept::new(from, to, half);
-        let cuts: Vec<(usize, Vec<Stroke>)> = self
+        self.strokes.ensure_bounds();
+        let cuts: Vec<_> = self
             .strokes
+            .bounds
             .iter()
             .enumerate()
-            .filter_map(|(at, s)| {
-                s.may_intersect(&ground, tolerance)
-                    .then(|| cut(s, &ground, tolerance))
-                    .flatten()
-                    .map(|pieces| (at, pieces))
+            .filter(|(_, bounds)| ground.may_intersect(**bounds, tolerance))
+            .filter_map(|(at, _)| {
+                cut(&self.strokes[at], &ground, tolerance).map(|pieces| (at, pieces))
             })
             .collect();
         if cuts.is_empty() {
@@ -578,16 +536,22 @@ impl Instance {
         let mut before = before.into_iter().peekable();
         let mut cuts_left = cuts.into_iter().peekable();
         let (mut taken, mut added) = (Vec::new(), Vec::new());
-        let mut kept = Vec::with_capacity(self.strokes.len() + n);
+        let mut kept = Strokes {
+            items: Vec::with_capacity(self.strokes.len() + n),
+            bounds: Vec::with_capacity(self.strokes.len() + n),
+            epoch: stroke_id(),
+        };
         let mut pieces_before = 0;
-        for (at, s) in std::mem::take(&mut self.strokes).into_iter().enumerate() {
+        let old = std::mem::take(&mut self.strokes);
+        for (at, (s, bounds)) in old.items.into_iter().zip(old.bounds).enumerate() {
             let piece = before.next_if_eq(&at).is_some();
             match cuts_left.next_if(|(k, _)| *k == at) {
                 None => {
                     if piece {
                         added.push(kept.len());
                     }
-                    kept.push(s);
+                    kept.items.push(s);
+                    kept.bounds.push(bounds);
                 }
                 Some((_, pieces)) => {
                     // A piece of the cut before goes for good; anything else is
@@ -605,14 +569,13 @@ impl Instance {
                     }
                     for p in pieces {
                         added.push(kept.len());
-                        kept.push(p);
+                        kept.push_finished(p);
                     }
                 }
             }
             pieces_before += usize::from(piece);
         }
         self.strokes = kept;
-        self.ink_epoch = stroke_id();
         if !taken.is_empty() {
             removed.extend(taken);
             removed.sort_by_key(|(at, _)| *at);
@@ -643,7 +606,7 @@ impl Instance {
 struct Swept {
     planes: [(f64, f64, f64); 6],
     count: usize,
-    bounds: Option<StrokeBounds>,
+    bounds: Option<[f64; 4]>,
 }
 
 impl Swept {
@@ -675,17 +638,29 @@ impl Swept {
             && ty.is_finite()
             && hx.is_finite()
             && hy.is_finite())
-        .then_some(StrokeBounds {
-            left: fx.min(tx) - hx,
-            top: fy.min(ty) - hy,
-            right: fx.max(tx) + hx,
-            bottom: fy.max(ty) + hy,
-        });
+        .then_some([
+            fx.min(tx) - hx,
+            fy.min(ty) - hy,
+            fx.max(tx) + hx,
+            fy.max(ty) + hy,
+        ]);
         Self {
             planes,
             count,
             bounds,
         }
+    }
+
+    fn may_intersect(&self, stroke: Option<StrokeBounds>, tolerance: f32) -> bool {
+        let (Some(stroke), Some([left, top, right, bottom])) = (stroke, self.bounds) else {
+            // 几何数据无效或为空时，交给精确算法处理。
+            return true;
+        };
+        let margin = f64::from(stroke.radius.max(tolerance * (0.1 / INK_TOLERANCE)));
+        f64::from(stroke.max.x) + margin >= left
+            && f64::from(stroke.min.x) - margin <= right
+            && f64::from(stroke.max.y) + margin >= top
+            && f64::from(stroke.min.y) - margin <= bottom
     }
 
     /// The part of the segment from `a` to `b` that comes within `ra` (at `a`)
@@ -1285,7 +1260,7 @@ impl Instance {
         }
         t.quarter_turns %= 4;
         self.strokes.iter_mut().for_each(Stroke::repair);
-        self.ink_epoch = stroke_id();
+        self.strokes.ensure_bounds();
         for edit in &mut self.history {
             match edit {
                 Edit::Added => {}
@@ -1567,8 +1542,10 @@ mod tests {
         let ground = Swept::new(at(50.0, 8.0), at(50.0, 8.0), (0.1, 0.1));
         let candidates = i
             .strokes
+            .bounds
             .iter()
-            .filter(|stroke| stroke.may_intersect(&ground, INK_TOLERANCE))
+            .enumerate()
+            .filter(|(_, b)| ground.may_intersect(**b, INK_TOLERANCE))
             .count();
         assert_eq!(candidates, 1);
         let exact_hits = i
@@ -1580,9 +1557,11 @@ mod tests {
         let total_segments: usize = i.strokes.iter().map(|stroke| stroke.points.len() - 1).sum();
         let candidate_segments: usize = i
             .strokes
+            .bounds
             .iter()
-            .filter(|stroke| stroke.may_intersect(&ground, INK_TOLERANCE))
-            .map(|stroke| stroke.points.len() - 1)
+            .enumerate()
+            .filter(|(_, b)| ground.may_intersect(**b, INK_TOLERANCE))
+            .map(|(at, _)| i.strokes[at].points.len() - 1)
             .sum();
         assert_eq!(total_segments - candidate_segments, 128 * 63);
 
@@ -1613,7 +1592,7 @@ mod tests {
                     for (ground_index, ground) in sweeps.iter().enumerate() {
                         if cut(&i.strokes[0], ground, tolerance).is_some() {
                             assert!(
-                                i.strokes[0].may_intersect(ground, tolerance),
+                                ground.may_intersect(i.strokes.bounds[0], tolerance),
                                 "width={width}, pressure={pressure:?}, tolerance={tolerance}, ground_index={ground_index}"
                             );
                         }
@@ -1630,10 +1609,10 @@ mod tests {
         i.pen_end(0);
 
         let ground = Swept::new(at(0.0, 0.0), at(0.0, 0.0), (0.1, 0.1));
-        assert!(!i.strokes[0].may_intersect(&ground, INK_TOLERANCE));
+        assert!(!ground.may_intersect(i.strokes.bounds[0], INK_TOLERANCE));
         // 直接改公开坐标后，粗筛仍需基于当前点集计算。
         i.strokes[0].points[0] = at(0.0, 0.0);
-        assert!(i.strokes[0].may_intersect(&ground, INK_TOLERANCE));
+        assert!(i.strokes.bounds.is_empty());
 
         assert_eq!(erase_at(&mut i, 0.0, 0.0, 0.1, false), 1);
         assert!(i.strokes.is_empty());

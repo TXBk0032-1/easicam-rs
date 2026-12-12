@@ -590,3 +590,62 @@ fn damaged_recovered_sessions_do_not_panic() {
         panics[..panics.len().min(8)].join("\n")
     );
 }
+
+/// 以逐笔精确裁剪为参照，覆盖缓存经过分割、撤销、外部编辑和文件恢复的过程。
+#[test]
+fn cached_eraser_agrees_with_exact_cuts() {
+    for seed in seeds(iterations(150)) {
+        let mut rng = Rng::new(seed);
+        let mut i = Instance::new(1, Source::Live);
+        for _ in 0..24 {
+            draw(&mut rng, &mut i);
+        }
+        for step in 0..24 {
+            match rng.below(8) {
+                0 => {
+                    i.undo();
+                }
+                1 => i = serde_json::from_slice(&serde_json::to_vec(&i).unwrap()).unwrap(),
+                2 if !i.strokes.is_empty() => {
+                    let at = rng.below(i.strokes.len());
+                    let s = &mut i.strokes[at];
+                    s.width = rng.f32_in(0.1, 25.0);
+                    let k = rng.below(s.points.len());
+                    s.points[k] = point(&mut rng);
+                }
+                _ => draw(&mut rng, &mut i),
+            }
+            let (a, b) = (point(&mut rng), point(&mut rng));
+            let half = (rng.f32_in(0.0, 3.0), rng.f32_in(0.0, 3.0));
+            let swept = Swept::new(a, b, half);
+            let tolerance = *rng.pick(&[0.01, 0.25, 4.0]);
+            let mut expected = Vec::new();
+            let mut hits = 0;
+            for stroke in &i.strokes {
+                if let Some(pieces) = cut(stroke, &swept, tolerance) {
+                    hits += 1;
+                    expected.extend(pieces);
+                } else {
+                    expected.push(stroke.clone());
+                }
+            }
+            assert_eq!(
+                i.erase_box(a, b, half, None, rng.chance(0.5), tolerance),
+                hits,
+                "seed {seed} step {step}"
+            );
+            // 精确参照和实际裁剪会分别分配新片段 ID，只比较内容和顺序。
+            for (wanted, actual) in expected.iter_mut().zip(&i.strokes) {
+                wanted.id = actual.id;
+            }
+            assert_eq!(i.strokes, expected, "seed {seed} step {step}");
+            assert!(
+                i.strokes
+                    .bounds
+                    .iter()
+                    .copied()
+                    .eq(i.strokes.iter().map(Stroke::bounds))
+            );
+        }
+    }
+}
