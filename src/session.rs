@@ -492,13 +492,8 @@ impl Instance {
         self.strokes.ensure_bounds();
         let cuts: Vec<_> = self
             .strokes
-            .bounds
-            .iter()
-            .enumerate()
-            .filter(|(_, bounds)| ground.may_intersect(**bounds, tolerance))
-            .filter_map(|(at, _)| {
-                cut(&self.strokes[at], &ground, tolerance).map(|pieces| (at, pieces))
-            })
+            .candidates(&ground, tolerance)
+            .filter_map(|at| cut(&self.strokes[at], &ground, tolerance).map(|pieces| (at, pieces)))
             .collect();
         if cuts.is_empty() {
             return 0;
@@ -1579,6 +1574,59 @@ mod tests {
             .iter()
             .map(|s| (x(&s.points[0]), x(s.points.last().unwrap())))
             .collect()
+    }
+
+    #[test]
+    fn indexed_sweeps_match_linear_after_splices_restore_and_mutation() {
+        let mut s = Session::new();
+        let i = s.current_mut();
+        for n in 0..600 {
+            let p = Point {
+                x: (n % 30) as f32 * 28.,
+                y: (n / 30) as f32 * 32.,
+            };
+            i.pen_begin(0, p, 0, 4., Some(0.9));
+            i.pen_append(
+                0,
+                Point {
+                    x: p.x + 24.,
+                    y: p.y + 24.,
+                },
+                Some(0.2),
+            );
+            i.pen_end(0);
+        }
+        for step in 0..130 {
+            let p = Point {
+                x: ((step * 47) % 800) as f32,
+                y: ((step * 89) % 640) as f32,
+            };
+            let q = Point {
+                x: p.x + 20.,
+                y: p.y + 28.,
+            };
+            let half = (2. + (step % 17) as f32, 3.);
+            let ground = Swept::new(p, q, half);
+            i.strokes.ensure_bounds();
+            let linear: Vec<_> = i
+                .strokes
+                .bounds
+                .iter()
+                .enumerate()
+                .filter_map(|(k, b)| ground.may_intersect(*b, 1.).then_some(k))
+                .collect();
+            assert_eq!(
+                i.strokes.candidates(&ground, 1.).collect::<Vec<_>>(),
+                linear
+            );
+            i.erase(p, q, half, false);
+            if step % 7 == 0 {
+                i.undo();
+            }
+            if step % 11 == 0 {
+                i.strokes[0].points[0].x = p.x;
+            }
+        }
     }
 
     #[test]

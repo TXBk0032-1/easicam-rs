@@ -25,6 +25,24 @@ impl StrokeBounds {
     }
 }
 
+// 两层包围盒索引。笔画按书写顺序分组，组内精确检查。
+// 每组记录笔数而非绝对下标，切断一笔不需要给后面所有笔重新编号。
+const GROUP: usize = 24;
+#[derive(Debug, Clone)]
+struct Block {
+    len: usize,
+    area: Option<StrokeBounds>,
+}
+impl Block {
+    fn of(bounds: &[Option<StrokeBounds>]) -> Self {
+        let area =
+            bounds[0].and_then(|a| bounds[1..].iter().try_fold(a, |a, b| Some(a.union((*b)?))));
+        Self {
+            len: bounds.len(),
+            area,
+        }
+    }
+}
 /// 保持会话文件中的笔画数组格式。每个边界都对应同一位置的笔画。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -32,6 +50,8 @@ pub struct Strokes {
     pub(super) items: Vec<Stroke>,
     #[serde(skip)]
     pub(super) bounds: Vec<Option<StrokeBounds>>,
+    #[serde(skip)]
+    blocks: Vec<Block>,
     /// 只有改变已完成笔画前缀的操作才更新，供渲染器验证缓存。
     #[serde(skip)]
     pub(super) epoch: u64,
@@ -75,11 +95,70 @@ impl Strokes {
         }
     }
 
+    pub(super) fn candidates<'a>(
+        &'a self,
+        ground: &'a super::Swept,
+        tolerance: f32,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let mut offset = 0;
+        self.blocks
+            .iter()
+            .flat_map(move |block| {
+                let start = offset;
+                offset += block.len;
+                let end = if ground.may_intersect(block.area, tolerance) {
+                    offset
+                } else {
+                    start
+                };
+                start..end
+            })
+            .filter(move |&at| ground.may_intersect(self.bounds[at], tolerance))
+    }
+
+    fn rebuild(&mut self) {
+        self.blocks.clear();
+        self.blocks.extend(self.bounds.chunks(GROUP).map(Block::of));
+    }
+    fn refresh(&mut self, changes: &[(usize, Stroke, usize)]) {
+        let (mut before, mut after) = (0, 0);
+        let mut changes = changes.iter().peekable();
+        let mut prune = false;
+        for block in &mut self.blocks {
+            before += block.len;
+            let mut count = block.len;
+            let mut dirty = false;
+            while let Some((_, _, pieces)) = changes.next_if(|c| c.0 < before) {
+                count = count - 1 + *pieces;
+                dirty = true;
+            }
+            if dirty {
+                if count == 0 {
+                    block.len = 0;
+                    prune = true;
+                    continue;
+                }
+                if count > GROUP * 2 {
+                    self.rebuild();
+                    return;
+                }
+                *block = Block::of(&self.bounds[after..after + count]);
+            }
+            after += count;
+            if changes.peek().is_none() {
+                break;
+            }
+        }
+        if prune {
+            self.blocks.retain(|b| b.len > 0);
+        }
+    }
     pub(super) fn pop_finished(&mut self) {
         self.damage.clear();
         self.epoch = stroke_id();
         self.items.pop();
         self.bounds.pop();
+        self.blocks.clear();
     }
 
     /// 返回被替换的原笔画、原位置和替换它的片段数，供合并撤销记录。
@@ -99,6 +178,7 @@ impl Strokes {
                 let old = self.items.splice(at..=at, pieces).next().unwrap();
                 replaced.push((at, old, n));
             }
+            self.refresh(&replaced);
             return replaced;
         }
         // 一次增删多笔时按区间顺序合并，避免每一笔都要挪动后面整段内存。
@@ -118,6 +198,7 @@ impl Strokes {
         }
         self.items.extend(items);
         self.bounds.extend(bounds);
+        self.refresh(&replaced);
         replaced
     }
 
@@ -157,12 +238,22 @@ impl Strokes {
     pub(super) fn ensure_bounds(&mut self) {
         self.bounds
             .extend(self.items[self.bounds.len()..].iter().map(Stroke::bounds));
+        if self.blocks.is_empty() && !self.bounds.is_empty() {
+            self.rebuild();
+        }
     }
 
     pub(super) fn push_finished(&mut self, stroke: Stroke) {
         self.damage.clear();
         self.ensure_bounds();
-        self.bounds.push(stroke.bounds());
+        let area = stroke.bounds();
+        if let Some(last) = self.blocks.last_mut().filter(|b| b.len < GROUP) {
+            last.len += 1;
+            last.area = last.area.zip(area).map(|(a, b)| a.union(b));
+        } else {
+            self.blocks.push(Block { len: 1, area });
+        }
+        self.bounds.push(area);
         self.items.push(stroke);
     }
 }
@@ -180,6 +271,7 @@ impl DerefMut for Strokes {
         // 即使只改了中间一个坐标，笔画 ID 和点数也可能都没变。
         self.damage.clear();
         self.bounds.clear();
+        self.blocks.clear();
         self.epoch = stroke_id();
         &mut self.items
     }
