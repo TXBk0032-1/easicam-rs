@@ -40,6 +40,7 @@ pub struct Settings {
     pub appearance: crate::theme::Appearance,
     pub software_focus: SoftwareFocusSettings,
     pub ink_pressure: u8,
+    pub prediction: crate::ink_predict::PredictionSettings,
     pub detailed_logging: bool,
 }
 
@@ -69,6 +70,7 @@ impl Default for Settings {
             appearance: crate::theme::Appearance::default(),
             software_focus: SoftwareFocusSettings::default(),
             ink_pressure: 100,
+            prediction: Default::default(),
             detailed_logging: false,
         }
     }
@@ -2365,6 +2367,38 @@ mod tests {
         for _ in 0..2 {
             let reopened = Store::at(root.join("config"), store.settings()).unwrap();
             assert!(reopened.load_recovery::<Vec<u8>>().unwrap().is_none());
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prediction_defaults_and_custom_weights_survive_restart() {
+        use crate::ink_predict::{PredictionMode, PredictionSettings};
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.prediction, PredictionSettings::default());
+        let (store, root) = temp_store();
+        for mode in [
+            PredictionMode::Fixed,
+            PredictionMode::Off,
+            PredictionMode::Adaptive,
+        ] {
+            let prediction = PredictionSettings {
+                mode,
+                speed: 0,
+                acceleration: 65,
+                turn_rate: 145,
+                turn_acceleration: 200,
+            };
+            store
+                .save_settings(Settings {
+                    prediction,
+                    ..store.settings()
+                })
+                .unwrap();
+            assert_eq!(
+                startup_settings(&root.join("config")).unwrap().prediction,
+                prediction
+            );
         }
         let _ = fs::remove_dir_all(root);
     }

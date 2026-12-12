@@ -39,6 +39,13 @@ fn guesses_stay_near_the_last_sample() {
                 p.reset();
             }
             p.push(t, x, y);
+            if let Some((gx, gy)) = p.tip(PredictionSettings::default(), 1.0) {
+                let (_, lx, ly) = p.last.unwrap();
+                assert!(
+                    (gx - lx).hypot(gy - ly) <= 18.001,
+                    "seed {seed} step {step}"
+                );
+            }
             if let Some((gx, gy)) = p.predict(ahead, max, slowest) {
                 let (_, lx, ly) = p.last.unwrap();
                 assert!(gx.is_finite() && gy.is_finite(), "seed {seed} step {step}");
@@ -89,6 +96,9 @@ fn broken_samples_give_no_broken_guess() {
                 rng.f32_in(0.0, 100.0)
             };
             p.push(tt, x, y);
+            if let Some((gx, gy)) = p.tip(PredictionSettings::default(), 1.0) {
+                assert!(gx.is_finite() && gy.is_finite(), "seed {seed}");
+            }
             if let Some((gx, gy)) = p.predict(16.0, 40.0, 0.0) {
                 assert!(!gx.is_nan() && !gy.is_nan(), "seed {seed}");
             }

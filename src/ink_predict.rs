@@ -109,7 +109,121 @@ pub struct Predictor {
     slow: Cell<bool>,
 }
 
+/// 每个触点独立计算。固定模式沿用原先的 12 ms、12 DIP 上限。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PredictionMode {
+    Off,
+    Fixed,
+    #[default]
+    Adaptive,
+}
+
+/// 百分比为相对权重，100 表示默认值。时间、速度均来自设备采样。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PredictionSettings {
+    pub mode: PredictionMode,
+    pub speed: u8,
+    pub acceleration: u8,
+    pub turn_rate: u8,
+    pub turn_acceleration: u8,
+}
+
+impl Default for PredictionSettings {
+    fn default() -> Self {
+        Self {
+            mode: PredictionMode::Adaptive,
+            speed: 100,
+            acceleration: 100,
+            turn_rate: 100,
+            turn_acceleration: 100,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Motion {
+    // 速度用 DIP/ms，加速度用 DIP/ms²，转向用弧度。
+    speed: f64,
+    acceleration: f64,
+    turn_rate: f64,
+    turn_acceleration: f64,
+}
+
+impl Motion {
+    fn limits(self, settings: PredictionSettings) -> (f64, f32) {
+        let weight = |v: u8| f64::from(v.min(200)) / 100.0;
+        // 把各项变化量投影至未来 12 ms。给正常采样抖动留出死区，减速比加速更保守。
+        let change = self.acceleration * 12.0 / self.speed.max(0.5);
+        let braking = (change.abs() - 0.15).max(0.0) * if change < 0.0 { 0.95 } else { 0.15 };
+        let turn = (self.turn_rate.abs() * 12.0 - 0.30).max(0.0);
+        let bend = (self.turn_acceleration.abs() * 144.0 - 0.35).max(0.0);
+        let risk = weight(settings.acceleration) * braking
+            + weight(settings.turn_rate) * turn * 0.35
+            + weight(settings.turn_acceleration) * bend * 0.28;
+        // 优先收回快写时额外的延伸。匀速画弧仍保留滤波器的曲线外推。
+        let gain = weight(settings.speed);
+        let fast = (self.speed - 1.0).clamp(0.0, 1.0) * gain;
+        let slow = (1.0 - self.speed * 2.0).max(0.0) * gain;
+        let ahead = (12.0 - 4.0 * slow).max(4.0);
+        let distance = 12.0 + 6.0 * fast / (1.0 + risk * 2.0);
+        let confidence = 1.0 / (1.0 + (risk - 0.35).max(0.0) * 0.5);
+        (ahead * confidence, (distance * confidence) as f32)
+    }
+}
+
 impl Predictor {
+    /// 把最近最多 36 ms 的轨迹等时间分成三段，兼容不同采样率和批量送达。
+    /// 以相邻速度向量的有符号夹角计算转向，跨过正负 π 时不会产生虚假跳变。
+    fn motion(&self, dip: f32) -> Option<Motion> {
+        let &(end, _, _) = self.recent.back()?;
+        let dt = ((end - self.recent.front()?.0) / 3.0).min(12.0);
+        if dt < 4.0 || self.samples < STABLE {
+            return None;
+        }
+        let mut history = self.recent.iter().rev().copied();
+        let mut newer = history.next()?;
+        let mut older = history.next()?;
+        let mut last = (f64::from(newer.1), f64::from(newer.2));
+        let mut velocities = [(0.0, 0.0); 3];
+        for (i, velocity) in velocities.iter_mut().enumerate() {
+            let at = end - dt * (i + 1) as f64;
+            while older.0 > at && history.len() > 0 {
+                newer = older;
+                older = history.next()?;
+            }
+            let t = ((at - older.0) / (newer.0 - older.0)).clamp(0.0, 1.0);
+            let lerp = |a: f32, b: f32| f64::from(a) * (1.0 - t) + f64::from(b) * t;
+            let point = (lerp(older.1, newer.1), lerp(older.2, newer.2));
+            let scale = dt * f64::from(dip);
+            *velocity = ((last.0 - point.0) / scale, (last.1 - point.1) / scale);
+            last = point;
+        }
+        let [now, previous, oldest] = velocities;
+        let angle = |(x, y): (f64, f64), (u, v): (f64, f64)| (x * v - y * u).atan2(x * u + y * v);
+        let rate = angle(previous, now) / dt;
+        let speed = now.0.hypot(now.1);
+        Some(Motion {
+            speed,
+            acceleration: (speed - previous.0.hypot(previous.1)) / dt,
+            turn_rate: rate,
+            turn_acceleration: (rate - angle(oldest, previous) / dt) / dt,
+        })
+    }
+
+    /// 以屏幕像素返回预测位置，dip 是每个设备无关像素对应的像素数。
+    pub fn tip(&self, settings: PredictionSettings, dip: f32) -> Option<(f32, f32)> {
+        if !dip.is_finite() || dip <= 0.0 {
+            return None;
+        }
+        let (ahead, max) = match settings.mode {
+            PredictionMode::Off => return None,
+            PredictionMode::Fixed => (12.0, 12.0),
+            PredictionMode::Adaptive => self.motion(dip)?.limits(settings),
+        };
+        self.predict(ahead, max * dip, 0.08 * f64::from(dip))
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -375,6 +489,147 @@ mod tests {
             if i >= STABLE as usize {
                 assert!(c.predict(12.0, 18.0, 0.0).is_some(), "sample {i}");
             }
+        }
+    }
+
+    #[test]
+    fn modes_and_limits_follow_real_time_and_dpi() {
+        let settings = PredictionSettings::default();
+        let fixed = PredictionSettings {
+            mode: PredictionMode::Fixed,
+            ..settings
+        };
+        for dip in [1.0, 1.5, 2.0] {
+            let mut p = Predictor::default();
+            for ms in [0, 7, 15, 21, 32, 48, 55, 62, 72] {
+                p.push(ms as f64, ms as f32 * 2.0 * dip, 0.0);
+            }
+            let m = p.motion(dip).unwrap();
+            assert!((m.speed - 2.0).abs() < 1e-6 && m.acceleration.abs() < 1e-6);
+            assert_eq!(
+                p.tip(fixed, dip),
+                p.predict(12.0, 12.0 * dip, 0.08 * f64::from(dip))
+            );
+            assert_eq!(p.tip(fixed, dip), Some((156.0 * dip, 0.0)));
+            assert_eq!(p.tip(settings, dip), Some((162.0 * dip, 0.0)));
+            assert_eq!(
+                p.tip(
+                    PredictionSettings {
+                        mode: PredictionMode::Off,
+                        ..settings
+                    },
+                    dip
+                ),
+                None
+            );
+            assert_eq!(
+                p.tip(
+                    PredictionSettings {
+                        speed: 0,
+                        ..settings
+                    },
+                    dip
+                ),
+                p.tip(fixed, dip)
+            );
+            p.push(80.0, 144.0 * dip, 0.0);
+            assert!(p.tip(settings, dip).is_none());
+            p.push(120.0, 160.0 * dip, 0.0);
+            assert!(p.tip(settings, dip).is_none());
+        }
+    }
+
+    #[test]
+    fn braking_and_changing_direction_retract_the_tip() {
+        let settings = PredictionSettings::default();
+        let sample = |points: [(f32, f32); 4]| {
+            let mut p = Predictor::default();
+            for (i, (x, y)) in points.into_iter().enumerate() {
+                p.push(i as f64 * 12.0, x, y);
+            }
+            p.motion(1.0).unwrap()
+        };
+        let brake = sample([(0., 0.), (24., 0.), (48., 0.), (54., 0.)]);
+        assert!(brake.acceleration < 0.0);
+        assert!(
+            brake.limits(settings).0
+                < brake
+                    .limits(PredictionSettings {
+                        acceleration: 0,
+                        ..settings
+                    })
+                    .0
+        );
+        let curve = sample([(0., 0.), (24., 0.), (24., 24.), (0., 24.)]);
+        let reversal = sample([(0., 0.), (24., 0.), (24., 24.), (48., 24.)]);
+        assert!(curve.turn_rate > 0.0 && curve.turn_acceleration.abs() < 1e-6);
+        assert!(reversal.turn_rate < 0.0 && reversal.turn_acceleration < 0.0);
+        assert!(
+            curve.limits(settings).1
+                < curve
+                    .limits(PredictionSettings {
+                        turn_rate: 0,
+                        ..settings
+                    })
+                    .1
+        );
+        assert!(reversal.limits(settings).1 < curve.limits(settings).1);
+        assert_eq!(
+            reversal.limits(PredictionSettings {
+                turn_acceleration: 0,
+                ..settings
+            }),
+            curve.limits(settings)
+        );
+    }
+
+    #[test]
+    fn adaptive_replay_reduces_average_error_on_fast_strokes() {
+        // 同一组带噪声的采样，预测目标为 12 ms 后的位置。未预测的帧也计入误差。
+        let error = |path: Path, rate: f64, mode| {
+            let mut p = Predictor::default();
+            let mut noise = Noise(7, 0.4);
+            let mut sum = 0.0;
+            let mut n = 0;
+            let mut t = 0.0;
+            while t < 600.0 {
+                let (x, y) = path(t);
+                let point = (x + noise.next(), y + noise.next());
+                p.push(t, point.0, point.1);
+                let (px, py) = p
+                    .tip(
+                        PredictionSettings {
+                            mode,
+                            ..Default::default()
+                        },
+                        1.0,
+                    )
+                    .unwrap_or(point);
+                let (fx, fy) = path(t + 12.0);
+                if t >= 48.0 {
+                    sum += (px - fx).hypot(py - fy);
+                    n += 1;
+                }
+                t += rate;
+            }
+            sum / n as f32
+        };
+        for path in [line as Path, circle, zigzag, stop] {
+            for rate in [4.0, 8.0, 16.0] {
+                let fixed = error(path, rate, PredictionMode::Fixed);
+                let adaptive = error(path, rate, PredictionMode::Adaptive);
+                assert!(adaptive < fixed, "{rate} ms: {adaptive} vs {fixed}");
+            }
+        }
+        let small_circle = |t: f64| {
+            (
+                (12.0 * (t / 12.0).cos()) as f32,
+                (12.0 * (t / 12.0).sin()) as f32,
+            )
+        };
+        for rate in [4.0, 8.0, 16.0] {
+            let fixed = error(small_circle, rate, PredictionMode::Fixed);
+            assert!(error(small_circle, rate, PredictionMode::Adaptive) <= fixed + 0.1);
         }
     }
 

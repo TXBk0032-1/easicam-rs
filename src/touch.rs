@@ -21,7 +21,7 @@
 //! 起作用。手掌和笔的橡皮头不随工具变，照旧擦。
 
 use crate::canvas::Rect;
-use crate::ink_predict::Predictor;
+use crate::ink_predict::{PredictionSettings, Predictor};
 use crate::session::{EraseSweep, INK_TOLERANCE, Point, Session, ViewTransform};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -596,11 +596,29 @@ impl Touches {
         max: f32,
         slowest: f64,
     ) -> Vec<(u32, Point)> {
+        self.collect_tips(stale, |p| p.predict(ahead_ms, max, slowest))
+    }
+
+    /// 仅为绘制当前帧生成延伸段，不向笔画、历史或撤销栈写入预测点。
+    pub fn predicted_tips(
+        &self,
+        settings: PredictionSettings,
+        dip: f32,
+        stale: Duration,
+    ) -> Vec<(u32, Point)> {
+        self.collect_tips(stale, |p| p.tip(settings, dip))
+    }
+
+    fn collect_tips(
+        &self,
+        stale: Duration,
+        predict: impl Fn(&Predictor) -> Option<(f32, f32)>,
+    ) -> Vec<(u32, Point)> {
         self.contacts
             .iter()
             .filter(|(_, c)| c.role == Role::Ink && c.arrived.elapsed() <= stale)
             .filter_map(|(id, c)| {
-                let (x, y) = c.tip.predict(ahead_ms, max, slowest)?;
+                let (x, y) = predict(&c.tip)?;
                 Some((*id, Point { x, y }))
             })
             .collect()
@@ -1017,6 +1035,43 @@ mod tests {
         assert_eq!(strokes.len(), 2, "the cancelled one is dropped");
         assert_eq!(strokes[0].points[0], Point { x: 700.0, y: 300.0 });
         assert_eq!(strokes[1].points.len(), 11);
+    }
+
+    #[test]
+    fn adaptive_tips_are_transient_and_per_contact() {
+        let (mut s, r) = board();
+        let mut t = Touches::default();
+        for id in [1, 2] {
+            let y = id as f32 * 100.0;
+            t.down(&mut s, &PEN, r, id, Device::Touch, at(100.0, y, 0.0));
+            for k in 1..=10 {
+                t.moved(
+                    &mut s,
+                    &PEN,
+                    id,
+                    at(100.0 + k as f32 * 16.0, y, k as f64 * 8.0),
+                );
+            }
+        }
+        let settings = PredictionSettings::default();
+        let tips = t.predicted_tips(settings, 1.0, Duration::from_secs(1));
+        assert_eq!(tips.len(), 2);
+        for (id, point) in tips {
+            assert!(point.x > 260.0 && point.x <= 278.0);
+            assert_eq!(point.y, id as f32 * 100.0);
+        }
+        assert!(t.predicted_tips(settings, 1.0, Duration::ZERO).is_empty());
+        for id in [1, 2] {
+            t.up(&mut s, id, false);
+        }
+        assert!(
+            t.predicted_tips(settings, 1.0, Duration::from_secs(1))
+                .is_empty()
+        );
+        assert_eq!(s.current().strokes.len(), 2);
+        for stroke in &s.current().strokes {
+            assert_eq!(stroke.points.last().unwrap().x, 260.0);
+        }
     }
 
     #[test]

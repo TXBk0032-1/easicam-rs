@@ -86,15 +86,8 @@ const UI_TIMER: usize = 1;
 const TOAST_TIMER: usize = 2;
 const PANEL_TIMER: usize = 3;
 const RENDER_RETRY: Duration = Duration::from_secs(2);
-/// Pen prediction (see `ink_predict`): 12 ms past the last sample, at most
-/// 12 DIP, and none once no sample has come for 12 ms (the pen stopped);
-/// while a guess shows, every frame is drawn to check. None either for a pen
-/// slower than 80 DIP a second (back above 120): about 8 cm a second on a
-/// classroom board, slow tracing, whose guess would be a pixel or so.
-const PREDICT_AHEAD_MS: f64 = 12.0;
+/// 笔尖预测只在最近 12 ms 内收到新采样时显示，避免停笔后拖尾。
 const PREDICT_STALE: Duration = Duration::from_millis(12);
-const PREDICT_MAX: f32 = 12.0;
-const PREDICT_SLOWEST: f64 = 0.08;
 /// 1920 像素宽屏上的橡皮大小（DIP）：原版 EraserSettings.DefaultEraserSize
 /// （48×72）的两倍，原版的用起来太小。随屏幕宽度变，不随 DPI 和缩放变；手掌
 /// 橡皮按它放大，所以也一并大了一倍。
@@ -966,6 +959,7 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
     model.retention_days = settings.retention_days.unwrap_or(180).min(u16::MAX as u32) as u16;
     model.prefer_high_frame_rate = settings.prefer_high_frame_rate;
     model.appearance = settings.appearance;
+    model.prediction = settings.prediction;
     let (w, h) = client_size(hwnd);
     model.resize(w as f32, h as f32);
     let renderer = Renderer::Gdi { retry_at: None };
@@ -1878,6 +1872,7 @@ impl Ui {
         self.model.prefer_high_frame_rate = settings.prefer_high_frame_rate;
         self.model.ink_pressure = settings.ink_pressure.min(100);
         self.model.appearance = settings.appearance;
+        self.model.prediction = settings.prediction;
         self.model.storage_path = settings.photo_dir.display().to_string();
         self.sync_settings_window();
     }
@@ -3374,12 +3369,9 @@ impl Ui {
         }
         self.sync_touch_regions();
         let dip = self.model.metrics.radius / crate::theme::Metrics::BASE.radius;
-        let tips = self.touches.tips(
-            PREDICT_AHEAD_MS,
-            PREDICT_STALE,
-            PREDICT_MAX * dip,
-            PREDICT_SLOWEST * dip as f64,
-        );
+        let tips = self
+            .touches
+            .predicted_tips(self.model.prediction, dip, PREDICT_STALE);
         let moving: Vec<u64> = self.touches.moving().collect();
         let erasers = self.touches.erasers();
         let outline = self.scan_outline();
