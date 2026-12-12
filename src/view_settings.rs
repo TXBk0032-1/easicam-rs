@@ -1,6 +1,7 @@
 //! 展台主窗口拥有的非模态设置窗口。
 
 use crate::device_control::{FocusCommand, FocusMode, FocusState};
+use crate::ink_predict::{PredictionMode, PredictionSettings};
 use crate::theme::Appearance;
 use crate::ui::{ComboId, Command, Model};
 use std::cell::RefCell;
@@ -29,13 +30,15 @@ const TBM_GETPOS: u32 = WM_USER;
 pub(super) enum Page {
     Camera,
     Display,
+    Prediction,
     Files,
 }
 
 impl Page {
-    const ALL: [(Self, &'static str); 3] = [
+    const ALL: [(Self, &'static str); 4] = [
         (Self::Camera, "摄像头"),
         (Self::Display, "显示与笔迹"),
+        (Self::Prediction, "笔尖预测"),
         (Self::Files, "文件管理"),
     ];
 
@@ -43,6 +46,7 @@ impl Page {
         match self {
             Self::Camera => 587,
             Self::Display => 275,
+            Self::Prediction => 470,
             Self::Files => 438,
         }
     }
@@ -55,6 +59,7 @@ pub(super) enum Action {
     SoftwareFocus(bool),
     SaveCalibration,
     InkPressure(u8),
+    Prediction(PredictionSettings),
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -94,10 +99,62 @@ enum Id {
     OpenData,
     Retention,
     LogLevel,
+    Adaptive,
+    Fixed,
+    Off,
+    Speed,
+    SpeedValue,
+    Acceleration,
+    AccelerationValue,
+    TurnRate,
+    TurnRateValue,
+    TurnAcceleration,
+    TurnAccelerationValue,
+    ResetPrediction,
+    ApplyPrediction,
     CameraTab = 200,
     DisplayTab,
+    PredictionTab,
     FilesTab,
 }
+
+const TABS: [Id; Page::ALL.len()] = [
+    Id::CameraTab,
+    Id::DisplayTab,
+    Id::PredictionTab,
+    Id::FilesTab,
+];
+const MODES: [(Id, PredictionMode, &str); 3] = [
+    (Id::Adaptive, PredictionMode::Adaptive, "自适应"),
+    (Id::Fixed, PredictionMode::Fixed, "固定"),
+    (Id::Off, PredictionMode::Off, "关闭"),
+];
+const WEIGHTS: [(Id, Id, &str, &str); 4] = [
+    (
+        Id::Speed,
+        Id::SpeedValue,
+        "速度",
+        "快写时多向前预测，慢写时少预测。",
+    ),
+    (
+        Id::Acceleration,
+        Id::AccelerationValue,
+        "加速度",
+        "速度突变时缩短预测，减速时更明显。",
+    ),
+    (
+        Id::TurnRate,
+        Id::TurnRateValue,
+        "转弯速度",
+        "转弯越急，预测越短。",
+    ),
+    (
+        Id::TurnAcceleration,
+        Id::TurnAccelerationValue,
+        "转弯加速度",
+        "转向突然变化时减少笔尖过冲。",
+    ),
+];
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -160,6 +217,7 @@ struct Window {
     choices: [(Id, Choices); 6],
     focus: Option<FocusDisplay>,
     ink_pressure: Option<u8>,
+    prediction: Option<PredictionSettings>,
     camera_open: bool,
 }
 
@@ -280,10 +338,11 @@ fn select_page(hwnd: HWND, page: Page) {
             match page {
                 Page::Camera => "摄像头设置",
                 Page::Display => "显示与笔迹设置",
+                Page::Prediction => "笔尖预测",
                 Page::Files => "文件管理",
             },
         );
-        for id in [Id::CameraTab, Id::DisplayTab, Id::FilesTab] {
+        for id in TABS {
             unsafe {
                 let _ = InvalidateRect(Some(window.child(id)), None, false);
             }
@@ -365,6 +424,7 @@ pub(super) fn sync(model: &Model, data_path: &str, focus: FocusDisplay, detailed
         window.text_if_changed(Id::Data, data_path);
         window.update_focus(focus);
         window.update_pressure(model.ink_pressure);
+        window.update_prediction(model.prediction);
     });
 }
 
@@ -391,6 +451,7 @@ impl Window {
             .map(|id| (id, Choices::default())),
             focus: None,
             ink_pressure: None,
+            prediction: None,
             camera_open: false,
         };
 
@@ -407,11 +468,7 @@ impl Window {
         use Kind::*;
         let (camera, display, files) = (Some(Page::Camera), Some(Page::Display), Some(Page::Files));
         let x = CONTENT;
-        for (i, ((_, text), id)) in Page::ALL
-            .into_iter()
-            .zip([Id::CameraTab, Id::DisplayTab, Id::FilesTab])
-            .enumerate()
-        {
+        for (i, ((_, text), id)) in Page::ALL.into_iter().zip(TABS).enumerate() {
             window.add(
                 instance,
                 None,
@@ -535,10 +592,70 @@ impl Window {
         ] {
             window.add(instance, page, (kind, id, text, pos))?;
         }
+        window.add_prediction_controls(instance)?;
         window.fonts();
         window.send(Id::Pressure, TBM_SETRANGEMAX, 1, 100);
         window.send(Id::Pressure, TBM_SETLINESIZE, 0, 1);
         Ok(window)
+    }
+
+    fn add_prediction_controls(&mut self, instance: HINSTANCE) -> Result<()> {
+        use Kind::*;
+        let page = Some(Page::Prediction);
+        let x = CONTENT;
+        for (i, (id, _, text)) in MODES.into_iter().enumerate() {
+            self.add(
+                instance,
+                page,
+                (Radio, Some(id), text, [x + 96 * i as i32, 70, 90, 30]),
+            )?;
+        }
+        self.add(
+            instance,
+            page,
+            (
+                Label,
+                None,
+                "自适应权重可调至 0%–200%。100% 为默认值，0% 忽略该项。",
+                [x, 110, 0, 46],
+            ),
+        )?;
+        for (i, (slider, value, label, hint)) in WEIGHTS.into_iter().enumerate() {
+            let y = 158 + 65 * i as i32;
+            self.add(instance, page, (Label, None, label, [x, y + 4, 90, 24]))?;
+            self.add(
+                instance,
+                page,
+                (Slider, Some(slider), "", [x + 90, y, -60, 30]),
+            )?;
+            self.add(
+                instance,
+                page,
+                (Label, Some(value), "", [-78, y + 4, 54, 24]),
+            )?;
+            self.add(instance, page, (Label, None, hint, [x, y + 33, 0, 24]))?;
+            self.send(slider, TBM_SETRANGEMAX, 1, 200);
+        }
+        self.add(
+            instance,
+            page,
+            (
+                Button,
+                Some(Id::ResetPrediction),
+                "恢复默认",
+                [x, 428, 106, 34],
+            ),
+        )?;
+        self.add(
+            instance,
+            page,
+            (
+                Button,
+                Some(Id::ApplyPrediction),
+                "应用",
+                [-118, 428, 94, 34],
+            ),
+        )
     }
 
     fn add(
@@ -768,6 +885,55 @@ impl Window {
         }
     }
 
+    fn select_prediction(&self, mode: PredictionMode) {
+        for (id, choice, _) in MODES {
+            self.send(id, BM_SETCHECK, usize::from(choice == mode), 0);
+        }
+        for (slider, _, _, _) in WEIGHTS {
+            self.enable(slider, mode == PredictionMode::Adaptive);
+        }
+    }
+
+    fn show_prediction(&self, value: PredictionSettings) {
+        self.select_prediction(value.mode);
+        let weights = [
+            value.speed,
+            value.acceleration,
+            value.turn_rate,
+            value.turn_acceleration,
+        ];
+        for ((slider, label, _, _), weight) in WEIGHTS.into_iter().zip(weights) {
+            let weight = weight.min(200);
+            self.send(slider, TBM_SETPOS, 1, isize::from(weight));
+            self.text(label, &format!("{weight}%"));
+        }
+    }
+
+    fn update_prediction(&mut self, value: PredictionSettings) {
+        // 摄像头状态刷新时保留尚未点击“应用”的修改。
+        if self.prediction != Some(value) {
+            self.prediction = Some(value);
+            self.show_prediction(value);
+        }
+    }
+
+    fn prediction_value(&self) -> PredictionSettings {
+        let mode = MODES
+            .into_iter()
+            .find(|(id, _, _)| self.send(*id, BM_GETCHECK, 0, 0) != 0)
+            .map(|(_, mode, _)| mode)
+            .unwrap_or_default();
+        let [speed, acceleration, turn_rate, turn_acceleration] =
+            WEIGHTS.map(|(id, _, _, _)| self.send(id, TBM_GETPOS, 0, 0).clamp(0, 200) as u8);
+        PredictionSettings {
+            mode,
+            speed,
+            acceleration,
+            turn_rate,
+            turn_acceleration,
+        }
+    }
+
     fn update_focus(&mut self, focus: FocusDisplay) {
         let state = focus.state;
         let range = state.and_then(|state| state.range);
@@ -874,7 +1040,18 @@ impl Window {
         if notification != BN_CLICKED as u16 {
             return None;
         }
+        for (button, mode, _) in MODES {
+            if id == button as u16 {
+                self.select_prediction(mode);
+                return None;
+            }
+        }
         Some(match id {
+            id if id == Id::ResetPrediction as u16 => {
+                self.show_prediction(PredictionSettings::default());
+                return None;
+            }
+            id if id == Id::ApplyPrediction as u16 => Action::Prediction(self.prediction_value()),
             id if id == Id::Auto as u16 => Action::Focus(FocusCommand::Auto),
             id if id == Id::Lock as u16 => Action::Focus(FocusCommand::Lock),
             id if id == Id::Refresh as u16 => Action::Focus(FocusCommand::Read),
@@ -1089,6 +1266,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                     } else if lp.0 == window.child(Id::Pressure).0 as isize {
                         window.text(Id::PressureValue, &format!("{}%", window.pressure_value()));
+                    } else if let Some((slider, value, _, _)) = WEIGHTS
+                        .into_iter()
+                        .find(|(id, _, _, _)| lp.0 == window.child(*id).0 as isize)
+                    {
+                        window.text(
+                            value,
+                            &format!("{}%", window.send(slider, TBM_GETPOS, 0, 0)),
+                        );
                     }
                 });
                 LRESULT(0)
@@ -1127,5 +1312,70 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prediction_controls_preserve_drafts_and_apply_all_four_weights() -> Result<()> {
+        // 使用隐藏的原生窗口，验证 Win32 单选按钮和滑块的实际读写。
+        let instance = unsafe { GetModuleHandleW(None)? }.into();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                680,
+                540,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?
+        };
+        let mut window = Window::new(hwnd, hwnd, Page::Prediction, instance)?;
+        let original = PredictionSettings {
+            mode: PredictionMode::Fixed,
+            ..Default::default()
+        };
+        window.update_prediction(original);
+        assert_eq!(window.prediction_value(), original);
+        let click = |window: &Window, id: Id| window.command(id as u16, BN_CLICKED as u16);
+        assert!(click(&window, Id::Adaptive).is_none());
+        for ((slider, _, _, _), weight) in WEIGHTS.into_iter().zip([0, 63, 147, 200]) {
+            window.send(slider, TBM_SETPOS, 1, weight);
+        }
+        window.update_prediction(original);
+        let Some(Action::Prediction(value)) = click(&window, Id::ApplyPrediction) else {
+            panic!("没有提交笔尖设置");
+        };
+        assert_eq!(
+            value,
+            PredictionSettings {
+                mode: PredictionMode::Adaptive,
+                speed: 0,
+                acceleration: 63,
+                turn_rate: 147,
+                turn_acceleration: 200,
+            }
+        );
+        window.update_prediction(value);
+        assert!(click(&window, Id::Off).is_none());
+        assert_eq!(
+            window.prediction_value(),
+            PredictionSettings {
+                mode: PredictionMode::Off,
+                ..value
+            }
+        );
+        assert!(click(&window, Id::ResetPrediction).is_none());
+        assert_eq!(window.prediction_value(), PredictionSettings::default());
+        unsafe { DestroyWindow(hwnd) }
     }
 }

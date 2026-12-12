@@ -335,6 +335,7 @@ enum SettingChange {
     Resolution(u32, u32),
     HighFrameRate(bool),
     InkPressure(u8),
+    Prediction(crate::ink_predict::PredictionSettings),
     SoftwareFocus(bool),
     FocusCalibration(String, i32),
     Retention(Option<u32>),
@@ -350,6 +351,7 @@ impl SettingChange {
             Self::Resolution(w, h) => settings.resolution = Some((*w, *h)),
             Self::HighFrameRate(value) => settings.prefer_high_frame_rate = *value,
             Self::InkPressure(strength) => settings.ink_pressure = *strength,
+            Self::Prediction(value) => settings.prediction = *value,
             Self::SoftwareFocus(enabled) => settings.software_focus.enabled = *enabled,
             Self::FocusCalibration(device, value) => {
                 settings
@@ -1346,6 +1348,11 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                             }
                             settings_window::Action::SaveCalibration => {
                                 ui.save_focus_calibration(hwnd)
+                            }
+                            settings_window::Action::Prediction(value) => {
+                                ui.save_setting(hwnd, SettingChange::Prediction(value));
+                                ui.sync_settings();
+                                ui.invalidate(hwnd);
                             }
                             settings_window::Action::InkPressure(strength) => {
                                 ui.save_setting(hwnd, SettingChange::InkPressure(strength));
