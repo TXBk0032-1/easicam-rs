@@ -41,7 +41,7 @@
 
 ## 安装
 
-**Windows x64 便携版**可从 [Windows CI](https://github.com/TXBk0032-1/easicam-rs/actions/workflows/ci.yml) 的构建结果下载 `EasiCam-Portable-Windows-x64`。完整解压，退出已有常驻进程后打开 `easicam.exe`。保留 `easicam.portable`，程序将使用同目录下的 `Data` 存放配置、日志和默认照片。运行 `quit.cmd` 彻底退出。便携版不会注册白板入口。移动目录后旧照片登记可能需要重新导入。
+**Windows x64 便携版**可从[发布页](https://github.com/TXBk0032-1/easicam-rs/releases)下载 `EasiCam-Portable-<版本>-x64.zip`，也可从 [Windows CI](https://github.com/TXBk0032-1/easicam-rs/actions/workflows/ci.yml) 的构建结果下载 `EasiCam-Portable-Windows-x64`。完整解压，退出已有常驻进程后打开 `easicam.exe`。保留 `easicam.portable`，程序将使用同目录下的 `Data` 存放配置、日志和默认照片。运行 `quit.cmd` 彻底退出。便携版不会注册白板入口。移动目录后旧照片登记可能需要重新导入。
 
 Windows 安装包面向可运行 x64 应用的 Windows 10 和 Windows 11。从 [发布页](https://github.com/TXBk0032-1/easicam-rs/releases) 下载 `EasiCam-Setup-<版本>.exe` 运行即可。默认为所有用户安装到 `Program Files\EasiCam`，需要管理员权限；也可在命令行加 `/CURRENTUSER`，只为当前用户安装。安装时可选择创建桌面快捷方式和登录时在后台启动。
 
@@ -142,8 +142,8 @@ cargo fmt --check
 安装包只在发版时构建，用的是 [Inno Setup 6.3 或更新版本](https://jrsoftware.org/isinfo.php)（`winget install JRSoftware.InnoSetup`），脚本在 `packaging/easicam.iss`。
 
 1. 在 `Cargo.toml` 中更新版本号，运行 `cargo check` 同步 `Cargo.lock`，一并提交。发布构建使用 `--locked`。
-2. 本地出包：运行 `.\scripts\release.ps1`。它依次检查工作区是否干净、格式、clippy 和测试，编译静态链接 CRT 的 x64 发布版。脚本读取 Cargo 报告的 EXE 路径，支持自定义 `CARGO_TARGET_DIR`，生成 `dist\EasiCam-Setup-<版本>.exe` 并打印 SHA-256。
-3. 推送标签 `v<版本>` 后，`.github/workflows/release.yml` 会在 CI 上做同样的事，并把安装包发布为 GitHub Release（预发布）。
+2. 本地出包：运行 `.\scripts\release.ps1`。它依次检查工作区是否干净、格式、clippy 和测试，编译静态链接 CRT 的 x64 发布版。脚本读取 Cargo 报告的 EXE 路径，支持自定义 `CARGO_TARGET_DIR`，生成 `dist\EasiCam-Setup-<版本>.exe` 和 `dist\EasiCam-Portable-<版本>-x64.zip` 并打印 SHA-256。
+3. 推送标签 `v<版本>` 后，`.github/workflows/release.yml` 会在 CI 上做同样的事，并把安装包和便携 ZIP 发布为 GitHub Release（预发布）。发布说明优先读取 `docs/releases/<版本>.md`。
 
 #### Windows 7 兼容构建
 

@@ -3,7 +3,7 @@
 检查、构建并打包 Windows x64 发布版。
 
 .DESCRIPTION
-使用 Cargo.toml 中的版本号，生成 dist\EasiCam-Setup-<版本>.exe 并打印 SHA-256。
+使用 Cargo.toml 中的版本号，在 dist 中生成安装包与便携 ZIP，打印 SHA-256。
 需要 Inno Setup 6.3 或更新版本。脚本通过 $env:ISCC、PATH 或常用安装目录查找 ISCC.exe。
 
 .PARAMETER AllowDirty
@@ -117,6 +117,20 @@ Set-Content -LiteralPath "$portable/easicam.portable" -Value $version -Encoding 
 $probe = Start-Process -FilePath "$portable/easicam.exe" -ArgumentList 'status' -Wait -PassThru
 if ($probe.ExitCode -ne 0) { throw "Portable startup failed (exit $($probe.ExitCode))" }
 Write-Host "Portable EXE SHA-256: $((Get-FileHash "$portable/easicam.exe" -Algorithm SHA256).Hash)"
+# 只打包指定文件，排除启动检查产生的日志和本地试用数据。
+$zip = Join-Path $root "dist/EasiCam-Portable-$version-x64.zip"
+$files = @('easicam.exe', 'easicam.portable', 'quit.cmd', '使用说明.txt')
+$paths = @($files | ForEach-Object { Join-Path $portable $_ })
+Compress-Archive -LiteralPath $paths -DestinationPath $zip -Force
+$archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+try {
+    $entries = @($archive.Entries | ForEach-Object { $_.FullName })
+    if (Compare-Object $files $entries) { throw "Unexpected portable ZIP contents: $entries" }
+} finally {
+    $archive.Dispose()
+}
+Write-Host "Portable ZIP: $zip"
+Write-Host "Portable ZIP SHA-256: $((Get-FileHash $zip -Algorithm SHA256).Hash)"
 Step 'installer' {
     & $iscc /Q "/DAppVersion=$version" "/DAppNumericVersion=$numericVersion" "/DAppSource=$appSource" packaging\easicam.iss
 }
