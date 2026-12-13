@@ -142,6 +142,7 @@ cargo fmt --check
 
 - 设计与原版行为参考：[`docs/specs/doc-camera-design.md`](docs/specs/doc-camera-design.md)、[`docs/reference/4419-behavior.md`](docs/reference/4419-behavior.md)。
 - 日常构建和测试不需要安装包。Windows CI（`.github/workflows/ci.yml`）在主线推送、PR 和手动触发时执行格式检查、Clippy、测试、打包和白板入口安装测试。
+- Windows FFI 检查可在安装了 rustup 的 Linux x86_64 环境运行 `bash scripts/verify-windows-ffi.sh`。脚本校验 Kani 发布包的 SHA-256 后安装匹配的 nightly 工具链。Miri 用两种借用模型检查设备路径解析、异步请求收尾和像素行读取，Kani 验证 BGRA 长度、映射跨度和正负步幅的整数边界。这些检查不调用真实驱动，硬件行为仍需实机验收。
 
 ### 发版
 

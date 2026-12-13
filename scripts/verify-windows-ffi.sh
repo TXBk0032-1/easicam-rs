@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# 在 Linux x86_64 上验证 Windows 接口使用的无平台依赖代码。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+export KANI_HOME="$PWD/target/ffi-verification"
+version=0.68.0
+archive="kani-$version-x86_64-unknown-linux-gnu.tar.gz"
+sha=32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3
+mkdir -p "$KANI_HOME"
+if ! echo "$sha  $KANI_HOME/$archive" | sha256sum --check --status 2>/dev/null; then
+    curl --fail --location --retry 3 --proto '=https' \
+        "https://github.com/model-checking/kani/releases/download/kani-$version/$archive" \
+        --output "$KANI_HOME/$archive"
+fi
+echo "$sha  $KANI_HOME/$archive" | sha256sum --check
+tar -xzf "$KANI_HOME/$archive" -C "$KANI_HOME"
+
+# Miri 和 Kani 使用同一个固定 nightly，不改项目的稳定版工具链。
+install="$KANI_HOME/kani-$version"
+RUSTUP_TOOLCHAIN=$(cat "$install/rust-toolchain-version")
+export RUSTUP_TOOLCHAIN
+rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component miri,rust-src --no-self-update
+sysroot=$(rustc --print sysroot)
+ln -sfn "$sysroot" "$install/toolchain"
+export PATH="$install/bin:$PATH"
+export LD_LIBRARY_PATH="$sysroot/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export MIRI_SYSROOT="$KANI_HOME/miri-$RUSTUP_TOOLCHAIN"
+cargo miri setup
+
+suite=verification/windows_ffi.rs
+for model in '' '-Zmiri-tree-borrows'; do
+    "$sysroot/bin/miri" --sysroot "$MIRI_SYSROOT" --edition=2024 --test \
+        -Zmiri-strict-provenance $model "$suite"
+done
+kani-driver "$suite" --output-format terse
