@@ -9,13 +9,16 @@ import subprocess
 import time
 from uuid import uuid4
 
-from gi.repository import Gdk, GdkPixbuf, GLib, Gst, Gtk
+from gi.repository import Gdk, GLib, Gst, Gtk
 
 from linux_canvas import Canvas
 from linux_device import DeviceControls
-from linux_media import Media
+from linux_media import Media, orient_photo, remove_if_present, run_whiteboard
 from linux_scan import ScanController, DeskController
 from linux_settings import choose_recovery, show_about, show_help, show_settings, video_settings
+
+
+logger = logging.getLogger(__name__)
 
 
 def button(title, callback):
@@ -213,7 +216,7 @@ class Presenter:
     def fail_stream(self, error):
         if self.last is None and self.active_caps:
             self.rejected_caps = self.active_caps
-        logging.warning("视频源：%s", error)
+        logger.warning("视频源：%s", error)
         self.scanner.stop()
         self.stop_stream()
         self.feedback(error)
@@ -243,19 +246,10 @@ class Presenter:
         self.photo_job = self.io.submit(self.write_photo, self.directory(), frame, turns, mirror, send)
         return True
 
-    def whiteboard(self, *args):
-        result = subprocess.run([self.executable] + list(args), stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, timeout=12, universal_newlines=True)
-        if result.returncode:
-            raise OSError(result.stderr.strip() or "希沃白板未响应")
-
     def write_photo(self, folder, frame, turns, mirror, send):
         if send:
-            self.whiteboard("whiteboard-check")
-        for _ in range(turns % 4):
-            frame = frame.rotate_simple(GdkPixbuf.PixbufRotation.CLOCKWISE)
-        if mirror:
-            frame = frame.flip(True)
+            run_whiteboard(self.executable, "whiteboard-check")
+        frame = orient_photo(frame, turns, mirror)
         folder.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(prefix=".capture-", suffix=".tmp", dir=str(folder),
                                          delete=False) as file:
@@ -265,14 +259,13 @@ class Presenter:
             frame.savev(str(temp), "jpeg", ["quality"], [str(self.store.settings["jpeg_quality"])])
             temp.replace(path)
         finally:
-            if temp.exists():
-                temp.unlink()
+            remove_if_present(temp)
         if not self.args.smoke_photo:
             self.store.register_photo(path, photo_root=folder.parent)
         message = "已保存 " + str(path)
         if send:
             try:
-                self.whiteboard("whiteboard-send", str(path))
+                run_whiteboard(self.executable, "whiteboard-send", str(path))
                 message = "已发送到希沃白板"
             except (OSError, subprocess.SubprocessError) as error:
                 message += "；发送到白板失败：" + str(error)
@@ -287,7 +280,7 @@ class Presenter:
             return True
         except (OSError, GLib.Error, subprocess.SubprocessError, ValueError) as error:
             self.feedback(error)
-            logging.error("拍照保存：%s", error)
+            logger.error("拍照保存：%s", error)
             return False
 
     def timed_capture(self, seconds):
@@ -446,7 +439,7 @@ class Presenter:
             if self.devices():
                 self.restart()
         if self.args.debug and now - self.last_stats >= 10:
-            logging.info("预览 %.1f fps", self.frames / (now - self.last_stats))
+            logger.info("预览 %.1f fps", self.frames / (now - self.last_stats))
             self.last_stats, self.frames = now, 0
         self.scanner.tick()
         if self.photo_job and self.photo_job.done():
@@ -502,4 +495,4 @@ class Presenter:
                 self.store.clear_recovery()
                 self.store.cleanup_photos()
             except (OSError, ValueError) as error:
-                logging.error("结束会话：%s", error)
+                logger.error("结束会话：%s", error)

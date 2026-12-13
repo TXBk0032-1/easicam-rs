@@ -17,6 +17,26 @@ VIDEO_TYPES = {
 MAX_COMPARE = 4
 MAX_IMAGE_PIXELS = 100_000_000
 LIVE = ("live", None)
+ROTATIONS = (None, GdkPixbuf.PixbufRotation.CLOCKWISE, GdkPixbuf.PixbufRotation.UPSIDEDOWN,
+             GdkPixbuf.PixbufRotation.COUNTERCLOCKWISE)
+
+
+def orient_photo(frame, turns, mirror):
+    """按 GTK 画布的顺序先旋转、再水平翻转，任意角度至多旋转一次。"""
+    rotation = ROTATIONS[turns % 4]
+    if rotation is not None:
+        frame = frame.rotate_simple(rotation)
+    return frame.flip(True) if mirror else frame
+
+
+def run_whiteboard(executable, *args, timeout=12):
+    """拍照与相册共用同一个白板命令入口，路径分别传参，错误信息保留给界面。"""
+    result = subprocess.run(
+        [executable, *args], check=False, timeout=timeout, stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
+    )
+    if result.returncode:
+        raise OSError(result.stderr.strip() or "希沃白板未响应")
 
 
 def is_video(path):
@@ -466,12 +486,10 @@ class Media:
             return
 
         def work():
-            result = subprocess.run(
-                [self.executable, "whiteboard-send", *paths], check=False, timeout=8,
-                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, universal_newlines=True,
-            )
-            if result.returncode:
-                raise RuntimeError("发送到白板失败：" + result.stderr.strip())
+            try:
+                run_whiteboard(self.executable, "whiteboard-send", *paths, timeout=8)
+            except OSError as error:
+                raise RuntimeError(f"发送到白板失败：{error}") from error
 
         self._background("正在发送到白板…", work,
                          lambda _: self._set_status("已发送到白板"))
