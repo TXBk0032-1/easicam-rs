@@ -9,6 +9,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiGetDeviceInterfaceDetailW,
 };
 use windows::Win32::Devices::HumanInterfaceDevice::HidD_GetHidGuid;
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS};
 use windows::Win32::Media::DirectShow::{
     CameraControl_Exposure, CameraControl_Flags_Auto, CameraControl_Flags_Manual,
     CameraControl_Focus, IAMCameraControl, IAMVideoProcAmp, VideoProcAmp_Brightness,
@@ -566,7 +567,6 @@ fn interface_chain(class: &windows::core::GUID, path: &str) -> Result<Option<Vec
 
 const DETAIL_PATH_OFFSET: usize =
     std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
-const MAX_DETAIL_BYTES: usize = 1024 * 1024;
 const _: () = assert!(align_of::<u32>() >= align_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>());
 const _: () = assert!(std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, cbSize) == 0);
 
@@ -576,15 +576,15 @@ fn parse_interface_path(bytes: &[u8]) -> Option<String> {
     if !remainder.is_empty() {
         return None;
     }
-    let mut path = Vec::new();
-    for &pair in pairs {
-        let unit = u16::from_ne_bytes(pair);
-        if unit == 0 {
-            return (!path.is_empty()).then(|| String::from_utf16_lossy(&path));
-        }
-        path.push(unit);
+    crate::device_path::decode(pairs.iter().copied().map(u16::from_ne_bytes))
+}
+
+fn interface_available(result: Result<()>) -> Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(e) if e.code() == HRESULT::from_win32(ERROR_NO_MORE_ITEMS.0) => Ok(false),
+        Err(e) => Err(e),
     }
-    None
 }
 
 fn interface_chains(class: &windows::core::GUID) -> Result<Vec<(String, Vec<String>)>> {
@@ -602,19 +602,35 @@ fn interface_chains(class: &windows::core::GUID) -> Result<Vec<(String, Vec<Stri
                 cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
                 ..Default::default()
             };
-            if SetupDiEnumDeviceInterfaces(set, None, class, index, &mut interface).is_err() {
+            // SC03 依赖枚举结果判断是否只有一对设备。中途发生错误时不能返回部分列表。
+            if !interface_available(SetupDiEnumDeviceInterfaces(
+                set,
+                None,
+                class,
+                index,
+                &mut interface,
+            ))? {
                 break;
             }
             let mut needed = 0u32;
-            let _ =
-                SetupDiGetDeviceInterfaceDetailW(set, &interface, None, 0, Some(&mut needed), None);
-            if !(DETAIL_PATH_OFFSET + size_of::<u16>()..=MAX_DETAIL_BYTES)
+            match SetupDiGetDeviceInterfaceDetailW(
+                set,
+                &interface,
+                None,
+                0,
+                Some(&mut needed),
+                None,
+            ) {
+                Err(e) if e.code() == HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0) => {}
+                Err(e) => return Err(e),
+                Ok(()) => return Err(failure("空缓冲区查询设备接口长度时意外成功")),
+            }
+            if !(DETAIL_PATH_OFFSET + size_of::<u16>()..=crate::device_path::MAX_BYTES)
                 .contains(&(needed as usize))
             {
-                continue;
+                return Err(failure("设备接口缓冲区长度无效"));
             }
-            // The first DWORD is cbSize. Use SDK layout without creating a
-            // reference to any field of the potentially packed structure.
+            // 首个 DWORD 是 cbSize。按 SDK 布局写入，不借用可能未对齐的字段。
             let mut words = vec![u32::MAX; (needed as usize).div_ceil(size_of::<u32>())];
             words[0] = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
             let detail = words
@@ -625,49 +641,43 @@ fn interface_chains(class: &windows::core::GUID) -> Result<Vec<(String, Vec<Stri
                 ..Default::default()
             };
             let mut actual = 0;
-            if SetupDiGetDeviceInterfaceDetailW(
+            SetupDiGetDeviceInterfaceDetailW(
                 set,
                 &interface,
                 Some(detail),
                 needed,
                 Some(&mut actual),
                 Some(&mut info),
-            )
-            .is_err()
-                || actual > needed
-            {
-                continue;
+            )?;
+            if actual > needed {
+                return Err(failure("设备接口长度超出缓冲区"));
             }
-            // SAFETY: the initialized word allocation is still live and
-            // actual is bounded by the supplied byte capacity.
+            // words 全部已初始化，actual 不超过分配时指定的字节容量。
             let bytes = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), actual as usize);
-            let Some(path) = parse_interface_path(bytes) else {
-                continue;
-            };
-            let chain = instance_chain(info.DevInst);
+            let path = parse_interface_path(bytes).ok_or_else(|| failure("设备接口路径无效"))?;
+            let chain = instance_chain(info.DevInst)?;
             result.push((path, chain));
         }
         Ok(result)
     }
 }
 
-unsafe fn instance_chain(mut devinst: u32) -> Vec<String> {
+unsafe fn instance_chain(mut devinst: u32) -> Result<Vec<String>> {
     unsafe {
         let mut chain = Vec::new();
         for _ in 0..32 {
             let mut id = [0u16; 512];
             if CM_Get_Device_IDW(devinst, &mut id, 0) != CR_SUCCESS {
-                break;
+                return Err(failure("无法读取设备实例标识"));
             }
-            let end = id.iter().position(|&c| c == 0).unwrap_or(id.len());
-            chain.push(String::from_utf16_lossy(&id[..end]));
+            chain.push(crate::device_path::decode(id).ok_or_else(|| failure("设备实例标识无效"))?);
             let mut parent = 0u32;
             if CM_Get_Parent(&mut parent, devinst, 0) != CR_SUCCESS || parent == devinst {
                 break;
             }
             devinst = parent;
         }
-        chain
+        Ok(chain)
     }
 }
 
@@ -690,6 +700,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_no_more_items_ends_interface_enumeration() {
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+        assert!(interface_available(Ok(())).unwrap());
+        let end = HRESULT::from_win32(ERROR_NO_MORE_ITEMS.0);
+        assert!(!interface_available(Err(end.into())).unwrap());
+        let denied = HRESULT::from_win32(ERROR_ACCESS_DENIED.0);
+        assert_eq!(
+            interface_available(Err(denied.into())).unwrap_err().code(),
+            denied
+        );
+    }
+
+    #[test]
     fn interface_path_requires_complete_terminated_utf16() {
         let make = |units: &[u16]| {
             let mut bytes = vec![0; DETAIL_PATH_OFFSET];
@@ -702,6 +725,11 @@ mod tests {
         );
         assert_eq!(parse_interface_path(&make(&[65])), None);
         assert_eq!(parse_interface_path(&make(&[0])), None);
+        assert_eq!(parse_interface_path(&make(&[0xd800, 0])), None);
+        assert_eq!(
+            parse_interface_path(&make(&[0xd83d, 0xdcf7, 0])).as_deref(),
+            Some("📷")
+        );
         let mut odd = make(&[65, 0]);
         odd.push(1);
         assert_eq!(parse_interface_path(&odd), None);

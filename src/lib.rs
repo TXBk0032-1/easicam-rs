@@ -22,6 +22,8 @@ pub mod camera;
 pub mod canvas;
 #[cfg(any(windows, test))]
 mod denoise;
+#[cfg(any(windows, test))]
+mod device_path;
 pub mod diagnostics;
 pub mod doc_scan;
 pub mod enhance;

@@ -1811,22 +1811,60 @@ unsafe fn device_change(wp: WPARAM, lp: LPARAM) -> Option<(u32, String, GUID)> {
         if (event != DBT_DEVICEARRIVAL && event != DBT_DEVICEREMOVECOMPLETE) || lp.0 == 0 {
             return None;
         }
-        let hdr = &*(lp.0 as *const DEV_BROADCAST_HDR);
+        // Windows 保证消息派发期间通知头及其声明的负载有效。只复制固定头，
+        // 后续字段都从原始消息指针读取，不对变长结构或尾部数组建立引用。
+        let base = lp.0 as *const u8;
+        let hdr = base.cast::<DEV_BROADCAST_HDR>().read_unaligned();
         if hdr.dbch_devicetype != DBT_DEVTYP_DEVICEINTERFACE {
             return None;
         }
-        let iface = &*(lp.0 as *const DEV_BROADCAST_DEVICEINTERFACE_W);
         let offset = std::mem::offset_of!(DEV_BROADCAST_DEVICEINTERFACE_W, dbcc_name);
-        let max = (hdr.dbch_size as usize).saturating_sub(offset) / 2;
-        let name = iface.dbcc_name.as_ptr();
-        let len = (0..max).find(|&i| *name.add(i) == 0).unwrap_or(max);
-        Some((
-            event,
-            String::from_utf16_lossy(std::slice::from_raw_parts(name, len)),
-            iface.dbcc_classguid,
-        ))
+        let name = crate::device_path::broadcast(base, hdr.dbch_size as usize, offset)?;
+        // 名称已通过长度校验，位于它之前的 GUID 也完整存在。
+        let class = base
+            .add(std::mem::offset_of!(
+                DEV_BROADCAST_DEVICEINTERFACE_W,
+                dbcc_classguid
+            ))
+            .cast::<GUID>()
+            .read_unaligned();
+        Some((event, name, class))
     }
 }
+#[test]
+fn device_notifications_check_the_variable_length_name() {
+    let offset = std::mem::offset_of!(DEV_BROADCAST_DEVICEINTERFACE_W, dbcc_name);
+    let class = std::mem::offset_of!(DEV_BROADCAST_DEVICEINTERFACE_W, dbcc_classguid);
+    let mut message = vec![0u8; offset];
+    let name = r"USB#VID_1FF7&PID_0F51#展台";
+    message.extend(name.encode_utf16().chain([0]).flat_map(u16::to_ne_bytes));
+    let size = message.len() as u32;
+    message[4..8].copy_from_slice(&DBT_DEVTYP_DEVICEINTERFACE.0.to_ne_bytes());
+    let expected = GUID::from_values(0x12345678, 0, 0, [0; 8]);
+    message[class..class + 4].copy_from_slice(&expected.data1.to_ne_bytes());
+    let decode = |message: &mut [u8], len: u32| {
+        message[..4].copy_from_slice(&len.to_ne_bytes());
+        unsafe {
+            device_change(
+                WPARAM(DBT_DEVICEARRIVAL as usize),
+                LPARAM(message.as_ptr() as isize),
+            )
+        }
+    };
+    assert_eq!(
+        decode(&mut message, size),
+        Some((DBT_DEVICEARRIVAL, name.to_owned(), expected))
+    );
+    for len in [
+        size_of::<DEV_BROADCAST_HDR>() as u32,
+        offset as u32,
+        size - 2,
+        size - 1,
+    ] {
+        assert_eq!(decode(&mut message, len), None);
+    }
+}
+
 fn client_size(hwnd: HWND) -> (u32, u32) {
     let mut r = RECT::default();
     unsafe {
