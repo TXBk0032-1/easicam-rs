@@ -445,7 +445,8 @@ class HidWorker:
             with self.condition:
                 if self.target is target:
                     self.pending = False
-                    self.condition.wait_for(lambda: self.target is not target, timeout=1)
+                    self.condition.wait_for(lambda current=target: self.target is not current,
+                                            timeout=1)
 
     def session(self, target, fd, writable, layout):
         report_id, input_length, output_length = layout

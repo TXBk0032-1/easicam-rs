@@ -117,7 +117,10 @@ class ResidentTests(unittest.TestCase):
         left, right = socket.socketpair()
         with left, right:
             command = bytearray()
-            handle = lambda name: {"ok": True, "command": name}
+
+            def handle(name):
+                return {"ok": True, "command": name}
+
             left.sendall(b"sta")
             self.assertTrue(resident._read_command(right, command, handle))
             left.sendall(b"tus\n")

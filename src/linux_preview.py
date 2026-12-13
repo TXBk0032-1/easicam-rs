@@ -93,7 +93,8 @@ def main():
                 if line.startswith("PRETTY_NAME="):
                     print(line)
             print("桌面会话:", os.getenv("XDG_SESSION_TYPE", "未知"))
-            print(Gst.version_string(), "GTK", Gtk.get_major_version(), Gtk.get_minor_version())
+            print(Gst.version_string(), "GTK", Gtk.get_major_version(), Gtk.get_minor_version(),
+                  "Cairo", cairo.cairo_version_string())
             for name, usb_id, index in video_nodes():
                 print("/dev/" + name, usb_id, "接口索引", index,
                       supported.get(usb_id, {}).get("name", "未启用"))
