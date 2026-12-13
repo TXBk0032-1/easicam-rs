@@ -1,7 +1,7 @@
 //! Windows 7 的视频取帧，调用线程负责初始化 COM 和 Media Foundation。
 
 use super::win7_reader::{read_sample, select_output, set_position};
-use super::{Info, PAGE, WAIT, failed, fit};
+use super::{Info, WAIT, failed, fit};
 use crate::frame_layout::PixelRows;
 use crate::mf::buffer::LockedFrame;
 use crate::storage::Pixels;
@@ -248,6 +248,37 @@ impl FrameLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::video::PAGE;
+
+    #[test]
+    fn rgb24_lock_rejects_a_short_last_row_even_if_capacity_is_sufficient() {
+        let _mf = crate::mf::MfThread::init().unwrap();
+        let layout = FrameLayout {
+            width: 1,
+            height: 2,
+            bytes_per_pixel: 3,
+            stride: -4,
+            dest: fit(1, 2, 1, 2),
+            page: (1, 2),
+        };
+        // 容量为八字节，末行只要求三个颜色字节。第七个字节缺失时必须拒绝。
+        unsafe {
+            let sample = MFCreateSample().unwrap();
+            let buffer = MFCreateMemoryBuffer(8).unwrap();
+            let mut data = std::ptr::null_mut();
+            buffer.Lock(&mut data, None, None).unwrap();
+            data.write_bytes(23, 8);
+            buffer.Unlock().unwrap();
+            buffer.SetCurrentLength(6).unwrap();
+            sample.AddBuffer(&buffer).unwrap();
+            assert!(layout.frame(&sample).is_err());
+            buffer.SetCurrentLength(7).unwrap();
+            assert_eq!(
+                layout.frame(&sample).unwrap().data,
+                [23, 23, 23, 255, 23, 23, 23, 255]
+            );
+        }
+    }
 
     #[test]
     fn bottom_up_rgb24_keeps_row_order_and_opaque_bars() {
