@@ -572,12 +572,13 @@ const _: () = assert!(std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, cb
 
 fn parse_interface_path(bytes: &[u8]) -> Option<String> {
     let tail = bytes.get(DETAIL_PATH_OFFSET..)?;
-    if !tail.len().is_multiple_of(size_of::<u16>()) {
+    let (pairs, remainder) = tail.as_chunks::<2>();
+    if !remainder.is_empty() {
         return None;
     }
     let mut path = Vec::new();
-    for pair in tail.chunks_exact(2) {
-        let unit = u16::from_ne_bytes([pair[0], pair[1]]);
+    for &pair in pairs {
+        let unit = u16::from_ne_bytes(pair);
         if unit == 0 {
             return (!path.is_empty()).then(|| String::from_utf16_lossy(&path));
         }
