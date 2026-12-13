@@ -25,7 +25,7 @@ use crate::session::{
 };
 use crate::state::Event;
 use crate::still::{self, Calibration, Correction};
-use crate::storage::{Pixels, Recovery, SavedPhoto, Settings, Store};
+use crate::storage::{FocusChange, Pixels, Recovery, SavedPhoto, Settings, Store};
 use crate::touch::{Device, Region, Role, Sample, Tool, Touches};
 use crate::ui::{Command, InfoDialog, Mode, Model};
 use serde::{Deserialize, Serialize};
@@ -174,22 +174,27 @@ pub struct OpenCamera {
     pub light: Arc<crate::device_control::LightState>,
     pub focus: Option<crate::device_control::FocusState>,
     pub focus_error: bool,
-    pub desk_key: Option<String>,
+    pub profile_key: String,
+    pub can_correct: bool,
     pub desk_status: &'static str,
     pub measuring: bool,
     pub still_size: Option<(u32, u32)>,
 }
 
+impl OpenCamera {
+    pub fn desk_key(&self) -> Option<&str> {
+        self.can_correct.then_some(self.profile_key.as_str())
+    }
+}
 pub struct SignalSource {
     pub id: usize,
     pub name: String,
     pub link: String,
 }
 
-pub struct PointResult {
+pub(crate) struct PointResult {
     pub device: Arc<crate::device_control::LightState>,
-    pub key: String,
-    pub point: crate::storage::FocusPoint,
+    pub change: FocusChange,
 }
 pub struct DeskSample {
     pub device: Arc<crate::device_control::LightState>,
@@ -202,7 +207,7 @@ pub struct DeskSample {
 pub struct Shared {
     pub scanning: AtomicBool,
     pub desk_sample: Mutex<Option<DeskSample>>,
-    pub focus_point: Mutex<Option<PointResult>>,
+    pub(crate) focus_point: Mutex<Option<PointResult>>,
     pub frame: Mutex<Option<LiveFrame>>,
     pub perf_logging: AtomicBool,
     pub detailed_logging: AtomicBool,
@@ -371,10 +376,7 @@ enum SettingChange {
     InkPressure(u8),
     SteadyInk(bool),
     Prediction(crate::ink_predict::PredictionSettings),
-    SoftwareFocus(bool),
-    PredictFocus(bool),
-    Distance(String, Option<crate::storage::FocusPoint>),
-    FocusCalibration(String, i32),
+    Focus(FocusChange),
     Desk(String, Option<Calibration>),
     Retention(Option<u32>),
     DetailedLogging(bool),
@@ -385,7 +387,7 @@ enum SettingChange {
 }
 
 impl SettingChange {
-    fn apply(&self, settings: &mut Settings) {
+    fn apply(&self, settings: &mut Settings) -> bool {
         match self {
             Self::Appearance(value) => settings.appearance = *value,
             Self::Presenter(link) => {
@@ -396,25 +398,7 @@ impl SettingChange {
             Self::SteadyInk(on) => settings.steady_ink = *on,
             Self::InkPressure(strength) => settings.ink_pressure = *strength,
             Self::Prediction(value) => settings.prediction = *value,
-            Self::PredictFocus(on) => settings.software_focus.predictive = *on,
-            Self::Distance(key, point) => {
-                let points = &mut settings.software_focus.points;
-                if let Some(p) = point {
-                    let group = points.entry(key.clone()).or_default();
-                    group.retain(|x| x.cm != p.cm);
-                    group.push(*p);
-                    group.sort_by_key(|x| x.cm);
-                } else {
-                    points.remove(key);
-                }
-            }
-            Self::SoftwareFocus(enabled) => settings.software_focus.enabled = *enabled,
-            Self::FocusCalibration(device, value) => {
-                settings
-                    .software_focus
-                    .positions
-                    .insert(device.clone(), *value);
-            }
+            Self::Focus(change) => return settings.software_focus.apply(change),
             Self::Desk(key, pair) => still::save(&mut settings.desk_calibration, key, *pair),
             Self::JpegQuality(value) => settings.jpeg_quality = *value,
             Self::Enhance(f, on) => *settings.enhancement.switch(*f) = *on,
@@ -422,6 +406,19 @@ impl SettingChange {
             Self::DetailedLogging(value) => settings.detailed_logging = *value,
             Self::Retention(days) => settings.retention_days = *days,
             Self::PhotoFolder(path) => settings.photo_dir = path.clone(),
+        }
+        true
+    }
+
+    fn confirmation(&self) -> Option<&'static str> {
+        match self {
+            Self::PhotoFolder(_) => Some("照片保存位置已更新"),
+            Self::Focus(FocusChange::Distance(..)) => Some("距离标定记录已更新"),
+            Self::Focus(FocusChange::Desktop(..)) => Some("已保存桌面焦点"),
+            Self::Focus(FocusChange::ClearLearned(_)) => {
+                Some("已清除当前设备和分辨率的自动学习记录")
+            }
+            _ => None,
         }
     }
 
@@ -670,10 +667,11 @@ impl Worker {
                         save(generation, origin, pixels, turns, mirror)
                     }
                     Job::Still(generation, origin, mut photo, mode, backup, turns, mirror) => {
-                        if store.settings().auto_denoise {
+                        let settings = store.settings();
+                        if settings.auto_denoise {
                             crate::denoise::spatial(&mut photo);
                         }
-                        let options = store.settings().enhancement;
+                        let options = settings.enhancement;
                         if options.enabled {
                             crate::enhance::Processor::default().apply(
                                 &mut photo.data,
@@ -778,8 +776,11 @@ impl Worker {
                     Job::SaveSettings(generation, change) => {
                         // 使用实际落盘的上一版。单项失败不会覆盖随后写入的其他设置。
                         let mut settings = store.settings();
-                        change.apply(&mut settings);
-                        let written = store.save_settings(settings);
+                        let written = if change.apply(&mut settings) {
+                            store.save_settings(settings)
+                        } else {
+                            Ok(())
+                        };
                         if let Err(error) = &written {
                             crate::diagnostic!("{}：{error}", change.failure());
                         }
@@ -862,6 +863,15 @@ impl Worker {
             return false;
         }
         true
+    }
+
+    #[cfg(test)]
+    fn next_result(&self) -> WorkResult {
+        let result = self
+            .rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("未收到后台任务结果");
+        self.receive(result)
     }
 
     fn receive(&self, result: WorkResult) -> WorkResult {
@@ -1491,97 +1501,12 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                         match action {
                             settings_window::Action::Command(command) => ui.command(hwnd, command),
                             settings_window::Action::Focus(command) => ui.change_focus(command),
-                            settings_window::Action::SoftwareFocus(enabled) => {
-                                ui.save_setting(hwnd, SettingChange::SoftwareFocus(enabled));
+                            settings_window::Action::FocusSetting(change) => {
+                                ui.save_setting(hwnd, SettingChange::Focus(change));
                                 ui.sync_settings_window();
                             }
-                            settings_window::Action::CompareDesk => {
-                                let active = ui.shared.link.lock().unwrap().clone();
-                                if let Some(c) = active
-                                    && !c.measuring
-                                    && ui.model.is_live
-                                    && !ui.frozen
-                                    && ui.scan.is_none()
-                                {
-                                    ui.control(DeviceCommand::CompareDesk(c.light));
-                                    ui.toast(hwnd, "显示校正前画面 3 秒，拍照仍使用校正结果");
-                                }
-                            }
-                            settings_window::Action::Desk(reset) => {
-                                let active = ui.shared.link.lock().unwrap().clone();
-                                if let Some(active) = active
-                                    && let Some(key) = active.desk_key
-                                    && !active.measuring
-                                    && ui.model.is_live
-                                    && ui.scan.is_none()
-                                    && !ui.frozen
-                                {
-                                    if reset {
-                                        ui.save_setting(hwnd, SettingChange::Desk(key, None));
-                                    } else {
-                                        ui.control(DeviceCommand::MeasureDesk(active.light));
-                                    }
-                                    ui.sync_settings_window();
-                                }
-                            }
-                            settings_window::Action::PredictFocus(on) => {
-                                ui.save_setting(hwnd, SettingChange::PredictFocus(on));
-                                ui.sync_settings_window();
-                            }
-                            settings_window::Action::Recall(cm) => {
-                                let active = ui.shared.link.lock().unwrap().clone();
-                                if let Some(c) = active
-                                    && let Some(f) = &ui.current
-                                    && Arc::ptr_eq(&c.light, &f.device)
-                                    && !c.measuring
-                                    && !ui.frozen
-                                    && ui.scan.is_none()
-                                    && ui.pending_photo.is_none()
-                                    && let Some(range) =
-                                        c.focus.and_then(|s| s.range).filter(|r| r.manual)
-                                {
-                                    let key =
-                                        crate::doc_scan::desk::key(&c.path, f.width, f.height);
-                                    if let Some(v) = ui
-                                        .effective_settings()
-                                        .software_focus
-                                        .position_for_distance(&key, cm, range.step)
-                                        .filter(|v| (range.min..=range.max).contains(v))
-                                    {
-                                        ui.change_focus(
-                                            crate::device_control::FocusCommand::Manual(
-                                                range.align(v),
-                                            ),
-                                        );
-                                    } else {
-                                        ui.toast(hwnd, "请先标定该距离或两侧距离");
-                                    }
-                                }
-                            }
-                            settings_window::Action::Distance(cm) => {
-                                let active = ui.shared.link.lock().unwrap().clone();
-                                if let Some(c) = active
-                                    && let Some(f) = &ui.current
-                                    && Arc::ptr_eq(&c.light, &f.device)
-                                    && !c.measuring
-                                    && !ui.frozen
-                                    && ui.scan.is_none()
-                                    && ui.pending_photo.is_none()
-                                {
-                                    if let Some(cm) = cm
-                                        && let Some(state) =
-                                            c.focus.filter(|s| s.matches_manual(s.value))
-                                    {
-                                        ui.control(DeviceCommand::Fit(c.light, cm, state.value));
-                                    } else if cm.is_none() {
-                                        let key =
-                                            crate::doc_scan::desk::key(&c.path, f.width, f.height);
-                                        ui.save_setting(hwnd, SettingChange::Distance(key, None));
-                                    }
-                                }
-                            }
-                            settings_window::Action::SaveCalibration => {
-                                ui.save_focus_calibration(hwnd)
+                            settings_window::Action::Calibration(action) => {
+                                ui.calibration_action(hwnd, action)
                             }
                             settings_window::Action::Prediction(value) => {
                                 ui.save_setting(hwnd, SettingChange::Prediction(value));
@@ -2141,33 +2066,46 @@ impl Ui {
         self.model.appearance = settings.appearance;
         self.model.prediction = settings.prediction;
         self.model.storage_path = settings.photo_dir.display().to_string();
-        self.sync_settings_window();
+        if settings_window::is_open() {
+            self.show_settings(&settings);
+        }
     }
     fn sync_settings_window(&self) {
-        if !settings_window::is_open() {
-            return;
+        if settings_window::is_open() {
+            self.show_settings(&self.effective_settings());
         }
-        let camera = self.shared.link.lock().unwrap();
-        let effective = self.effective_settings();
-        let settings = &effective.software_focus;
-        let focus = settings_window::FocusDisplay {
-            calibration_available: !self.frozen
-                && self.scan.is_none()
-                && self.pending_photo.is_none()
-                && camera.as_ref().is_some_and(|c| !c.measuring),
-            desk_status: camera.as_ref().map_or("", |c| c.desk_status),
-            desk_enabled: camera
+    }
+
+    fn can_calibrate(&self, c: &OpenCamera) -> bool {
+        self.model.is_live
+            && !self.frozen
+            && self.scan.is_none()
+            && self.pending_photo.is_none()
+            && !self.focus_pending
+            && !c.measuring
+            && self
+                .current
                 .as_ref()
-                .is_some_and(|c| c.desk_key.is_some() && !c.measuring)
-                && !self.frozen
-                && self.scan.is_none()
+                .is_some_and(|f| Arc::ptr_eq(&c.light, &f.device))
+    }
+
+    fn show_settings(&self, effective: &Settings) {
+        let camera = self.shared.link.lock().unwrap().clone();
+        let settings = &effective.software_focus;
+        let available = camera.as_ref().is_some_and(|c| self.can_calibrate(c));
+        let focus = settings_window::FocusDisplay {
+            calibration_available: available,
+            progress: camera.as_ref().map(|c| settings.progress(&c.profile_key)),
+            desk_status: camera.as_ref().map_or("", |c| c.desk_status),
+            desk_enabled: available
+                && camera.as_ref().is_some_and(|c| c.can_correct)
                 && !self
                     .pending_settings
                     .iter()
                     .any(|c| matches!(c, SettingChange::Desk(..))),
             desk_saved: camera
                 .as_ref()
-                .and_then(|c| c.desk_key.as_ref())
+                .and_then(OpenCamera::desk_key)
                 .is_some_and(|k| effective.desk_calibration.contains_key(k)),
             state: camera.as_ref().and_then(|camera| camera.focus),
             failed: camera.as_ref().is_some_and(|camera| camera.focus_error),
@@ -2179,12 +2117,7 @@ impl Ui {
         };
         let distances = camera
             .as_ref()
-            .zip(self.current.as_ref())
-            .and_then(|(c, f)| {
-                settings
-                    .points
-                    .get(&crate::doc_scan::desk::key(&c.path, f.width, f.height))
-            })
+            .and_then(|c| settings.points.get(&c.profile_key))
             .map(|v| {
                 v.iter()
                     .map(|p| format!("{} cm → {}", p.cm, p.value))
@@ -2192,38 +2125,75 @@ impl Ui {
                     .join("，")
             })
             .unwrap_or_default();
-        drop(camera);
         settings_window::sync(
             &self.model,
             &self.store.data_dir().to_string_lossy(),
             focus,
-            &effective,
+            effective,
             &distances,
         );
     }
 
-    fn save_focus_calibration(&mut self, hwnd: HWND) {
-        if self.focus_pending
-            || !self.model.is_live
-            || !self.effective_settings().software_focus.enabled
-        {
-            return;
-        }
-        let camera = self.shared.link.lock().unwrap().clone();
-        let Some(camera) = camera else { return };
-        let Some(focus) = camera
-            .focus
-            .filter(|focus| !camera.focus_error && focus.matches_manual(focus.value))
-        else {
+    /// 标定、调用距离值和清除记录统一校验直播帧与打开的设备，避免换机时串用。
+    fn calibration_action(&mut self, hwnd: HWND, action: settings_window::CalibrationAction) {
+        use settings_window::CalibrationAction::*;
+        let active = self.shared.link.lock().unwrap().clone();
+        let Some(c) = active.filter(|c| self.can_calibrate(c)) else {
             return;
         };
-        self.save_setting(
-            hwnd,
-            SettingChange::FocusCalibration(
-                crate::layout::device_instance(&camera.path),
-                focus.value,
-            ),
-        );
+        let manual = c
+            .focus
+            .filter(|s| !c.focus_error && s.matches_manual(s.value));
+        let change = match action {
+            CompareDesk if c.can_correct => {
+                self.control(DeviceCommand::CompareDesk(c.light));
+                self.toast(hwnd, "显示校正前画面 3 秒，拍照仍使用校正结果");
+                return;
+            }
+            Desk(false) if c.can_correct => {
+                self.control(DeviceCommand::MeasureDesk(c.light));
+                return;
+            }
+            Desk(true) if c.can_correct => SettingChange::Desk(c.profile_key, None),
+            Distance(None) => SettingChange::Focus(FocusChange::Distance(c.profile_key, None)),
+            ClearLearned => SettingChange::Focus(FocusChange::ClearLearned(c.profile_key)),
+            Distance(Some(cm)) => {
+                if let Some(state) = manual {
+                    self.control(DeviceCommand::Fit(c.light, cm, state.value));
+                }
+                return;
+            }
+            Recall(cm) => {
+                let Some(range) = manual.and_then(|s| s.range) else {
+                    return;
+                };
+                if let Some(v) = self
+                    .effective_settings()
+                    .software_focus
+                    .position_for_distance(&c.profile_key, cm, range.step)
+                    .filter(|v| (range.min..=range.max).contains(v))
+                {
+                    self.send_focus(
+                        crate::device_control::FocusCommand::Manual(range.align(v)),
+                        c.light,
+                    );
+                } else {
+                    self.toast(hwnd, "请先标定该距离或两侧距离");
+                }
+                return;
+            }
+            SaveCalibration if self.effective_settings().software_focus.enabled => {
+                let Some(focus) = manual else {
+                    return;
+                };
+                SettingChange::Focus(FocusChange::Desktop(
+                    crate::layout::device_instance(&c.path),
+                    focus.value,
+                ))
+            }
+            _ => return,
+        };
+        self.save_setting(hwnd, change);
         self.sync_settings_window();
     }
     fn change_focus(&mut self, command: crate::device_control::FocusCommand) {
@@ -2232,6 +2202,13 @@ impl Ui {
         }
         let camera = self.shared.link.lock().unwrap().clone();
         let Some(camera) = camera else { return };
+        self.send_focus(command, camera.light);
+    }
+    fn send_focus(
+        &mut self,
+        command: crate::device_control::FocusCommand,
+        device: Arc<crate::device_control::LightState>,
+    ) {
         self.focus_pending = self
             .shared
             .controls
@@ -2239,11 +2216,8 @@ impl Ui {
             .unwrap()
             .as_ref()
             .is_some_and(|tx| {
-                tx.send((
-                    self.camera_session,
-                    DeviceCommand::Focus(command, camera.light),
-                ))
-                .is_ok()
+                tx.send((self.camera_session, DeviceCommand::Focus(command, device)))
+                    .is_ok()
             });
         self.sync_settings_window();
     }
@@ -2427,6 +2401,7 @@ impl Ui {
         let point = self.shared.focus_point.lock().unwrap().take();
         if let Some(p) = point
             && self.visible
+            && self.scan.is_none()
             && self
                 .shared
                 .link
@@ -2437,7 +2412,7 @@ impl Ui {
         {
             self.save_setting(
                 HWND(self.handle.0 as *mut _),
-                SettingChange::Distance(p.key, Some(p.point)),
+                SettingChange::Focus(p.change),
             );
         }
         let sample = self.shared.desk_sample.lock().unwrap().take();
@@ -2585,19 +2560,16 @@ impl Ui {
             return;
         }
         self.boundary = None;
-        if self
+        let new_device = self
             .current
             .as_ref()
-            .is_some_and(|f| !Arc::ptr_eq(&f.device, &frame.device))
-        {
+            .is_none_or(|f| !Arc::ptr_eq(&f.device, &frame.device));
+        if new_device {
             self.frozen = false;
         }
         let resolution = Some((frame.width, frame.height));
         let resolution_changed = self.model.current_resolution != resolution;
         self.model.current_resolution = resolution;
-        if resolution_changed {
-            self.sync_settings_window();
-        }
         if self.frozen && self.current.is_some() {
             if resolution_changed {
                 self.invalidate(hwnd);
@@ -2606,6 +2578,9 @@ impl Ui {
         }
         self.current = Some(frame);
         self.model.has_frame = true;
+        if resolution_changed || new_device {
+            self.sync_settings_window();
+        }
         if self.minimized {
             return;
         }
@@ -2766,69 +2741,19 @@ impl Ui {
                 }
                 WorkResult::SettingsWritten(generation, written) => {
                     if let Some(change) = self.pending_settings.pop_front() {
-                        if written.is_ok()
-                            && let SettingChange::Desk(key, corners) = &change
-                            && let Some(tx) = self.shared.controls.lock().unwrap().as_ref()
-                        {
-                            let _ = tx.send((
-                                self.camera_session,
-                                DeviceCommand::Desk(key.clone(), *corners),
-                            ));
-                        }
-                        if written.is_ok()
-                            && let SettingChange::Enhance(f, on) = &change
-                        {
-                            *self.shared.enhancement.lock().unwrap().switch(*f) = *on;
-                        }
-                        if written.is_ok()
-                            && let SettingChange::AutoDenoise(enabled) = &change
-                        {
-                            self.shared.auto_denoise.store(*enabled, Ordering::Release);
-                        }
-                        if written.is_ok()
-                            && let SettingChange::DetailedLogging(enabled) = &change
-                        {
-                            self.shared
-                                .detailed_logging
-                                .store(*enabled, Ordering::Relaxed);
-                            crate::diagnostic!("详细日志启用：{enabled}");
-                        }
-                        if written.is_ok()
-                            && matches!(
-                                change,
-                                SettingChange::SoftwareFocus(_)
-                                    | SettingChange::PredictFocus(_)
-                                    | SettingChange::Distance(..)
-                                    | SettingChange::FocusCalibration(..)
-                            )
-                        {
-                            let settings = self.store.settings().software_focus;
-                            let recalibrated = match &change {
-                                SettingChange::FocusCalibration(device, _) => Some(device.clone()),
-                                _ => None,
-                            };
-                            if let Some(tx) = self.shared.controls.lock().unwrap().as_ref() {
-                                let _ = tx.send((
-                                    self.camera_session,
-                                    DeviceCommand::SoftwareFocus(settings, recalibrated),
-                                ));
-                            }
+                        if written.is_ok() {
+                            self.apply_saved_setting(&change);
                         }
                         if self.visible && generation == self.generation {
                             match written {
-                                Ok(()) if matches!(change, SettingChange::PhotoFolder(_)) => {
-                                    self.toast(hwnd, "照片保存位置已更新");
-                                }
-                                Ok(()) if matches!(change, SettingChange::Distance(..)) => {
-                                    self.toast(hwnd, "距离标定记录已更新")
-                                }
-                                Ok(()) if matches!(change, SettingChange::FocusCalibration(..)) => {
-                                    self.toast(hwnd, "已保存桌面焦点");
+                                Ok(()) => {
+                                    if let Some(text) = change.confirmation() {
+                                        self.toast(hwnd, text);
+                                    }
                                 }
                                 Err(error) => {
                                     self.toast(hwnd, format!("{}：{error}", change.failure()))
                                 }
-                                _ => {}
                             }
                         }
                         self.sync_settings();
@@ -2992,15 +2917,57 @@ impl Ui {
             self.snapshot.queued();
         }
     }
+    /// 仅发布已成功写入的设置。即使窗口已隐藏，常驻采集线程也要拿到新值。
+    fn apply_saved_setting(&self, change: &SettingChange) {
+        let command = match change {
+            SettingChange::Desk(key, corners) => DeviceCommand::Desk(key.clone(), *corners),
+            SettingChange::Focus(edit) => {
+                let updated = match edit {
+                    FocusChange::Desktop(device, _) => Some(device.clone()),
+                    _ => None,
+                };
+                DeviceCommand::SoftwareFocus(self.store.settings().software_focus, updated)
+            }
+            SettingChange::Enhance(f, on) => {
+                *self.shared.enhancement.lock().unwrap().switch(*f) = *on;
+                return;
+            }
+            SettingChange::AutoDenoise(enabled) => {
+                self.shared.auto_denoise.store(*enabled, Ordering::Release);
+                return;
+            }
+            SettingChange::DetailedLogging(enabled) => {
+                self.shared
+                    .detailed_logging
+                    .store(*enabled, Ordering::Relaxed);
+                crate::diagnostic!("详细日志启用：{enabled}");
+                return;
+            }
+            _ => return,
+        };
+        if let Some(tx) = self.shared.controls.lock().unwrap().as_ref() {
+            let _ = tx.send((self.camera_session, command));
+        }
+    }
+
     fn effective_settings(&self) -> Settings {
         let mut settings = self.store.settings();
+        // 自动学习的合并只由后台执行一次，不把未落盘样本重复计入界面。
         for change in &self.pending_settings {
-            change.apply(&mut settings);
+            if !matches!(change, SettingChange::Focus(FocusChange::Observed { .. })) {
+                change.apply(&mut settings);
+            }
         }
         settings
     }
 
     fn save_setting(&mut self, hwnd: HWND, change: SettingChange) {
+        // 图片和用户设置优先，不为后台学习挤占用户的设置队列或弹出繁忙提示。
+        if matches!(change, SettingChange::Focus(FocusChange::Observed { .. }))
+            && !self.pending_settings.is_empty()
+        {
+            return;
+        }
         // 设置和拍照（特别是修改保存目录）在同一条后台队列按操作顺序执行。
         if self.pending_settings.len() >= 4
             || !self
@@ -6420,14 +6387,6 @@ mod import_tests {
         );
     }
 
-    fn next(worker: &Worker) -> WorkResult {
-        worker
-            .rx
-            .recv_timeout(Duration::from_secs(30))
-            .map(|result| worker.receive(result))
-            .expect("a work result")
-    }
-
     #[test]
     fn save_job_returns_the_saved_photo_with_oriented_dimensions() {
         let root = std::env::temp_dir().join(format!(
@@ -6454,7 +6413,7 @@ mod import_tests {
         };
         assert!(worker.submit(Job::Save(7, PhotoOrigin::Capture, pixels, 1, true)));
 
-        let WorkResult::Photo(7, PhotoOrigin::Capture, Ok(photo)) = next(&worker) else {
+        let WorkResult::Photo(7, PhotoOrigin::Capture, Ok(photo)) = worker.next_result() else {
             panic!("未收到保存的照片");
         };
         assert_eq!((photo.width, photo.height), (1, 2));
@@ -6480,7 +6439,7 @@ mod import_tests {
                 1,
                 true
             )));
-            let WorkResult::Photo(8, PhotoOrigin::Capture, Ok(p)) = next(&worker) else {
+            let WorkResult::Photo(8, PhotoOrigin::Capture, Ok(p)) = worker.next_result() else {
                 panic!("高清照片未保存")
             };
             let saved = Store::load_pixels(&p.path).unwrap();
@@ -6543,18 +6502,18 @@ mod import_tests {
         // Posting to no window lands in the worker's own queue.
         let worker = Worker::spawn(store.clone(), ViewHandle(0));
         assert!(worker.submit(Job::Import(1, vec![video.clone(), broken, sound, picture])));
-        let WorkResult::Photo(1, PhotoOrigin::Import, Ok(saved)) = next(&worker) else {
+        let WorkResult::Photo(1, PhotoOrigin::Import, Ok(saved)) = worker.next_result() else {
             panic!("the video first");
         };
         assert!(saved.is_video());
         assert_eq!((saved.width, saved.height), (64, 48));
         let length = saved.duration_ms.unwrap();
         assert!((2_900..=3_100).contains(&length), "{length}");
-        let WorkResult::Notice(1, text) = next(&worker) else {
+        let WorkResult::Notice(1, text) = worker.next_result() else {
             panic!("then the broken one");
         };
         assert_eq!(text, "文件 坏.mp4 已损坏，导入失败");
-        let WorkResult::Photo(1, PhotoOrigin::Import, Ok(photo)) = next(&worker) else {
+        let WorkResult::Photo(1, PhotoOrigin::Import, Ok(photo)) = worker.next_result() else {
             panic!("then the picture");
         };
         assert!(!photo.is_video());
@@ -6562,7 +6521,7 @@ mod import_tests {
         assert_eq!(store.list_photos(), [saved.clone(), photo]);
 
         assert!(worker.submit(Job::Thumbnail(1, saved.clone())));
-        let WorkResult::Thumbnail(1, id, Ok(thumbnail)) = next(&worker) else {
+        let WorkResult::Thumbnail(1, id, Ok(thumbnail)) = worker.next_result() else {
             panic!("a thumbnail of the video");
         };
         assert_eq!(id, saved.id);
@@ -6663,6 +6622,49 @@ mod snapshot_tests {
     }
 
     #[test]
+    fn focus_worker_persists_verified_samples_and_ignores_late_results_after_clear() {
+        use crate::storage::{FocusChange::*, FocusCurve};
+        let (root, store) = test_store("focus-learning");
+        let worker = Worker::spawn(store.clone(), ViewHandle(0));
+        let submit = |change| {
+            assert!(worker.submit(Job::SaveSettings(1, SettingChange::Focus(change))));
+            assert!(matches!(
+                worker.next_result(),
+                WorkResult::SettingsWritten(1, Ok(()))
+            ));
+        };
+        let disk = || {
+            let file = std::fs::read(root.join("config/settings.json")).unwrap();
+            serde_json::from_slice::<Settings>(&file)
+                .unwrap()
+                .software_focus
+        };
+        for change in [Enabled(true), Learning(true), Predictive(true)] {
+            submit(change);
+        }
+        let key = "test@1920x1080";
+        let observed = Observed {
+            key: key.into(),
+            epoch: store.settings().software_focus.learning_epoch,
+            curve: FocusCurve {
+                value: 50,
+                step: 5,
+                spread: [900, 850],
+            },
+        };
+        submit(observed.clone());
+        assert_eq!(disk().progress(key), (0, 1));
+        submit(observed.clone());
+        assert_eq!(disk().prior(key, 60, 5).unwrap().value, 50);
+        submit(ClearLearned(key.into()));
+        submit(observed);
+        assert_eq!(disk().progress(key), (0, 0));
+        assert_eq!(store.settings().software_focus.progress(key), (0, 0));
+        drop(worker);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn detailed_logging_and_temporary_debug_are_independent() {
         let shared = Shared::default();
         assert!(!shared.logging_enabled());
@@ -6704,7 +6706,7 @@ mod snapshot_tests {
             0,
             false,
         )));
-        let receive = || worker.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let receive = || worker.next_result();
         assert!(matches!(receive(), WorkResult::SettingsWritten(1, Err(_))));
         assert!(matches!(receive(), WorkResult::SettingsWritten(1, Ok(()))));
         assert!(matches!(receive(), WorkResult::SettingsWritten(1, Ok(()))));

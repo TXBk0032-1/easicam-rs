@@ -67,50 +67,10 @@ pub struct Settings {
     pub enhancement: crate::enhance::Options,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FocusPoint {
-    pub cm: u16,
-    pub value: i32,
-    pub step: i32,
-    /// 清晰位置的模糊量与相邻一步的增量，单位为千分之一。
-    #[serde(default)]
-    pub spread: [u16; 2],
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SoftwareFocusSettings {
-    pub enabled: bool,
-    pub positions: BTreeMap<String, i32>,
-    pub predictive: bool,
-    pub points: BTreeMap<String, Vec<FocusPoint>>,
-}
-
-impl SoftwareFocusSettings {
-    /// 近轴近似下用物距的倒数做局部插值，不外推到标定区间以外。
-    pub fn position_for_distance(&self, key: &str, cm: u16, step: i32) -> Option<i32> {
-        let points = self.points.get(key)?;
-        let valid = || {
-            points
-                .iter()
-                .filter(|p| p.step == step && step > 0 && (5..=200).contains(&p.cm))
-        };
-        let a = valid().filter(|p| p.cm <= cm).max_by_key(|p| p.cm)?;
-        let b = valid().filter(|p| p.cm >= cm).min_by_key(|p| p.cm)?;
-        if a.cm == b.cm {
-            return Some(a.value);
-        }
-        let inverse = |d: u16| 1.0 / f64::from(d);
-        let t = (inverse(cm) - inverse(a.cm)) / (inverse(b.cm) - inverse(a.cm));
-        Some((f64::from(a.value) * (1. - t) + f64::from(b.value) * t).round() as i32)
-    }
-
-    pub fn saved_position(&self, path: &str) -> Option<i32> {
-        self.positions
-            .get(&crate::layout::device_instance(path))
-            .copied()
-    }
-}
+mod focus;
+#[cfg(any(windows, test))]
+pub(crate) use focus::{FocusChange, FocusCurve};
+pub use focus::{FocusPoint, SoftwareFocusSettings};
 
 impl Settings {
     pub fn photo_quality(&self) -> u8 {

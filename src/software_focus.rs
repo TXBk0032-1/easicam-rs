@@ -1,5 +1,7 @@
 //! 从直播亮度边缘判断是否值得进行一次小范围对比度对焦。
-use crate::storage::FocusPoint;
+mod learning;
+use crate::storage::{FocusCurve, FocusPoint, SoftwareFocusSettings};
+use learning::{Trace, fit, increase, stable_pair};
 use std::time::{Duration, Instant};
 
 const INTERVAL: Duration = Duration::from_millis(200);
@@ -18,12 +20,20 @@ struct Sample {
 
 impl Sample {
     fn same_scene(self, other: Self) -> bool {
-        self.scene
-            .into_iter()
-            .zip(other.scene)
-            .map(|(a, b)| u32::from(a.abs_diff(b)))
-            .sum::<u32>()
-            <= 24 * 8
+        self.scene_matches(other, u8::MAX, 8)
+    }
+
+    // 学习时还要看每一格，避免局部遮挡被全局平均值掩盖。
+    fn scene_matches(self, other: Self, local: u8, mean: u32) -> bool {
+        let mut total = 0;
+        for (a, b) in self.scene.into_iter().zip(other.scene) {
+            let diff = a.abs_diff(b);
+            if diff > local {
+                return false;
+            }
+            total += u32::from(diff);
+        }
+        total <= self.scene.len() as u32 * mean
     }
 }
 
@@ -128,6 +138,13 @@ pub(crate) enum Decision {
     Finish(i32),
 }
 
+/// 一轮搜索的起始画面和迄今最佳的实测位置。它们只在爬山期间存在。
+struct Climb {
+    start: Sample,
+    position: i32,
+    peak: Sample,
+}
+
 pub(crate) struct Search {
     pub(crate) origin: i32,
     pub(crate) position: i32,
@@ -135,15 +152,16 @@ pub(crate) struct Search {
     settle_frames: u8,
     previous: Option<Sample>,
     matching: u8,
-    baseline: Option<Sample>,
+    climb: Option<Climb>,
     min: i32,
     max: i32,
     direction: i32,
     probes: u8,
     monitor: Option<(Instant, Option<Sample>)>,
-    best: (i32, f32),
-    peak: Option<Sample>,
-    pub prior: Option<FocusPoint>,
+    retry_auto: Option<Instant>,
+    prior: Option<FocusCurve>,
+    learning_epoch: Option<u64>,
+    trace: Trace,
     jump: bool,
     last_peak: Option<Sample>,
 }
@@ -167,27 +185,56 @@ impl Search {
             settle_frames: 3,
             previous: None,
             matching: 0,
-            baseline: None,
+            climb: None,
             min,
             max,
             direction,
             probes: 0,
             monitor: None,
-            best: (origin, 0.0),
-            peak: None,
+            retry_auto: None,
             prior: None,
+            learning_epoch: None,
+            trace: Trace::Idle,
             jump: false,
             last_peak: None,
         })
     }
 
+    pub(crate) fn configure(&mut self, settings: &SoftwareFocusSettings, key: &str) {
+        self.prior = settings.prior(key, self.origin, self.direction.abs());
+        let epoch = settings
+            .learning_enabled()
+            .then_some(settings.learning_epoch);
+        if self.learning_epoch != epoch {
+            self.learning_epoch = epoch;
+            self.discard_learning();
+        }
+    }
+
+    pub(crate) fn discard_learning(&mut self) {
+        self.trace = Trace::Idle;
+    }
+
+    pub(crate) fn take_learned(&mut self) -> Option<(u64, FocusCurve)> {
+        Some((self.learning_epoch?, self.trace.take()?))
+    }
+
     /// 冷却后换页或同一页明显变糊都可以重新爬山，严重失焦随时交给自动。
     pub(crate) fn monitor(mut self, value: i32, now: Instant) -> Self {
-        self.last_peak = self.peak.take();
+        let climb = self.climb.take();
+        self.last_peak = climb
+            .as_ref()
+            .filter(|c| c.position == value)
+            .map(|c| c.peak);
+        if value != self.origin && self.last_peak.is_some() {
+            self.trace.returned(value, self.direction.abs(), now);
+        } else {
+            self.discard_learning();
+        }
         self.jump = false;
         self.origin = value;
         self.position = value;
-        self.monitor = Some((now + Duration::from_secs(3), self.baseline));
+        self.monitor = Some((now + Duration::from_secs(3), climb.map(|c| c.start)));
         self.probes = 0;
         let step = self.direction.abs();
         self.direction = if value.checked_sub(step).is_some_and(|v| v >= self.min) {
@@ -196,15 +243,22 @@ impl Search {
             step
         };
         self.previous = None;
-        self.baseline = None;
         self.matching = 0;
         self.next_sample = now + SETTLE;
         self.settle_frames = 3;
         self
     }
 
+    /// 自动模式不可用时继续观察。只抑制反复切到自动，不影响随后可以搜索的轻度失焦。
+    pub(crate) fn auto_unavailable(&mut self, now: Instant) {
+        self.retry_auto = Some(now + Duration::from_secs(10));
+        self.previous = None;
+        self.matching = 0;
+        self.discard_learning();
+    }
+
     pub(crate) fn busy(&self) -> bool {
-        self.baseline.is_some() || self.matching != 0 || self.settle_frames != 0
+        self.climb.is_some() || self.matching != 0 || self.settle_frames != 0
     }
 
     /// 快门到达时立即复查当前场景，但不缩短试探过程的电机等待和连续采样间隔。
@@ -230,7 +284,8 @@ impl Search {
     }
 
     fn consider(&mut self, current: Option<Sample>, now: Instant) -> Option<Decision> {
-        if let Some(base) = self.baseline {
+        if let Some(climb) = &mut self.climb {
+            let base = climb.start;
             let Some(current) = current.filter(|current| base.same_scene(*current)) else {
                 return Some(Decision::Finish(self.origin));
             };
@@ -240,49 +295,51 @@ impl Search {
             {
                 return Some(Decision::Finish(self.origin));
             }
+            self.trace.record(self.position, previous, current);
             let energy = previous.energy.min(current.energy);
+            let measured = Sample { energy, ..current };
+            let improved = energy > climb.peak.energy * 1.05;
+            if improved {
+                climb.position = self.position;
+                climb.peak = measured;
+            }
+            let best = climb.position;
             if self.probes == 1
                 && let Some(prior) = self.prior
-                && let Some(target) = predict(
-                    prior,
-                    self.origin,
-                    self.direction,
-                    base,
-                    Sample { energy, ..current },
-                )
+                && let Some(target) = predict(prior, self.origin, self.direction, base, measured)
                 && (self.min..=self.max).contains(&target)
             {
-                if energy > self.best.1 * 1.05 {
-                    self.best = (self.position, energy);
-                    self.peak = Some(current);
-                }
                 self.direction = if target > self.origin {
                     self.direction.abs()
                 } else {
                     -self.direction.abs()
                 };
+                // 不用预测命中的局部样本反过来证明该预测正确。
+                self.discard_learning();
                 self.jump = true;
                 return Some(self.move_to(target, now));
             }
-            if std::mem::take(&mut self.jump) && energy <= self.best.1 * 1.05 {
-                // 预测未改善，回到已验证位置并沿相邻步长继续，不把预测值当成最终焦点。
-                self.position = self.best.0;
+            if std::mem::take(&mut self.jump) && !improved {
+                // 预测未改善，从已验证位置继续。相邻位置刚刚试过则直接回峰，避免原地再试一次。
+                if best.checked_add(self.direction) == Some(self.position) {
+                    return Some(Decision::Finish(best));
+                }
+                self.position = best;
                 return Some(self.next_probe(now));
             }
-            if energy > self.best.1 * 1.05 {
-                self.peak = Some(current);
-                self.best = (self.position, energy);
+            if improved {
                 return Some(self.next_probe(now));
             }
             // 第一步没有上升才反向试探。爬过峰值或进入平台后直接回到最佳位置。
-            if self.probes == 1 && self.best.0 == self.origin {
+            if self.probes == 1 && best == self.origin {
                 self.direction = -self.direction;
                 self.position = self.origin;
                 return Some(self.next_probe(now));
             }
-            return Some(Decision::Finish(self.best.0));
+            return Some(Decision::Finish(best));
         }
 
+        self.trace.verify(current, now);
         if let (Some((_, reference)), Some(s)) = (&mut self.monitor, current) {
             reference.get_or_insert(s);
             if s.sharpness >= BLUR
@@ -296,6 +353,7 @@ impl Search {
         }
         let Some(current) = current.filter(|s| {
             s.sharpness < BLUR
+                && (!s.severe || self.retry_auto.is_none_or(|at| now >= at))
                 && (s.severe
                     || self.monitor.is_none_or(|(until, reference)| {
                         now >= until
@@ -320,17 +378,24 @@ impl Search {
         } else {
             1
         };
-        self.previous = Some(current);
+        let last = self.previous.replace(current);
         if self.matching < 3 {
             return None;
         }
         if current.severe {
             return Some(Decision::Auto);
         }
+        if self.learning_epoch.is_some()
+            && let Some(a) = last
+        {
+            self.trace = Trace::start(self.origin, a, current);
+        }
         self.monitor = None;
-        self.peak = Some(current);
-        self.baseline = Some(current);
-        self.best = (self.origin, current.energy);
+        self.climb = Some(Climb {
+            start: current,
+            position: self.origin,
+            peak: current,
+        });
         Some(self.next_probe(now))
     }
 
@@ -350,7 +415,7 @@ impl Search {
         {
             self.move_to(position, now)
         } else {
-            Decision::Finish(self.best.0)
+            Decision::Finish(self.climb.as_ref().map_or(self.origin, |c| c.position))
         }
     }
 }
@@ -363,16 +428,13 @@ fn spread(s: Sample) -> Option<f32> {
 
 /// 设起点距峰值 d 步，模糊量为 base + k*d²，试探一步后为 base + k*(d-1)²。
 /// 用差值求有符号距离，用两帧的绝对模糊量和细节能量交叉验证。
-fn predict(prior: FocusPoint, origin: i32, delta: i32, a: Sample, b: Sample) -> Option<i32> {
-    if delta == 0
-        || prior.step != delta.abs()
-        || prior.value.abs_diff(origin) > prior.step.unsigned_abs().saturating_mul(6)
+fn predict(prior: FocusCurve, origin: i32, delta: i32, a: Sample, b: Sample) -> Option<i32> {
+    if !prior.applies_at(origin, delta.checked_abs()?)
         || a.severe
         || b.severe
         || !a.same_scene(b)
         || a.energy <= 0.
         || b.energy <= 0.
-        || !(15..=16000).contains(&prior.spread[1])
     {
         return None;
     }
@@ -452,48 +514,29 @@ impl CalibrationRun {
             return done;
         };
         let a = self.prev.replace(s)?;
-        if !s.same_scene(a)
-            || (s.energy / a.energy - 1.).abs() > 0.12
-            || (s.sharpness - a.sharpness).abs() > s.sharpness * 0.05
-        {
-            return done;
-        }
         self.prev = None;
-        let energy = (s.energy + a.energy) * 0.5;
-        let s = Sample {
-            sharpness: (s.sharpness + a.sharpness) * 0.5,
-            ..s
+        let Some(s) = stable_pair(a, s) else {
+            return done;
         };
         let Some(center) = self.center else {
             if s.sharpness < BLUR {
                 return done;
             }
-            self.center = Some(Sample { energy, ..s });
+            self.center = Some(s);
             return Some(Decision::Probe(self.origin() - self.point.step));
         };
-        if !center.same_scene(a) || !center.same_scene(s) {
+        if !center.same_scene(a) {
             return done;
         }
-        let loss = (center.energy / energy).ln();
-        if !(0.015..=1.25).contains(&loss) {
-            return done;
-        }
-        let (Some(base), Some(side)) = (spread(center), spread(s)) else {
+        let Some(increment) = increase(center, s) else {
             return done;
         };
-        let increase = side - base;
-        if !(0.015..=16.).contains(&increase) {
-            return done;
-        }
         let Some(left) = self.left else {
-            self.left = Some(increase);
+            self.left = Some(increment);
             return Some(Decision::Probe(self.origin() + self.point.step));
         };
-        if left.max(increase) <= left.min(increase) * 2. {
-            self.point.spread = [
-                (base * 1000.).round() as u16,
-                ((left + increase) * 500.).round() as u16,
-            ];
+        if let Some(spread) = fit(center, left, increment) {
+            self.point.spread = spread;
             self.result = Some(self.point);
         }
         done
@@ -503,7 +546,7 @@ impl CalibrationRun {
 /// 硬件接管后等待稳定清晰的连续图像，只有软件发起的接管才允许回锁。
 pub(crate) struct AutoWatch {
     next: Instant,
-    end: Instant,
+    end: Option<Instant>,
     last: Option<Sample>,
     count: u8,
 }
@@ -511,13 +554,23 @@ impl AutoWatch {
     pub fn new(now: Instant) -> Self {
         Self {
             next: now + Duration::from_millis(650),
-            end: now + Duration::from_secs(5),
+            end: Some(now + Duration::from_secs(5)),
             last: None,
             count: 0,
         }
     }
+    /// 未设置桌面焦点时被动等待硬件合焦。白纸可能一直没有纹理，不限时也不挡快门。
+    pub fn initial(now: Instant) -> Self {
+        Self {
+            end: None,
+            ..Self::new(now)
+        }
+    }
+    pub fn blocking(&self) -> bool {
+        self.end.is_some()
+    }
     pub fn check(&mut self, data: &[u8], w: u32, h: u32, now: Instant) -> Option<bool> {
-        if now >= self.end {
+        if self.end.is_some_and(|end| now >= end) {
             return Some(false);
         }
         if now < self.next {
@@ -684,32 +737,142 @@ mod tests {
         assert!(run.result.is_none());
     }
 
+    // 生成不同镜头位置对应的模糊条纹，经过真实像素采样后再拟合。
+    fn image(steps: f64) -> Sample {
+        let sigma = 0.85f64.hypot(steps * 1.25);
+        let row = (0usize..1920)
+            .flat_map(|i| {
+                let (mut l, mut sum) = (0., 0.);
+                for k in 0..51 {
+                    let weight = (-0.5 * ((k as f64 - 25.) / sigma).powi(2)).exp();
+                    l += weight
+                        * if (i + 65 + k - 25) % 65 < 32 {
+                            30.
+                        } else {
+                            225.
+                        };
+                    sum += weight;
+                }
+                [(l / sum).round() as u8; 4]
+            })
+            .collect::<Vec<_>>();
+        sample(&row.repeat(1080), 1920, 1080).unwrap()
+    }
+    fn learning_search(settings: &SoftwareFocusSettings, now: Instant) -> Search {
+        let mut search = Search::new(65, 0, 100, 5, now).unwrap();
+        search.configure(settings, "cam@1920x1080");
+        search
+    }
+
+    fn climb(settings: &SoftwareFocusSettings, now: Instant) -> Search {
+        let mut search = learning_search(settings, now);
+        let start = image(3.);
+        search.consider(Some(start), now);
+        search.consider(Some(start), now);
+        assert_eq!(search.consider(Some(start), now), Some(Decision::Probe(60)));
+        for (distance, planned) in [
+            (2., Decision::Probe(55)),
+            (1., Decision::Probe(50)),
+            (0., Decision::Probe(45)),
+            (1., Decision::Finish(50)),
+        ] {
+            let s = image(distance);
+            assert_eq!(search.consider(Some(s), now), None);
+            assert_eq!(search.consider(Some(s), now), Some(planned));
+        }
+        assert!(search.take_learned().is_none());
+        search.monitor(50, now)
+    }
+
+    #[test]
+    fn two_verified_climbs_produce_a_shortcut_after_restart() {
+        use crate::storage::FocusChange::*;
+        let mut settings = SoftwareFocusSettings::default();
+        for c in [Enabled(true), Learning(true), Predictive(true)] {
+            settings.apply(&c);
+        }
+        let now = Instant::now();
+        let sharp = image(0.);
+        for _ in 0..2 {
+            let mut search = climb(&settings, now);
+            assert_eq!(search.consider(Some(sharp), now + SETTLE), None);
+            assert_eq!(search.take_learned(), None);
+            assert_eq!(search.consider(Some(sharp), now + SETTLE + INTERVAL), None);
+            let (epoch, curve) = search.take_learned().unwrap();
+            assert_eq!((curve.value, curve.step), (50, 5));
+            assert_eq!(search.take_learned(), None);
+            assert!(settings.apply(&Observed {
+                key: "cam@1920x1080".into(),
+                epoch,
+                curve
+            }));
+        }
+        let json = serde_json::to_string(&settings).unwrap();
+        for field in ["energy", "scene", "sharpness", "learning_epoch", "cm"] {
+            assert!(!json.contains(field));
+        }
+        let restored = serde_json::from_str(&json).unwrap();
+        let mut search = learning_search(&restored, now);
+        let start = image(3.);
+        for _ in 0..3 {
+            search.consider(Some(start), now);
+        }
+        let mut step = |s| {
+            assert_eq!(search.consider(Some(s), now), None);
+            search.consider(Some(s), now)
+        };
+        assert_eq!(step(image(2.)), Some(Decision::Probe(50)));
+        assert_eq!(step(sharp), Some(Decision::Probe(45)));
+        assert_eq!(step(image(1.)), Some(Decision::Finish(50)));
+        let mut search = search.monitor(50, now);
+        for _ in 0..3 {
+            search.consider(Some(sharp), now + SETTLE);
+        }
+        assert_eq!(
+            search.take_learned(),
+            None,
+            "预测不能为自身再提供一次学习证据"
+        );
+    }
+
+    #[test]
+    fn changed_scene_late_frame_and_reset_cancel_pending_confirmation() {
+        use crate::storage::FocusChange::*;
+        let mut settings = SoftwareFocusSettings::default();
+        settings.apply(&Enabled(true));
+        settings.apply(&Learning(true));
+        let now = Instant::now();
+        let peak = image(0.);
+        for trial in 0..6 {
+            let mut search = climb(&settings, now);
+            let mut frame = peak;
+            let mut t = now + SETTLE;
+            match trial {
+                0 => frame.scene[0] = frame.scene[0].saturating_add(48),
+                1 => frame.energy *= 0.5,
+                2 => t += Duration::from_secs(3),
+                3 => search.discard_learning(),
+                4 => {
+                    settings.apply(&ClearLearned("cam@1920x1080".into()));
+                    search.configure(&settings, "cam@1920x1080");
+                }
+                _ => {
+                    search.consider(None, t);
+                }
+            }
+            search.consider(Some(frame), t);
+            for _ in 0..3 {
+                search.consider(Some(peak), t + INTERVAL);
+            }
+            assert!(search.take_learned().is_none(), "trial={trial}");
+        }
+    }
+
     #[test]
     fn fit_two_sides_and_verify_a_predicted_jump() {
         let now = Instant::now();
         let mut run = CalibrationRun::new(35, 50, 0, 100, 5, now).unwrap();
         assert!(CalibrationRun::new(35, 0, 0, 100, 5, now).is_none());
-        // 生成不同镜头位置对应的模糊条纹，经过真实像素采样后再拟合。
-        let image = |steps: f64| {
-            let sigma = 0.85f64.hypot(steps * 1.25);
-            let row = (0usize..1920)
-                .flat_map(|i| {
-                    let (mut l, mut sum) = (0., 0.);
-                    for k in 0..51 {
-                        let weight = (-0.5 * ((k as f64 - 25.) / sigma).powi(2)).exp();
-                        l += weight
-                            * if (i + 65 + k - 25) % 65 < 32 {
-                                30.
-                            } else {
-                                225.
-                            };
-                        sum += weight;
-                    }
-                    [(l / sum).round() as u8; 4]
-                })
-                .collect::<Vec<_>>();
-            sample(&row.repeat(1080), 1920, 1080).unwrap()
-        };
         let (s, flank) = (image(0.), image(1.));
         for (v, expected) in [
             (s, Decision::Probe(45)),
@@ -719,7 +882,7 @@ mod tests {
             assert_eq!(run.consider(Some(v)), None);
             assert_eq!(run.consider(Some(v)), Some(expected));
         }
-        let model = run.result.unwrap();
+        let model = FocusCurve::from(run.result.unwrap());
         assert!(model.spread[1] > 0);
         let mut search = Search::new(65, 0, 100, 5, now).unwrap();
         search.prior = Some(model);
@@ -767,6 +930,56 @@ mod tests {
             .is_none()
         );
         assert!(predict(model, 65, 1, baseline, next).is_none());
+    }
+
+    #[test]
+    fn failed_prediction_next_to_the_best_does_not_repeat_that_probe() {
+        let now = Instant::now();
+        let mut search = Search::new(65, 0, 100, 5, now).unwrap();
+        let center = image(0.);
+        let rise = increase(center, image(1.)).unwrap();
+        search.prior = Some(FocusCurve {
+            value: 55,
+            step: 5,
+            spread: fit(center, rise, rise).unwrap(),
+        });
+        let start = image(2.);
+        for _ in 0..2 {
+            assert_eq!(search.consider(Some(start), now), None);
+        }
+        assert_eq!(search.consider(Some(start), now), Some(Decision::Probe(60)));
+        let better = image(1.);
+        assert_eq!(search.consider(Some(better), now), None);
+        assert_eq!(
+            search.consider(Some(better), now),
+            Some(Decision::Probe(55))
+        );
+        assert!(search.jump);
+        assert_eq!(search.consider(Some(start), now), None);
+        assert_eq!(
+            search.consider(Some(start), now),
+            Some(Decision::Finish(60))
+        );
+    }
+
+    #[test]
+    fn initial_auto_does_not_block_shutter_or_expire_on_blank_paper() {
+        let now = Instant::now();
+        let mut watch = AutoWatch::initial(now);
+        assert!(!watch.blocking());
+        assert!(AutoWatch::new(now).blocking());
+        let blank = vec![255; 640 * 360 * 4];
+        assert_eq!(
+            watch.check(&blank, 640, 360, now + Duration::from_secs(60)),
+            None
+        );
+        let chart = chart(1);
+        for i in 1..=3 {
+            assert_eq!(
+                watch.check(&chart, 640, 360, now + Duration::from_secs(60 + i)),
+                (i == 3).then_some(true)
+            );
+        }
     }
 
     #[test]
@@ -895,6 +1108,34 @@ mod tests {
                 (second == 3).then_some(Decision::Auto)
             );
         }
+    }
+
+    #[test]
+    fn failed_auto_handoff_cools_down_but_does_not_disable_software_focus() {
+        let now = Instant::now();
+        let severe = sample(&chart(21), 640, 360).unwrap();
+        let mild = sample(&chart(7), 640, 360).unwrap();
+        let mut search = Search::new(50, 0, 100, 5, now).unwrap();
+        for attempt in [now, now + Duration::from_secs(10)] {
+            for _ in 0..2 {
+                assert_eq!(search.consider(Some(severe), attempt), None);
+            }
+            assert_eq!(search.consider(Some(severe), attempt), Some(Decision::Auto));
+            search.auto_unavailable(attempt);
+            for second in 1..10 {
+                assert_eq!(
+                    search.consider(Some(severe), attempt + Duration::from_secs(second)),
+                    None
+                );
+            }
+        }
+        let later = now + Duration::from_secs(19);
+        assert_eq!(search.consider(Some(mild), later), None);
+        assert_eq!(search.consider(Some(mild), later), None);
+        assert_eq!(
+            search.consider(Some(mild), later),
+            Some(Decision::Probe(45))
+        );
     }
 
     #[test]

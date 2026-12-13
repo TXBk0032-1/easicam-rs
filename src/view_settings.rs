@@ -3,6 +3,7 @@
 use crate::device_control::{FocusCommand, FocusMode, FocusState};
 use crate::enhance::Feature;
 use crate::ink_predict::{PredictionMode, PredictionSettings};
+use crate::storage::FocusChange;
 use crate::theme::Appearance;
 use crate::ui::{ComboId, Command, Model};
 use std::cell::RefCell;
@@ -47,7 +48,7 @@ impl Page {
 
     fn height(self) -> i32 {
         match self {
-            Self::Camera => 1050,
+            Self::Camera => 1170,
             Self::Capture => 390,
             Self::Display => 355,
             Self::Prediction => 470,
@@ -56,25 +57,30 @@ impl Page {
     }
 }
 
-#[derive(Clone, Copy)]
 pub(super) enum Action {
     Command(Command),
     Focus(FocusCommand),
-    SoftwareFocus(bool),
-    PredictFocus(bool),
-    Distance(Option<u16>),
-    Recall(u16),
-    SaveCalibration,
-    Desk(bool),
-    CompareDesk,
+    FocusSetting(FocusChange),
+    Calibration(CalibrationAction),
     InkPressure(u8),
     SteadyInk(bool),
     Enhance(Feature, bool),
     Prediction(PredictionSettings),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CalibrationAction {
+    Distance(Option<u16>),
+    Recall(u16),
+    SaveCalibration,
+    Desk(bool),
+    CompareDesk,
+    ClearLearned,
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct FocusDisplay {
+    pub progress: Option<(usize, usize)>,
     pub state: Option<FocusState>,
     pub pending: bool,
     pub failed: bool,
@@ -103,6 +109,9 @@ enum Id {
     SoftwareFocus,
     SaveCalibration,
     PredictFocus,
+    LearnFocus,
+    LearnStatus,
+    ClearLearned,
     Distance,
     Fit,
     ResetFit,
@@ -511,12 +520,7 @@ pub(super) fn sync(
         );
         window.text_if_changed(Id::Photos, &model.storage_path);
         window.text_if_changed(Id::Data, data_path);
-        window.send(
-            Id::PredictFocus,
-            BM_SETCHECK,
-            usize::from(settings.software_focus.predictive),
-            0,
-        );
+        window.update_learning(&settings.software_focus, focus);
         window.text_if_changed(
             Id::Points,
             if distances.is_empty() {
@@ -707,35 +711,50 @@ impl Window {
             ),
             (
                 camera,
+                CheckBox,
+                Some(Id::LearnFocus),
+                "自动学习焦点（实验性）",
+                [x, 758, 205, 30],
+            ),
+            (
+                camera,
+                Button,
+                Some(Id::ClearLearned),
+                "清除学习记录",
+                [x + 213, 757, 114, 31],
+            ),
+            (camera, Label, Some(Id::LearnStatus), "", [x, 798, 0, 74]),
+            (
+                camera,
                 Label,
                 None,
-                "启用软件对焦并保存桌面焦点。手动调清细字，输入镜头到纸面的厘米数。标定会向两侧各试一步再回位。",
-                [x, 760, 0, 78],
+                "手动距离标定（可选）　手动调清细字，输入镜头到纸面的厘米数。标定会向两侧各试一步再回位。",
+                [x, 880, 0, 78],
             ),
-            (camera, Edit, Some(Id::Distance), "", [x, 842, 60, 28]),
-            (camera, Label, None, "厘米", [x + 68, 845, 45, 25]),
+            (camera, Edit, Some(Id::Distance), "", [x, 962, 60, 28]),
+            (camera, Label, None, "厘米", [x + 68, 965, 45, 25]),
             (
                 camera,
                 Button,
                 Some(Id::Fit),
                 "标定此距离",
-                [x + 115, 840, 102, 32],
+                [x + 115, 960, 102, 32],
             ),
             (
                 camera,
                 Button,
                 Some(Id::ResetFit),
                 "清除记录",
-                [x + 225, 840, 92, 32],
+                [x + 225, 960, 92, 32],
             ),
             (
                 camera,
                 Button,
                 Some(Id::Recall),
                 "按距离调焦（标定范围内）",
-                [x, 882, 240, 32],
+                [x, 1002, 240, 32],
             ),
-            (camera, Label, Some(Id::Points), "", [x, 924, 0, 116]),
+            (camera, Label, Some(Id::Points), "", [x, 1044, 0, 116]),
             (display, Label, None, "主题", [x, 79, 0, 24]),
             (display, Combo, Some(Id::Theme), "", [x, 104, 168, 120]),
             (display, Label, None, "笔压强度", [x, 155, 0, 24]),
@@ -1185,6 +1204,42 @@ impl Window {
             self.layout();
         }
     }
+    fn update_learning(
+        &self,
+        settings: &crate::storage::SoftwareFocusSettings,
+        focus: FocusDisplay,
+    ) {
+        self.send(
+            Id::PredictFocus,
+            BM_SETCHECK,
+            usize::from(settings.predictive),
+            0,
+        );
+        self.send(
+            Id::LearnFocus,
+            BM_SETCHECK,
+            usize::from(settings.learning),
+            0,
+        );
+        let (confirmed, total) = focus.progress.unwrap_or_default();
+        self.enable(Id::ClearLearned, focus.calibration_available && total > 0);
+        let hint = if !settings.enabled {
+            "需启用软件对焦。"
+        } else if !settings.learning {
+            "开启学习后，从正常对焦中收集曲线。"
+        } else if !settings.predictive {
+            "开启两帧估焦可使用已验证的曲线。"
+        } else {
+            "同一位置两次学习结果一致后用于估焦。"
+        };
+        let text = if focus.progress.is_some() {
+            format!("当前设备及分辨率　已验证 {confirmed} / {total} 个焦点。\n{hint}")
+        } else {
+            "连接摄像头后显示学习进度。".into()
+        };
+        self.text_if_changed(Id::LearnStatus, &text);
+    }
+
     fn update_focus(&mut self, focus: FocusDisplay) {
         let state = focus.state;
         let range = state.and_then(|state| state.range);
@@ -1211,6 +1266,7 @@ impl Window {
         self.enable(
             Id::SaveCalibration,
             editable
+                && focus.calibration_available
                 && focus.experimental
                 && !focus.failed
                 && state.is_some_and(|state| state.matches_manual(state.value)),
@@ -1255,7 +1311,7 @@ impl Window {
         } else if let Some(value) = focus.saved_position {
             format!("已保存焦点 {value}，摄像头打开时自动恢复。")
         } else if self.camera_open {
-            "将有细字的纸平放，调清文字后切到手动，再保存。".into()
+            "可手动保存清晰焦点，也可开启自动学习。".into()
         } else {
             "连接摄像头并返回直播后可标定。".into()
         };
@@ -1342,14 +1398,24 @@ impl Window {
             id if id == Id::Denoise as u16 => Action::Command(Command::SetAutoDenoise(
                 self.send(Id::Denoise, BM_GETCHECK, 0, 0) != 0,
             )),
-            id if id == Id::SoftwareFocus as u16 => {
-                Action::SoftwareFocus(self.send(Id::SoftwareFocus, BM_GETCHECK, 0, 0) != 0)
+            id if id == Id::SoftwareFocus as u16 => Action::FocusSetting(FocusChange::Enabled(
+                self.send(Id::SoftwareFocus, BM_GETCHECK, 0, 0) != 0,
+            )),
+            id if id == Id::PredictFocus as u16 => Action::FocusSetting(FocusChange::Predictive(
+                self.send(Id::PredictFocus, BM_GETCHECK, 0, 0) != 0,
+            )),
+            id if id == Id::LearnFocus as u16 => Action::FocusSetting(FocusChange::Learning(
+                self.send(Id::LearnFocus, BM_GETCHECK, 0, 0) != 0,
+            )),
+            id if id == Id::ClearLearned as u16 => {
+                Action::Calibration(CalibrationAction::ClearLearned)
             }
-            id if id == Id::PredictFocus as u16 => {
-                Action::PredictFocus(self.send(Id::PredictFocus, BM_GETCHECK, 0, 0) != 0)
+            id if id == Id::CompareDesk as u16 => {
+                Action::Calibration(CalibrationAction::CompareDesk)
             }
-            id if id == Id::CompareDesk as u16 => Action::CompareDesk,
-            id if id == Id::ResetFit as u16 => Action::Distance(None),
+            id if id == Id::ResetFit as u16 => {
+                Action::Calibration(CalibrationAction::Distance(None))
+            }
             id if id == Id::Fit as u16 || id == Id::Recall as u16 => {
                 let Some(cm) = read_text(self.child(Id::Distance))
                     .trim()
@@ -1361,14 +1427,16 @@ impl Window {
                     return None;
                 };
                 if id == Id::Recall as u16 {
-                    Action::Recall(cm)
+                    Action::Calibration(CalibrationAction::Recall(cm))
                 } else {
-                    Action::Distance(Some(cm))
+                    Action::Calibration(CalibrationAction::Distance(Some(cm)))
                 }
             }
-            id if id == Id::SaveCalibration as u16 => Action::SaveCalibration,
-            id if id == Id::Desk as u16 => Action::Desk(false),
-            id if id == Id::DeskReset as u16 => Action::Desk(true),
+            id if id == Id::SaveCalibration as u16 => {
+                Action::Calibration(CalibrationAction::SaveCalibration)
+            }
+            id if id == Id::Desk as u16 => Action::Calibration(CalibrationAction::Desk(false)),
+            id if id == Id::DeskReset as u16 => Action::Calibration(CalibrationAction::Desk(true)),
             id if id == Id::ApplyPressure as u16 => Action::InkPressure(self.pressure_value()),
             id if id == Id::Apply as u16 => {
                 let Ok(value) = read_text(self.child(Id::Value)).trim().parse::<i32>() else {
@@ -1629,8 +1697,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 mod tests {
     use super::*;
 
-    #[test]
-    fn enhancement_switch_keeps_choices_and_collapses_children() -> Result<()> {
+    // 使用隐藏的原生窗口，验证 Win32 控件的实际读写。
+    fn test_window(page: Page) -> Result<Window> {
         let instance = unsafe { GetModuleHandleW(None)? }.into();
         let hwnd = unsafe {
             CreateWindowExW(
@@ -1648,7 +1716,62 @@ mod tests {
                 None,
             )?
         };
-        let mut window = Window::new(hwnd, hwnd, Page::Capture, instance)?;
+        Window::new(hwnd, hwnd, page, instance)
+    }
+
+    #[test]
+    fn learning_shows_device_progress_and_separates_the_two_clear_actions() -> Result<()> {
+        let window = test_window(Page::Camera)?;
+        let mut settings = crate::storage::SoftwareFocusSettings::default();
+        let click = |id: Id| window.command(id as u16, BN_CLICKED as u16);
+        let can_clear = || unsafe { GetWindowLongW(window.child(Id::ClearLearned), GWL_STYLE) } as u32 & WS_DISABLED.0 == 0;
+        window.update_learning(&settings, FocusDisplay::default());
+        assert!(!can_clear());
+        assert!(matches!(
+            click(Id::LearnFocus),
+            Some(Action::FocusSetting(FocusChange::Learning(false)))
+        ));
+
+        settings.apply(&FocusChange::Enabled(true));
+        settings.apply(&FocusChange::Learning(true));
+        let mut display = FocusDisplay {
+            progress: Some((1, 2)),
+            calibration_available: true,
+            ..Default::default()
+        };
+        window.update_learning(&settings, display);
+        assert!(can_clear());
+        assert!(read_text(window.child(Id::LearnStatus)).contains("1 / 2"));
+        assert!(matches!(
+            click(Id::LearnFocus),
+            Some(Action::FocusSetting(FocusChange::Learning(true)))
+        ));
+        assert!(matches!(
+            click(Id::PredictFocus),
+            Some(Action::FocusSetting(FocusChange::Predictive(false)))
+        ));
+        assert!(matches!(
+            click(Id::ClearLearned),
+            Some(Action::Calibration(CalibrationAction::ClearLearned))
+        ));
+        assert!(matches!(
+            click(Id::ResetFit),
+            Some(Action::Calibration(CalibrationAction::Distance(None)))
+        ));
+
+        display.calibration_available = false;
+        window.update_learning(&settings, display);
+        assert!(!can_clear());
+        display.calibration_available = true;
+        display.progress = Some((0, 0));
+        window.update_learning(&settings, display);
+        assert!(!can_clear());
+        unsafe { DestroyWindow(window.hwnd) }
+    }
+
+    #[test]
+    fn enhancement_switch_keeps_choices_and_collapses_children() -> Result<()> {
+        let mut window = test_window(Page::Capture)?;
         window.layout();
         for enabled in [false, true, false] {
             let mut options = crate::enhance::Options {
@@ -1667,30 +1790,12 @@ mod tests {
                 );
             }
         }
-        unsafe { DestroyWindow(hwnd) }
+        unsafe { DestroyWindow(window.hwnd) }
     }
 
     #[test]
     fn prediction_controls_preserve_drafts_and_apply_all_four_weights() -> Result<()> {
-        // 使用隐藏的原生窗口，验证 Win32 单选按钮和滑块的实际读写。
-        let instance = unsafe { GetModuleHandleW(None)? }.into();
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("STATIC"),
-                w!(""),
-                WS_POPUP,
-                0,
-                0,
-                680,
-                540,
-                None,
-                None,
-                Some(instance),
-                None,
-            )?
-        };
-        let mut window = Window::new(hwnd, hwnd, Page::Prediction, instance)?;
+        let mut window = test_window(Page::Prediction)?;
         let original = PredictionSettings {
             mode: PredictionMode::Fixed,
             ..Default::default()
@@ -1727,6 +1832,6 @@ mod tests {
         );
         assert!(click(&window, Id::ResetPrediction).is_none());
         assert_eq!(window.prediction_value(), PredictionSettings::default());
-        unsafe { DestroyWindow(hwnd) }
+        unsafe { DestroyWindow(window.hwnd) }
     }
 }

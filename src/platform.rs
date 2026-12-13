@@ -20,7 +20,7 @@ use crate::software_focus::{
 };
 use crate::state::{Effect, Event};
 use crate::still::{self, Calibration, Correction};
-use crate::storage::{Pixels, SoftwareFocusSettings};
+use crate::storage::{FocusChange, Pixels, SoftwareFocusSettings};
 use crate::view::{LiveFrame, OpenCamera, Shared, View, WM_APP_DEVICE, WM_APP_FRAME, WM_APP_HIDE};
 use crate::view::{SignalSource, WM_APP_FOCUS, WM_APP_KEYS};
 use std::collections::HashMap;
@@ -192,7 +192,7 @@ impl LivePlatform {
                     keys,
                     source_ids: HashMap::new(),
                     selection: CameraSelection::new(settings.device_link.clone()),
-                    video_settings: settings.clone(),
+                    settings,
                     picture_mode: None,
                     stalled: Default::default(),
                     desk_map: None,
@@ -204,7 +204,6 @@ impl LivePlatform {
                     denoise: Default::default(),
                     enhancer: Default::default(),
                     shutter: None,
-                    software_focus: settings.software_focus,
                     focus_managed: false,
                     focus_search: None,
                     fit: None,
@@ -423,7 +422,7 @@ struct Capture {
     keys: Option<Arc<KeyReceiver>>,
     source_ids: HashMap<String, usize>,
     selection: CameraSelection,
-    video_settings: crate::storage::Settings,
+    settings: crate::storage::Settings,
     picture_mode: Option<PictureMode>,
     stalled: (String, Vec<crate::camera::Format>),
     desk_map: Option<desk::DeskMap>,
@@ -435,7 +434,6 @@ struct Capture {
     lens: Lens,
     denoise: crate::denoise::Temporal,
     enhancer: crate::enhance::Processor,
-    software_focus: SoftwareFocusSettings,
     focus_managed: bool,
     focus_search: Option<Search>,
     fit: Option<CalibrationRun>,
@@ -567,7 +565,7 @@ impl Capture {
                 Some(Cmd::EndSession) => {
                     self.stop_measuring();
                     self.shared.scanning.store(false, Ordering::Release);
-                    self.cancel_focus_probe();
+                    self.pause_focus();
                     self.window_session = None;
                     preview = PreviewDemand::default();
                     self.selection.end_session();
@@ -602,7 +600,7 @@ impl Capture {
                     }
                 }
                 Some(Cmd::Control(_, DeviceCommand::Desk(key, corners))) => {
-                    still::save(&mut self.video_settings.desk_calibration, &key, corners);
+                    still::save(&mut self.settings.desk_calibration, &key, corners);
                     if let Some(cam) = self.cam.as_ref()
                         && self
                             .shared
@@ -610,7 +608,7 @@ impl Capture {
                             .lock()
                             .unwrap()
                             .as_ref()
-                            .is_some_and(|c| c.desk_key.as_ref() == Some(&key))
+                            .is_some_and(|c| c.desk_key() == Some(key.as_str()))
                     {
                         self.desk_map = corners
                             .and_then(|q| desk::DeskMap::build(cam.width, cam.height, q.preview));
@@ -775,7 +773,7 @@ impl Capture {
         if !crate::camera::same_link(&dev.link, &self.stalled.0) {
             self.stalled = (dev.link.clone(), Vec::new());
         }
-        let pref = self.video_settings.video_for(&dev.link);
+        let pref = self.settings.video_for(&dev.link);
         let saved_focus = self.saved_focus(&dev.link);
         let opened = if is_dynamic(self.picture_mode) {
             Camera::open_dynamic(&dev, saved_focus, &self.stalled.1)
@@ -847,24 +845,18 @@ impl Capture {
         // 部分驱动在开始出流时会重置模式。首帧后确认一次，再开始看画面。
         self.lens.moved(Instant::now(), saved_focus.is_none());
         self.focus_restore = saved_focus;
-        let desk_key = cam
-            .presenter
-            .filter(|p| p.trapezoid)
-            .map(|_| desk::key(&dev.link, cam.width, cam.height));
-        let saved = desk_key
-            .as_ref()
-            .and_then(|k| self.video_settings.desk_calibration.get(k));
+        let profile_key = desk::key(&dev.link, cam.width, cam.height);
+        let can_correct = cam.presenter.is_some_and(|p| p.trapezoid);
+        let desk_key = can_correct.then_some(profile_key.as_str());
+        let saved = desk_key.and_then(|k| self.settings.desk_calibration.get(k));
         self.desk_map = saved.and_then(|q| desk::DeskMap::build(cam.width, cam.height, *q));
         let desk_status = if desk_key.is_none() {
             ""
         } else if self.desk_map.is_some() {
-            match cam.still_size().map(|size| {
-                still::correction(
-                    &self.video_settings.desk_calibration,
-                    desk_key.as_deref(),
-                    size,
-                )
-            }) {
+            match cam
+                .still_size()
+                .map(|size| still::correction(&self.settings.desk_calibration, desk_key, size))
+            {
                 Some(Correction::PreviewOnly) => {
                     "已校正预览。请重新用 A4 纸校正，启用独立高清拍照。"
                 }
@@ -878,7 +870,8 @@ impl Capture {
         };
         *self.shared.link.lock().unwrap() = Some(OpenCamera {
             path: dev.link.clone(),
-            desk_key,
+            profile_key,
+            can_correct,
             desk_status,
             measuring: false,
             still_size: cam.still_size(),
@@ -894,6 +887,9 @@ impl Capture {
         }
         self.epoch = epoch;
         self.cam = Some(cam);
+        if saved_focus.is_none() {
+            self.wait_for_initial_focus(focus);
+        }
         if let Some(mode) = self.picture_mode {
             self.apply_picture_mode(mode);
         }
@@ -917,7 +913,7 @@ impl Capture {
             c.measuring = false;
             c.desk_status = match result {
                 Ok(corners) => {
-                    if let Some(key) = c.desk_key.clone() {
+                    if let Some(key) = c.desk_key().map(str::to_owned) {
                         *self.shared.desk_sample.lock().unwrap() = Some(crate::view::DeskSample {
                             device: c.light.clone(),
                             key,
@@ -1093,9 +1089,18 @@ impl Capture {
         self.shared.frame.lock().unwrap().take();
     }
 
+    fn pause_focus(&mut self) {
+        // 隐藏或最小化时丢弃旧帧证据。恢复后仍可等待初次合焦，但不接管用户手选的自动模式。
+        let bootstrap = self.watch.as_ref().is_some_and(|w| !w.blocking());
+        self.cancel_focus_probe();
+        if bootstrap {
+            self.watch = Some(AutoWatch::initial(Instant::now()));
+        }
+    }
+
     fn pause_preview(&mut self) -> bool {
         self.stop_measuring();
-        self.cancel_focus_probe();
+        self.pause_focus();
         // 只恢复软件管理的焦点，不覆盖用户手动选择或已经交给硬件的自动模式。
         if self.focus_managed && self.focus_restore.is_none() {
             self.focus_restore = self
@@ -1146,6 +1151,7 @@ impl Capture {
         if self.measuring.is_none()
             && self.exposure.is_none()
             && self.fit.is_none()
+            && self.shutter.is_none()
             && let Some((settings, key)) = self.deferred_focus.take()
         {
             self.configure_software_focus(settings, key.as_deref());
@@ -1202,7 +1208,8 @@ impl Capture {
             }
         });
         let idle = self.fit.is_none() && self.exposure.is_none() && self.measuring.is_none();
-        let auto = if idle && ready {
+        let active_watch = self.watch.as_ref().is_some_and(AutoWatch::blocking);
+        let auto = if idle && ready && (active_watch || (!scanning && self.shutter.is_none())) {
             self.watch
                 .as_mut()
                 .and_then(|a| a.check(&frame.data, frame.width, frame.height, now))
@@ -1216,6 +1223,35 @@ impl Capture {
         } else {
             None
         };
+        if let Some(search) = &mut self.focus_search {
+            if scanning || !idle {
+                search.discard_learning();
+            } else if self.shutter.is_none()
+                && let Some((epoch, curve)) = search.take_learned()
+                && cam.read_focus().is_ok_and(|s| {
+                    s.matches_manual(curve.value) && s.range.is_some_and(|r| r.step == curve.step)
+                })
+                && let Some(c) = self.shared.link.lock().unwrap().as_ref()
+            {
+                if self.shared.logging_enabled() {
+                    crate::diagnostic!(
+                        "camera focus_observation={} step={} spread={:?}",
+                        curve.value,
+                        curve.step,
+                        curve.spread
+                    );
+                }
+                *self.shared.focus_point.lock().unwrap() = Some(crate::view::PointResult {
+                    device: c.light.clone(),
+                    change: FocusChange::Observed {
+                        key: c.profile_key.clone(),
+                        epoch,
+                        curve,
+                    },
+                });
+                self.view.post(WM_APP_DEVICE);
+            }
+        }
         // 对焦和 A4 标定永远观察原始图像。自动扫描另行按纸张裁剪，避免二次插值或误识别填充边缘。
         if scanning
             || self
@@ -1227,7 +1263,7 @@ impl Capture {
         }
         let (replace, finish) = self.shutter.as_mut().map_or((false, false), |s| {
             let stable = ready
-                && self.watch.is_none()
+                && !active_watch
                 && focus.is_none()
                 && self.focus_restore.is_none()
                 && self
@@ -1386,8 +1422,8 @@ impl Capture {
             .lock()
             .unwrap()
             .as_ref()
-            .and_then(|c| c.desk_key.clone());
-        let mode = still::correction(&self.video_settings.desk_calibration, key.as_deref(), size);
+            .and_then(|c| c.desk_key().map(str::to_owned));
+        let mode = still::correction(&self.settings.desk_calibration, key.as_deref(), size);
         if mode == Correction::PreviewOnly {
             crate::diagnostic!("未标定当前高清尺寸，沿用已校正预览");
         } else if let Err(e) = cam.trigger() {
@@ -1406,6 +1442,18 @@ impl Capture {
     }
 
     fn control(&mut self, command: DeviceCommand, streaming: &mut bool, awaiting_first: &mut bool) {
+        if matches!(
+            command,
+            DeviceCommand::Light
+                | DeviceCommand::Brightness(_)
+                | DeviceCommand::AutoBrightness
+                | DeviceCommand::TextMode
+                | DeviceCommand::ImageMode
+                | DeviceCommand::DynamicMode
+        ) && let Some(search) = &mut self.focus_search
+        {
+            search.discard_learning();
+        }
         match command {
             DeviceCommand::Boundary(done) => {
                 self.shared.frame.lock().unwrap().take();
@@ -1422,8 +1470,8 @@ impl Capture {
                     .map(|device| device.link.clone());
                 let Some(link) = link else { return };
                 if crate::camera::presenter(&link).is_some() {
-                    self.video_settings.migrate_video();
-                    self.video_settings.device_link = Some(link.clone());
+                    self.settings.migrate_video();
+                    self.settings.device_link = Some(link.clone());
                 }
                 self.selection.select(link);
                 self.picture_mode = None;
@@ -1460,7 +1508,7 @@ impl Capture {
                 if *streaming
                     && self.focus_free()
                     && self.shutter.is_none()
-                    && self.software_focus.enabled
+                    && self.settings.software_focus.enabled
                     && !self.shared.scanning.load(Ordering::Acquire)
                     && let Some(run) = run
                 {
@@ -1509,7 +1557,6 @@ impl Capture {
                 if *streaming
                     && self.focus_free()
                     && self.shutter.is_none()
-                    && self.exposure.is_none()
                     && self.cam.as_ref().is_some_and(|c| {
                         Arc::ptr_eq(c.light_state(), &device)
                             && c.presenter.is_some_and(|p| p.trapezoid)
@@ -1523,7 +1570,7 @@ impl Capture {
                 }
             }
             DeviceCommand::Video(path, pref) => {
-                self.video_settings.set_video(&path, pref);
+                self.settings.set_video(&path, pref);
                 if self
                     .shared
                     .link
@@ -1560,7 +1607,7 @@ impl Capture {
         self.measuring.is_none()
             && self.exposure.is_none()
             && self.fit.is_none()
-            && self.watch.is_none()
+            && !self.watch.as_ref().is_some_and(AutoWatch::blocking)
             && self.focus_restore.is_none()
             && self.focus_search.as_ref().is_none_or(|s| !s.busy())
     }
@@ -1574,19 +1621,17 @@ impl Capture {
         let Some(fit) = self.fit.take() else { return };
         let (state, failed) = self.write_focus(FocusCommand::Manual(fit.origin()));
         self.report_software_focus(state, failed);
-        if !failed && fit.result.is_some() {
+        if !failed && (fit.result.is_some() || self.focus_managed) {
             self.start_focus_check(Some(fit.origin()), state);
             self.update_prior();
         }
         if !failed
             && let Some(point) = fit.result
-            && let Some(cam) = &self.cam
             && let Some(c) = self.shared.link.lock().unwrap().as_ref()
         {
             *self.shared.focus_point.lock().unwrap() = Some(crate::view::PointResult {
                 device: c.light.clone(),
-                key: desk::key(&c.path, cam.width, cam.height),
-                point,
+                change: FocusChange::Distance(c.profile_key.clone(), Some(point)),
             });
         }
         self.desk_status(if !failed && fit.result.is_some() {
@@ -1657,8 +1702,8 @@ impl Capture {
     }
 
     fn saved_focus(&self, path: &str) -> Option<i32> {
-        if self.software_focus.enabled {
-            self.software_focus.saved_position(path)
+        if self.settings.software_focus.enabled {
+            self.settings.software_focus.saved_position(path)
         } else {
             None
         }
@@ -1681,49 +1726,69 @@ impl Capture {
 
     fn update_prior(&mut self) {
         if let Some(s) = &mut self.focus_search
-            && let Some(cam) = &self.cam
             && let Some(c) = self.shared.link.lock().unwrap().as_ref()
         {
-            let key = desk::key(&c.path, cam.width, cam.height);
-            s.prior = self
-                .software_focus
-                .points
-                .get(&key)
-                .filter(|_| self.software_focus.predictive)
-                .and_then(|v| v.iter().min_by_key(|p| p.value.abs_diff(s.origin)))
-                .copied();
+            s.configure(&self.settings.software_focus, &c.profile_key);
         }
     }
+
+    fn wait_for_initial_focus(&mut self, focus: Option<FocusState>) {
+        if self.settings.software_focus.learning_enabled()
+            && focus.is_some_and(|s| {
+                s.mode == Some(crate::device_control::FocusMode::Auto)
+                    && s.range
+                        .is_some_and(|r| r.manual && r.auto && r.step > 0 && r.min < r.max)
+            })
+        {
+            self.watch = Some(AutoWatch::initial(Instant::now()));
+        }
+    }
+
     fn configure_software_focus(
         &mut self,
         settings: SoftwareFocusSettings,
         recalibrated: Option<&str>,
     ) {
-        let active = self.shared.link.lock().unwrap().clone();
-        if self.measuring.is_some() || self.exposure.is_some() || self.fit.is_some() {
-            self.deferred_focus = Some((settings, recalibrated.map(str::to_owned)));
+        // 合并等待期间的设置时保留显式桌面标定，避免稍后的开关变更吞掉恢复指令。
+        let refresh_key = recalibrated
+            .map(str::to_owned)
+            .or_else(|| self.deferred_focus.take().and_then(|(_, key)| key));
+        if self.measuring.is_some()
+            || self.exposure.is_some()
+            || self.fit.is_some()
+            || self.shutter.is_some()
+        {
+            self.deferred_focus = Some((settings, refresh_key));
             return;
         }
+        self.deferred_focus = None;
+        let active = self.shared.link.lock().unwrap().clone();
+        let learned_before = self.settings.software_focus.learning_enabled();
+        let disabled = self.settings.software_focus.enabled && !settings.enabled;
         let before = active
             .as_ref()
             .and_then(|active| self.saved_focus(&active.path));
-        self.software_focus = settings;
+        self.settings.software_focus = settings;
         self.update_prior();
         let after = active
             .as_ref()
             .and_then(|active| self.saved_focus(&active.path));
-        let refresh = recalibrated.is_some_and(|key| {
+        let refresh = refresh_key.as_deref().is_some_and(|key| {
             active
                 .as_ref()
                 .is_some_and(|camera| crate::layout::device_instance(&camera.path) == key)
         });
-        if before == after && !refresh {
+        let bootstrap_changed =
+            after.is_none() && learned_before != self.settings.software_focus.learning_enabled();
+        if before == after && !refresh && !bootstrap_changed && !disabled {
             return;
         }
         self.cancel_focus_probe();
         self.focus_restore = None;
         if let Some(value) = after {
             self.restore_software_focus(value);
+        } else if self.settings.software_focus.learning_enabled() {
+            self.wait_for_initial_focus(active.and_then(|c| c.focus));
         } else if self.focus_managed {
             self.focus_managed = false;
             let (focus, failed) = self.write_focus(FocusCommand::Auto);
@@ -1805,29 +1870,35 @@ impl Capture {
         }
         match decision {
             Decision::Auto => {
-                let search = self.focus_search.take().unwrap();
-                // 场景稳定后才触发，驱动不支持自动时保留当前位置。
-                let supported = self
-                    .cam
-                    .as_ref()
-                    .and_then(|cam| cam.read_focus().ok())
-                    .and_then(|state| state.range)
-                    .is_some_and(|range| range.auto);
-                if !supported {
-                    crate::diagnostic!("严重失焦，无法确认自动对焦支持，保留当前焦点");
+                let Some(mut search) = self.focus_search.take() else {
                     return;
-                }
-                let (mut state, failed) = self.write_focus(FocusCommand::Auto);
-                if failed {
-                    state = self
-                        .write_focus(FocusCommand::Manual(search.origin))
-                        .0
-                        .or(state);
+                };
+                let current = self.cam.as_ref().and_then(|cam| cam.read_focus().ok());
+                let supported = current.and_then(|s| s.range).is_some_and(|r| r.auto);
+                let (state, failed) = if supported {
+                    self.write_focus(FocusCommand::Auto)
                 } else {
+                    crate::diagnostic!("严重失焦，无法确认自动对焦支持，保留当前焦点");
+                    (current, true)
+                };
+                if !failed {
                     self.focus_managed = false;
                     self.watch = Some(AutoWatch::new(Instant::now()));
+                    self.report_software_focus(state, false);
+                    return;
                 }
-                self.report_software_focus(state, failed);
+                // 仅当驱动确认还在原位时恢复软件跟踪，避免一次接管失败后整节课无法再对焦。
+                let restored = if supported {
+                    self.write_focus(FocusCommand::Manual(search.origin)).0
+                } else {
+                    current
+                };
+                self.focus_managed = restored.is_some_and(|s| s.matches_manual(search.origin));
+                if self.focus_managed {
+                    search.auto_unavailable(Instant::now());
+                    self.focus_search = Some(search);
+                }
+                self.report_software_focus(restored.or(state), !self.focus_managed);
             }
             Decision::Probe(value) => {
                 if self.write_focus(FocusCommand::Manual(value)).1 {
