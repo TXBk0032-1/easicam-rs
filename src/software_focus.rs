@@ -867,6 +867,78 @@ mod tests {
     }
 
     #[test]
+    fn learning_ignores_old_frames_after_each_move_at_common_frame_rates() {
+        use crate::storage::FocusChange::*;
+        let frames: Vec<_> = (0..=4).map(|n| blurred_chart(f64::from(n))).collect();
+        let key = "cam@1920x1080";
+        for fps in [15, 30, 60] {
+            for origin in [35, 65] {
+                let mut settings = SoftwareFocusSettings::default();
+                for change in [Enabled(true), Learning(true), Predictive(true)] {
+                    settings.apply(&change);
+                }
+                for trial in 0..3 {
+                    let start = Instant::now();
+                    let mut search = Search::new(origin, 0, 100, 5, start).unwrap();
+                    search.configure(&settings, key);
+                    let (mut prev, mut current, mut moved) = (origin, origin, start);
+                    let mut probes = 0;
+                    let mut finished = false;
+                    let mut observation = None;
+                    for frame in 1..=fps * 7 {
+                        let time =
+                            start + Duration::from_secs_f64(f64::from(frame) / f64::from(fps));
+                        // 驱动已经回读新位置，但前 300 毫秒出队的仍然是移动前的帧。
+                        let exposure = if time - moved < Duration::from_millis(300) {
+                            prev
+                        } else {
+                            current
+                        };
+                        let data = &frames[(exposure.abs_diff(50) / 5) as usize];
+                        if let Some(decision) = search.observe(data, 1920, 1080, time) {
+                            assert!(!finished);
+                            prev = current;
+                            moved = time;
+                            current = match decision {
+                                Decision::Probe(value) => {
+                                    probes += 1;
+                                    value
+                                }
+                                Decision::Finish(value) => {
+                                    finished = true;
+                                    search = search.monitor(value, time);
+                                    value
+                                }
+                                Decision::Auto => panic!("轻度失焦不应切到硬件自动"),
+                            };
+                        }
+                        if let Some(result) = search.take_learned() {
+                            assert!(finished);
+                            assert!(time - moved >= SETTLE + INTERVAL);
+                            observation = Some(result);
+                            break;
+                        }
+                    }
+                    assert!(finished);
+                    assert_eq!(current, 50);
+                    if trial < 2 {
+                        let (epoch, curve) = observation.expect("完整搜索应产生样本");
+                        assert_eq!(curve.value, 50);
+                        assert!(settings.apply(&Observed {
+                            key: key.into(),
+                            epoch,
+                            curve
+                        }));
+                    } else {
+                        assert_eq!(probes, 3);
+                        assert!(observation.is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn changed_scene_late_frame_and_reset_cancel_pending_confirmation() {
         use crate::storage::FocusChange::*;
         let mut settings = SoftwareFocusSettings::default();
