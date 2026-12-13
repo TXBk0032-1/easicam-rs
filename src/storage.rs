@@ -3,8 +3,8 @@
 //! The store is path based and contains no UI or worker threads. Callers can
 //! move its synchronous file operations to their own background executor.
 
-use chrono::{DateTime, Local, NaiveDate};
 use image::{DynamicImage, GrayImage, ImageFormat, RgbImage, RgbaImage};
+use jiff::{Timestamp, ZonedDateTime, civil::Date, tz::TimeZone};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -154,7 +154,7 @@ pub struct SavedPhoto {
     pub width: u32,
     pub height: u32,
     #[serde(with = "local_datetime")]
-    pub created: DateTime<Local>,
+    pub created: ZonedDateTime,
     /// A video's length in milliseconds, for the sidebar; none for a picture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
@@ -202,7 +202,7 @@ struct ManagedPhoto {
     photo_root: PathBuf,
     relative_path: PathBuf,
     #[serde(with = "local_datetime")]
-    created: DateTime<Local>,
+    created: ZonedDateTime,
     width: u32,
     height: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -216,11 +216,11 @@ struct ManagedPhoto {
 }
 
 impl ManagedPhoto {
-    fn retention_start(&self) -> NaiveDate {
+    fn retention_start(&self) -> Date {
         self.retention_start
             .as_deref()
             .and_then(parse_day)
-            .unwrap_or_else(|| self.created.date_naive())
+            .unwrap_or_else(|| self.created.date())
     }
 }
 
@@ -283,7 +283,7 @@ struct StoreState {
 #[derive(Serialize, Deserialize)]
 pub struct Recovery<T> {
     #[serde(with = "local_datetime")]
-    pub activity: DateTime<Local>,
+    pub activity: ZonedDateTime,
     pub payload: T,
 }
 
@@ -641,12 +641,12 @@ impl Store {
                         path,
                         width: entry.width,
                         height: entry.height,
-                        created: entry.created,
+                        created: entry.created.clone(),
                         duration_ms: entry.duration_ms,
                     })
             })
             .collect();
-        photos.sort_by_key(|p| p.created);
+        photos.sort_by_key(|p| p.created.timestamp());
         photos
     }
 
@@ -726,7 +726,7 @@ impl Store {
     pub fn save_recovery<T: Serialize>(&self, payload: &T) -> io::Result<()> {
         let _writer = self.writers.recovery.lock().map_err(lock_error)?;
         let record = Recovery {
-            activity: Local::now(),
+            activity: ZonedDateTime::now(),
             payload,
         };
         // 超出读取上限时保留上一次可恢复的快照。
@@ -757,7 +757,7 @@ impl Store {
         else {
             return Ok(None);
         };
-        if record.activity.date_naive() != Local::now().date_naive() {
+        if record.activity.date() != ZonedDateTime::now().date() {
             let _ = fs::remove_file(self.root.join("recovery.json"));
             return Ok(None);
         }
@@ -790,8 +790,8 @@ impl Store {
             )
         };
         let retention_days = settings.retention_days;
-        let today = Local::now().date_naive();
-        let today_key = today.format("%Y-%m-%d").to_string();
+        let today = ZonedDateTime::now().date();
+        let today_key = today.to_string();
         let rebuilt = rebuild_pending(&mut registry);
         if !observe_cleanup_date(&mut registry, today) {
             return self.publish_registry(registry, false);
@@ -836,12 +836,10 @@ impl Store {
     fn new_photo_path(
         &self,
         extension: &str,
-    ) -> io::Result<(u64, PathBuf, PathBuf, DateTime<Local>)> {
+    ) -> io::Result<(u64, PathBuf, PathBuf, ZonedDateTime)> {
         let settings = self.settings();
-        let created = Local::now();
-        let dir = settings
-            .photo_dir
-            .join(created.format("%Y-%m-%d").to_string());
+        let created = ZonedDateTime::now();
+        let dir = settings.photo_dir.join(created.date().to_string());
         fs::create_dir_all(&dir)?;
         for _ in 0..16 {
             let id = unique_id();
@@ -873,7 +871,7 @@ impl Store {
             id: photo.id,
             photo_root: photo_root.to_owned(),
             relative_path,
-            created: photo.created,
+            created: photo.created.clone(),
             width: photo.width,
             height: photo.height,
             duration_ms: photo.duration_ms,
@@ -1747,10 +1745,7 @@ fn scan_photos(photo_root: &Path) -> io::Result<Vec<ManagedPhoto>> {
             continue;
         }
         let day_name = day.file_name();
-        let Some(date) = day_name
-            .to_str()
-            .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
-        else {
+        let Some(date) = day_name.to_str().and_then(parse_day) else {
             continue;
         };
         for file in fs::read_dir(day.path())? {
@@ -1791,12 +1786,14 @@ fn scan_photos(photo_root: &Path) -> io::Result<Vec<ManagedPhoto>> {
                 .metadata()
                 .and_then(|m| m.modified())
                 .ok()
-                .map(DateTime::<Local>::from)
-                .filter(|t| t.date_naive() == date)
+                .and_then(|t| Timestamp::try_from(t).ok())
+                .map(|t| t.to_zoned_datetime(TimeZone::system()))
+                .filter(|t| t.date() == date)
                 .or_else(|| {
-                    date.and_hms_opt(12, 0, 0)?
-                        .and_local_timezone(Local)
-                        .earliest()
+                    date.at(12, 0, 0, 0)
+                        .to_zoned_datetime(TimeZone::system())
+                        .ok()
+                        .filter(|t| t.date() == date)
                 })
             else {
                 continue;
@@ -1816,7 +1813,7 @@ fn scan_photos(photo_root: &Path) -> io::Result<Vec<ManagedPhoto>> {
         }
     }
     // 时间戳相同时用编号稳定排序，避免依赖文件系统的遍历顺序。
-    photos.sort_by_key(|p| (p.created, p.id));
+    photos.sort_by_key(|p| (p.created.timestamp(), p.id));
     Ok(photos)
 }
 
@@ -1932,7 +1929,7 @@ fn photo_temp(name: &str) -> bool {
 }
 
 /// 日期回拨时暂停清理，保留原来的起算日和最近观测日期。
-fn observe_cleanup_date(registry: &mut Registry, today: NaiveDate) -> bool {
+fn observe_cleanup_date(registry: &mut Registry, today: Date) -> bool {
     let previous_day = registry
         .last_observed_day
         .as_deref()
@@ -1958,21 +1955,18 @@ fn observe_cleanup_date(registry: &mut Registry, today: NaiveDate) -> bool {
     true
 }
 
-fn parse_day(day: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()
+fn parse_day(day: &str) -> Option<Date> {
+    Date::strptime("%Y-%m-%d", day).ok()
 }
 
-fn cleanup_expired(
-    registry: &mut Registry,
-    retention: Option<u32>,
-    today: NaiveDate,
-) -> io::Result<()> {
+fn cleanup_expired(registry: &mut Registry, retention: Option<u32>, today: Date) -> io::Result<()> {
     let Some(days) = retention else {
         return Ok(());
     };
     // 手动设置的保留期可能超出日历的表示范围。
-    let Some(cutoff) =
-        chrono::TimeDelta::try_days(days as i64).and_then(|keep| today.checked_sub_signed(keep))
+    let Ok(cutoff) = jiff::Span::new()
+        .try_days(days)
+        .and_then(|keep| today.checked_sub(keep))
     else {
         return Ok(());
     };
@@ -2021,24 +2015,26 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
+// 登记表和恢复记录沿用带偏移的 RFC 3339，避免写入旧版无法识别的时区名称。
 mod local_datetime {
-    use chrono::{DateTime, Local};
+    use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
     use serde::{Deserialize, Deserializer, Serializer};
 
-    pub fn serialize<S>(value: &DateTime<Local>, serializer: S) -> Result<S::Ok, S::Error>
+    pub fn serialize<S>(value: &ZonedDateTime, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        serializer.serialize_str(&value.to_rfc3339())
+        serializer.collect_str(&value.strftime("%Y-%m-%dT%H:%M:%S%.f%:z"))
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<DateTime<Local>, D::Error>
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<ZonedDateTime, D::Error>
     where
         D: Deserializer<'de>,
     {
         let value = String::deserialize(deserializer)?;
-        DateTime::parse_from_rfc3339(&value)
-            .map(|value| value.with_timezone(&Local))
+        value
+            .parse::<Timestamp>()
+            .map(|t| t.to_zoned_datetime(TimeZone::system()))
             .map_err(serde::de::Error::custom)
     }
 }
@@ -2071,9 +2067,7 @@ fn validated_managed_path(root: &Path, relative: &Path) -> io::Result<Managed> {
     let Some(std::path::Component::Normal(file)) = parts.next() else {
         return Ok(Managed::Gone);
     };
-    if parts.next().is_some()
-        || NaiveDate::parse_from_str(&day.to_string_lossy(), "%Y-%m-%d").is_err()
-    {
+    if parts.next().is_some() || parse_day(&day.to_string_lossy()).is_none() {
         return Ok(Managed::Gone);
     }
     let path = root.join(day).join(file);
@@ -2672,12 +2666,57 @@ mod tests {
     }
 
     #[test]
+    fn legacy_timestamps_keep_the_instant_and_use_the_system_day() {
+        for text in [
+            "2024-02-29T23:59:59.123456789-05:00",
+            "2025-01-01T00:01:02+08:00",
+            "2026-10-25T01:30:00.120Z",
+        ] {
+            let legacy = serde_json::json!({"activity":text,"payload":1});
+            let record: Recovery<u8> = serde_json::from_value(legacy).unwrap();
+            let instant = text.parse::<Timestamp>().unwrap();
+            assert_eq!(record.activity.timestamp(), instant);
+            assert_eq!(
+                record.activity.date(),
+                instant.to_zoned_datetime(TimeZone::system()).date()
+            );
+            let saved = serde_json::to_value(&record).unwrap();
+            let wire = saved["activity"].as_str().unwrap();
+            assert!(!wire.contains('['));
+            assert_eq!(wire.parse::<Timestamp>().unwrap(), instant);
+        }
+    }
+
+    #[test]
+    fn recovery_expires_on_the_next_local_day() {
+        let (store, root) = temp_store();
+        store.save_recovery(&1u8).unwrap();
+        let path = store.root.join("recovery.json");
+        let yesterday = ZonedDateTime::now().date().yesterday().unwrap();
+        let activity = yesterday
+            .at(12, 0, 0, 0)
+            .to_zoned_datetime(TimeZone::system())
+            .unwrap();
+        write_json_atomic(
+            &path,
+            &Recovery {
+                activity,
+                payload: 1u8,
+            },
+        )
+        .unwrap();
+        assert!(store.load_recovery::<u8>().unwrap().is_none());
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn clean_marker_prevents_stale_recovery_after_reopening() {
         let (store, root) = temp_store();
         store.save_recovery(&vec![1u8]).unwrap();
         let record = store.load_recovery_record::<Vec<u8>>().unwrap().unwrap();
         assert_eq!(record.payload, vec![1]);
-        assert_eq!(record.activity.date_naive(), Local::now().date_naive());
+        assert_eq!(record.activity.date(), ZonedDateTime::now().date());
         // Model a recovery file that could not be removed during clean exit.
         store.write_marker(false).unwrap();
         // 干净启动之后还没来得及保存新快照，又遇到断电。
@@ -2790,7 +2829,7 @@ mod tests {
         let settings = store.settings();
         let day = settings
             .photo_dir
-            .join(Local::now().format("%Y-%m-%d").to_string());
+            .join(ZonedDateTime::now().date().to_string());
         fs::create_dir_all(&day).unwrap();
         let stale = [
             config.join(".recovery.json.123.tmp"),
@@ -2827,8 +2866,8 @@ mod tests {
 
         let (store, root) = temp_store();
         let photo_root = store.settings().photo_dir;
-        let created = Local::now() - chrono::Duration::days(181);
-        let day = photo_root.join(created.format("%Y-%m-%d").to_string());
+        let created = ZonedDateTime::now() - jiff::Span::new().days(181);
+        let day = photo_root.join(created.date().to_string());
         fs::create_dir_all(&day).unwrap();
         for id in [1, 2] {
             let path = day.join(format!("{id}.jpg"));
@@ -2841,7 +2880,7 @@ mod tests {
                         path,
                         width: 1,
                         height: 1,
-                        created,
+                        created: created.clone(),
                         duration_ms: None,
                     },
                 )
@@ -3224,7 +3263,7 @@ mod tests {
         let day = video.path.parent().unwrap();
         assert_eq!(
             day.file_name().unwrap().to_string_lossy(),
-            Local::now().format("%Y-%m-%d").to_string()
+            ZonedDateTime::now().date().to_string()
         );
         assert_eq!(day.parent().unwrap(), store.settings().photo_dir);
         let listed = store.list_photos();
@@ -3257,7 +3296,7 @@ mod tests {
     fn a_lost_registry_takes_back_its_videos_too() {
         let (store, root) = temp_store();
         let photo_dir = store.settings().photo_dir;
-        let day = photo_dir.join(Local::now().format("%Y-%m-%d").to_string());
+        let day = photo_dir.join(ZonedDateTime::now().date().to_string());
         fs::create_dir_all(&day).unwrap();
         RgbaImage::from_pixel(1, 1, image::Rgba([1, 1, 1, 255]))
             .save(day.join("1.png"))
@@ -3275,8 +3314,8 @@ mod tests {
     fn retention_deletes_old_videos_like_photos() {
         let (store, root) = temp_store();
         let photo_dir = store.settings().photo_dir;
-        let old = Local::now() - chrono::Duration::days(181);
-        let relative = PathBuf::from(old.format("%Y-%m-%d").to_string()).join("old.wmv");
+        let old = ZonedDateTime::now() - jiff::Span::new().days(181);
+        let relative = PathBuf::from(old.date().to_string()).join("old.wmv");
         let old_path = photo_dir.join(&relative);
         fs::create_dir_all(old_path.parent().unwrap()).unwrap();
         fs::write(&old_path, b"managed video").unwrap();
@@ -3292,7 +3331,7 @@ mod tests {
             inferred: false,
             retention_start: None,
         });
-        cleanup_expired(&mut registry, Some(180), Local::now().date_naive()).unwrap();
+        cleanup_expired(&mut registry, Some(180), ZonedDateTime::now().date()).unwrap();
         assert!(!old_path.exists());
         assert!(registry.photos.is_empty());
         let _ = fs::remove_dir_all(root);
@@ -3306,9 +3345,7 @@ mod tests {
         let unrelated = settings.photo_dir.join("unrelated.txt");
         fs::write(&unrelated, b"keep").unwrap();
         let mut registry = Registry::default();
-        let old_day = (Local::now().date_naive() - chrono::Duration::days(181))
-            .format("%Y-%m-%d")
-            .to_string();
+        let old_day = (ZonedDateTime::now().date() - jiff::Span::new().days(181)).to_string();
         let relative = PathBuf::from(old_day).join("old.jpg");
         let old_path = settings.photo_dir.join(&relative);
         fs::create_dir_all(old_path.parent().unwrap()).unwrap();
@@ -3317,14 +3354,14 @@ mod tests {
             id: 1,
             photo_root: settings.photo_dir,
             relative_path: relative,
-            created: Local::now() - chrono::Duration::days(181),
+            created: ZonedDateTime::now() - jiff::Span::new().days(181),
             width: 1,
             height: 1,
             duration_ms: None,
             inferred: false,
             retention_start: None,
         });
-        cleanup_expired(&mut registry, Some(180), Local::now().date_naive()).unwrap();
+        cleanup_expired(&mut registry, Some(180), ZonedDateTime::now().date()).unwrap();
         assert!(!old_path.exists());
         assert!(unrelated.exists());
         let _ = fs::remove_dir_all(root);
@@ -3334,10 +3371,11 @@ mod tests {
     fn retention_uses_the_original_date_after_normal_inactivity() {
         let (store, root) = temp_store();
         let photo_root = store.settings().photo_dir;
-        let now = Local::now();
-        let days = chrono::TimeDelta::days;
-        let created = now - days(20);
-        let relative_path = PathBuf::from(created.format("%Y-%m-%d").to_string()).join("1.jpg");
+        let now = ZonedDateTime::now();
+        let days = |n: i32| jiff::Span::new().days(n);
+        let created = &now - days(20);
+        let created_day = created.date();
+        let relative_path = PathBuf::from(created_day.to_string()).join("1.jpg");
         let path = photo_root.join(&relative_path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, b"managed").unwrap();
@@ -3353,16 +3391,16 @@ mod tests {
                 inferred: false,
                 retention_start: None,
             }],
-            last_cleanup_day: Some(now.format("%Y-%m-%d").to_string()),
+            last_cleanup_day: Some(now.date().to_string()),
             ..Registry::default()
         };
-        assert!(!observe_cleanup_date(
-            &mut registry,
-            now.date_naive() - days(1)
-        ));
-        let after_inactivity = now.date_naive() + days(161);
+        assert!(!observe_cleanup_date(&mut registry, now.date() - days(1)));
+        // 恰好 180 天仍保留，次日才清理。
+        cleanup_expired(&mut registry, Some(180), now.date() + days(160)).unwrap();
+        assert!(path.exists());
+        let after_inactivity = now.date() + days(161);
         assert!(observe_cleanup_date(&mut registry, after_inactivity));
-        assert_eq!(registry.photos[0].retention_start(), created.date_naive());
+        assert_eq!(registry.photos[0].retention_start(), created_day);
         cleanup_expired(&mut registry, Some(180), after_inactivity).unwrap();
         assert!(!path.exists());
         let _ = fs::remove_dir_all(root);

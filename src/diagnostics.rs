@@ -25,7 +25,7 @@ pub fn record(message: impl Display) {
     let message = message.replace('\r', "\\r").replace('\n', "\\n");
     let line = format!(
         "{} pid={} {}\n",
-        chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f %:z"),
+        jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f %:z"),
         std::process::id(),
         message
     );

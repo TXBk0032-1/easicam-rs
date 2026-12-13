@@ -7,7 +7,7 @@ description = "Rewrite of the Seewo video presenter: resident device state, pipe
 publish = false
 
 [dependencies]
-chrono = "0.4.45"
+jiff = "1.1.1"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "bmp"] }
 jpeg-decoder = { version = "0.3.2", default-features = false }
 png = "0.18.1"

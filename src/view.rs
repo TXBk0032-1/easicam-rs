@@ -1879,7 +1879,7 @@ impl Ui {
         if let Some(saved) = self.initial_recovery.take() {
             let prompt = format!(
                 "检测到今天未正常结束的展台会话。\n上次活动：{}\n\n是否恢复照片、批注和对比布局？\n选择“否”开始新会话。",
-                saved.activity.format("%H:%M:%S")
+                saved.activity.strftime("%H:%M:%S")
             );
             let prompt: Vec<u16> = prompt.encode_utf16().chain(Some(0)).collect();
             let response = self.native_dialog(|| unsafe {
@@ -6450,13 +6450,13 @@ mod import_tests {
 
     #[test]
     fn a_video_of_unknown_length_shows_no_length() {
-        let at = chrono::Local::now();
+        let at = jiff::ZonedDateTime::now();
         let photo = |id: u64, name: &str, duration_ms| SavedPhoto {
             id,
             path: PathBuf::from(name),
             width: 1280,
             height: 720,
-            created: at,
+            created: at.clone(),
             duration_ms,
         };
         let photos = [
@@ -6571,7 +6571,7 @@ mod snapshot_tests {
                 path: PathBuf::from(format!(r"C:\照片\{id}.jpg")),
                 width: 1,
                 height: 1,
-                created: chrono::Local::now(),
+                created: jiff::ZonedDateTime::now(),
                 duration_ms: None,
             }],
         }
@@ -6776,7 +6776,7 @@ mod worker_queue_tests {
             path: PathBuf::from("1.jpg"),
             width: 1,
             height: 1,
-            created: chrono::Local::now(),
+            created: jiff::ZonedDateTime::now(),
             duration_ms: None,
         };
         let save = |origin| {

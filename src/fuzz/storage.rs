@@ -230,7 +230,7 @@ fn damaged_state_files_fall_back_instead_of_blocking_startup() {
 }
 
 /// A large `retention_days` from a hand-edited or damaged settings.json once
-/// made `today - days` overflow chrono's date range, which panicked inside
+/// made `today - days` overflow the date range, which panicked inside
 /// `finish_session` (on the worker, at every window close) while the state
 /// lock was held, and the poisoned lock then made every later
 /// `Store::settings()` panic, on the UI thread too.
@@ -311,7 +311,7 @@ fn photos_behind_a_junction_are_deleted_or_the_delete_fails() {
     let old = store.save_photo(tiny_frame(2), 0, false).unwrap();
     {
         let mut state = store.state.lock().unwrap();
-        let today = Local::now().date_naive() + chrono::Duration::days(400);
+        let today = ZonedDateTime::now().date() + jiff::Span::new().days(400);
         let _ = cleanup_expired(&mut state.registry, Some(180), today);
         let registered = state.registry.photos.iter().any(|p| p.id == old.id);
         if !registered && old.path.exists() {
@@ -544,7 +544,7 @@ fn a_junction_below_the_photo_folder_is_never_followed() {
         id: 7,
         photo_root: settings.photo_dir.clone(),
         relative_path: Path::new(day).join("victim.jpg"),
-        created: Local::now() - chrono::Duration::days(400),
+        created: ZonedDateTime::now() - jiff::Span::new().days(400),
         width: 1,
         height: 1,
         duration_ms: None,
@@ -556,7 +556,7 @@ fn a_junction_below_the_photo_folder_is_never_followed() {
     let still = victim.exists();
     {
         let mut state = store.state.lock().unwrap();
-        let _ = cleanup_expired(&mut state.registry, Some(180), Local::now().date_naive());
+        let _ = cleanup_expired(&mut state.registry, Some(180), ZonedDateTime::now().date());
         assert!(
             state.registry.photos.iter().any(|p| p.id == 7),
             "cleanup forgot a photo it did not delete"
@@ -573,11 +573,11 @@ fn a_junction_below_the_photo_folder_is_never_followed() {
 }
 
 /// What the sidebar shows of a photo, with the day it counts as taken on.
-fn listed(store: &Store) -> Vec<(u64, PathBuf, u32, u32, NaiveDate)> {
+fn listed(store: &Store) -> Vec<(u64, PathBuf, u32, u32, Date)> {
     store
         .list_photos()
         .into_iter()
-        .map(|p| (p.id, p.path, p.width, p.height, p.created.date_naive()))
+        .map(|p| (p.id, p.path, p.width, p.height, p.created.date()))
         .collect()
 }
 
@@ -611,7 +611,7 @@ fn a_damaged_photo_registry_is_rebuilt_from_the_photo_folder() {
     store.import_photo(&source).unwrap();
     drop(store);
     // A photo from long ago, whose file was copied in since.
-    let old_day = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
+    let old_day = Date::new(2020, 1, 1).unwrap();
     let old = settings.photo_dir.join("2020-01-01").join("42.jpg");
     fs::create_dir_all(old.parent().unwrap()).unwrap();
     image::RgbImage::from_pixel(7, 6, image::Rgb([9, 9, 9]))
@@ -685,7 +685,7 @@ fn expired_photos_on_a_missing_photo_folder_are_cleaned_up_once_it_is_back() {
     let settings = settings_in(&root);
     let store = Store::at(root.join("config"), settings.clone()).unwrap();
     let old = store.save_photo(tiny_frame(1), 0, false).unwrap();
-    let later = Local::now().date_naive() + chrono::Duration::days(400);
+    let later = ZonedDateTime::now().date() + jiff::Span::new().days(400);
     let unplugged = root.join("unplugged");
     fs::rename(&settings.photo_dir, &unplugged).unwrap();
     let kept = {
