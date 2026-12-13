@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 在 Linux x86_64 上验证 Windows 接口使用的无平台依赖代码。
+# 在 Linux x86_64 上检查 Win7 目标，验证 Windows 接口共用的无平台依赖代码。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -16,11 +16,16 @@ fi
 echo "$sha  $KANI_HOME/$archive" | sha256sum --check
 tar -xzf "$KANI_HOME/$archive" -C "$KANI_HOME"
 
-# Miri 和 Kani 使用同一个固定 nightly，不改项目的稳定版工具链。
+# Win7、Miri 和 Kani 使用同一个固定 nightly，不改项目的稳定版工具链。
 install="$KANI_HOME/kani-$version"
 RUSTUP_TOOLCHAIN=$(cat "$install/rust-toolchain-version")
 export RUSTUP_TOOLCHAIN
 rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component miri,rust-src --no-self-update
+
+# Win7 启用独立的视频后端。连同测试一起检查条件编译，无需链接 Windows SDK。
+cargo check --locked --all-targets --target x86_64-win7-windows-msvc -Zbuild-std \
+    --target-dir "$KANI_HOME/win7"
+
 sysroot=$(rustc --print sysroot)
 ln -sfn "$sysroot" "$install/toolchain"
 export PATH="$install/bin:$PATH"

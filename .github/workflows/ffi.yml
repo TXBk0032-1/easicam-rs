@@ -11,12 +11,12 @@ permissions:
 
 jobs:
   verify:
-    name: Miri 与 Kani
+    name: Win7 编译检查、Miri 与 Kani
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: 检查设备通知、异步请求和像素行布局
+      - name: 检查 Win7 目标、设备通知、异步请求和像素行布局
         run: bash scripts/verify-windows-ffi.sh
