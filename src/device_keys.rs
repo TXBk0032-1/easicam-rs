@@ -5,7 +5,9 @@ use crate::device_control::{
     DEFAULT_LIGHT_LEVEL, GET_LED_LIGHT, GET_MCU_VERSION, HEARTBEAT_RESPONSE, LightState,
     TOUCH_LED_OFF, TOUCH_LED_ON, light_command, output_report,
 };
+use crate::pending_io::{self, Submission};
 use std::collections::VecDeque;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -325,41 +327,79 @@ unsafe fn report_caps(handle: HANDLE, pid: u16) -> Result<HIDP_CAPS> {
     }
 }
 
-/// 工作线程在两次读取之间写入补齐长度的报文。
-unsafe fn write_report(handle: HANDLE, event: HANDLE, len: usize, command: &[u8]) -> bool {
-    unsafe {
-        let Some(report) = output_report(command, len) else {
-            return false;
-        };
-        let mut operation: OVERLAPPED = std::mem::zeroed();
-        operation.hEvent = event;
-        ResetEvent(event);
-        if WriteFile(
-            handle,
-            report.as_ptr(),
-            report.len() as u32,
-            std::ptr::null_mut(),
-            &mut operation,
-        ) == 0
-            && GetLastError() != ERROR_IO_PENDING
-        {
-            return false;
-        }
-        let mut written = 0;
-        if WaitForSingleObject(event, WRITE_TIMEOUT_MS) != WAIT_OBJECT_0 {
-            cancel_and_wait(handle, &operation);
-            return false;
-        }
-        GetOverlappedResult(handle, &operation, &mut written, 0) != 0
-            && written as usize == report.len()
-    }
+fn manual_event() -> Option<OwnedHandle> {
+    // 未命名的手动复位事件，创建成功后交由唯一的 OwnedHandle 释放。
+    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    (!event.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(event) })
 }
 
-unsafe fn cancel_and_wait(handle: HANDLE, operation: &OVERLAPPED) {
-    unsafe {
-        CancelIoEx(handle, operation);
-        // 取消完成后内核才不会再访问 OVERLAPPED 或缓冲区。
-        GetOverlappedResult(handle, operation, &mut 0, 1);
+enum Report<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
+}
+
+impl Connection {
+    fn transfer(
+        &self,
+        event: &OwnedHandle,
+        report: Report<'_>,
+        timeout: u32,
+        mut on_timeout: impl FnMut() -> bool,
+    ) -> Option<usize> {
+        let len = match &report {
+            Report::Read(bytes) => bytes.len(),
+            Report::Write(bytes) => bytes.len(),
+        };
+        let len = u32::try_from(len).ok()?;
+        let event = event.as_raw_handle();
+        let handle = self.handle;
+        // 连接、事件和报文在 run 返回前一直有效。读写各有一个手动复位事件，
+        // 同一事件只在上一次操作结束后复用。Win7 还要求同步字节数指针非空。
+        unsafe {
+            if ResetEvent(event) == 0 {
+                return None;
+            }
+            let mut operation: OVERLAPPED = std::mem::zeroed();
+            operation.hEvent = event;
+            let mut immediate = 0;
+            let result = |ptr| {
+                let mut count = 0;
+                (GetOverlappedResult(handle, ptr, &mut count, 0) != 0).then_some(count)
+            };
+            let count = pending_io::run(
+                operation,
+                |ptr| {
+                    let ok = match report {
+                        Report::Read(bytes) => {
+                            ReadFile(handle, bytes.as_mut_ptr(), len, &mut immediate, ptr)
+                        }
+                        Report::Write(bytes) => {
+                            WriteFile(handle, bytes.as_ptr(), len, &mut immediate, ptr)
+                        }
+                    };
+                    if ok != 0 {
+                        result(ptr).map_or(Submission::Failed, Submission::Complete)
+                    } else if GetLastError() == ERROR_IO_PENDING {
+                        Submission::Pending
+                    } else {
+                        Submission::Failed
+                    }
+                },
+                |ptr| loop {
+                    match WaitForSingleObject(event, timeout) {
+                        WAIT_OBJECT_0 => return result(ptr),
+                        WAIT_TIMEOUT if on_timeout() => {}
+                        _ => return None,
+                    }
+                },
+                |ptr| {
+                    // 取消可能与完成竞争，即使 CancelIoEx 失败也必须确认操作已结束。
+                    CancelIoEx(handle, ptr);
+                    GetOverlappedResult(handle, ptr, &mut 0, 1);
+                },
+            )?;
+            (count <= len).then_some(count as usize)
+        }
     }
 }
 
@@ -441,160 +481,126 @@ fn run_session(
     notify: &impl Fn(),
     light_result: &impl Fn(&Arc<LightState>, bool),
 ) -> Option<Connection> {
-    unsafe {
-        let handle = connection.handle;
-        let light = &target.light;
-        let read_event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
-        if read_event.is_null() {
-            return None;
-        }
-        let write_event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
-        if write_event.is_null() {
-            CloseHandle(read_event);
-            return None;
-        }
-        let send = |command: &[u8]| {
-            connection
-                .output_len
-                .is_some_and(|len| write_report(handle, write_event, len, command))
-        };
-        let model = crate::camera::presenter(&target.link)?;
-        if connection.output_len.is_some() {
-            // 4419 注册时开启触摸指示灯并查询灯光状态和 MCU 版本。
-            for command in [&TOUCH_LED_ON[..], &GET_LED_LIGHT, &GET_MCU_VERSION] {
-                if command == GET_LED_LIGHT && model.lamp == crate::camera::Lamp::None {
-                    continue;
-                }
-                if !selected() {
-                    break;
-                }
-                if !send(command) {
-                    crate::diagnostic!("展台 HID 握手写入失败 {command:02X?}");
-                }
-            }
-        }
-        let mut buf = vec![0u8; connection.input_len];
-        let mut last: Option<(DeviceKey, Instant)> = None;
-        let mut heartbeat_failed = false;
-        let mut probe_at = Instant::now() + WRITE_RETRY;
-        let mut upgraded = None;
-        let mut service = || {
-            if connection.output_len.is_none() && Instant::now() >= probe_at {
-                probe_at = Instant::now() + WRITE_RETRY;
-                if let Ok(writable) = Connection::open_path(&connection.path, target.pid, false)
-                    && writable.output_len.is_some()
-                {
-                    upgraded = Some(writable);
-                    return false;
-                }
-            }
-            if let Some(action) = next_light() {
-                let level = match action {
-                    LightAction::Toggle => light.next_level(target.pid),
-                    LightAction::EnsureOn if light.is_on() => return true,
-                    LightAction::EnsureOn => DEFAULT_LIGHT_LEVEL,
-                };
-                let on = level != 0;
-                let ok = send(&light_command(on, level));
-                if ok {
-                    light.update(on, on.then_some(level));
-                }
-                if !ok || action == LightAction::Toggle {
-                    light_result(light, ok);
-                }
-            }
-            true
-        };
-        'reports: while selected() {
-            if !service() {
-                break;
-            }
-            let mut operation: OVERLAPPED = std::mem::zeroed();
-            operation.hEvent = read_event;
-            ResetEvent(read_event);
-            let mut count = 0;
-            if ReadFile(
-                handle,
-                buf.as_mut_ptr(),
-                connection.input_len as u32,
-                &mut count,
-                &mut operation,
-            ) == 0
-            {
-                if GetLastError() != ERROR_IO_PENDING {
-                    break;
-                }
-                loop {
-                    if !selected() || !service() {
-                        cancel_and_wait(handle, &operation);
-                        break 'reports;
-                    }
-                    match WaitForSingleObject(read_event, 100) {
-                        WAIT_OBJECT_0 => {
-                            if GetOverlappedResult(handle, &operation, &mut count, 0) == 0 {
-                                break 'reports;
-                            }
-                            break;
-                        }
-                        WAIT_TIMEOUT => {}
-                        _ => {
-                            cancel_and_wait(handle, &operation);
-                            break 'reports;
-                        }
-                    }
-                }
-            }
-            let report = &buf[..count as usize];
-            if let Some(key) = parse_report(report).or_else(|| cover_event(model, report)) {
-                let now = Instant::now();
-                let interval = if matches!(key, DeviceKey::ZoomIn | DeviceKey::ZoomOut) {
-                    Duration::from_millis(90)
-                } else {
-                    Duration::from_millis(800)
-                };
-                if last.is_some_and(|(previous, at)| {
-                    previous == key && now.duration_since(at) < interval
-                }) {
-                    continue;
-                }
-                match tx.try_send((light.clone(), key)) {
-                    Ok(()) => {
-                        last = Some((key, now));
-                        notify();
-                    }
-                    Err(mpsc::TrySendError::Full(_)) => {}
-                    Err(mpsc::TrySendError::Disconnected(_)) => break,
-                }
+    let light = &target.light;
+    let read_event = manual_event()?;
+    let write_event = manual_event()?;
+    let send = |command: &[u8]| {
+        connection
+            .output_len
+            .and_then(|len| output_report(command, len))
+            .is_some_and(|report| {
+                connection.transfer(
+                    &write_event,
+                    Report::Write(&report),
+                    WRITE_TIMEOUT_MS,
+                    || false,
+                ) == Some(report.len())
+            })
+    };
+    let model = crate::camera::presenter(&target.link)?;
+    if connection.output_len.is_some() {
+        // 4419 注册时开启触摸指示灯并查询灯光状态和 MCU 版本。
+        for command in [&TOUCH_LED_ON[..], &GET_LED_LIGHT, &GET_MCU_VERSION] {
+            if command == GET_LED_LIGHT && model.lamp == crate::camera::Lamp::None {
                 continue;
             }
-            match parse_notice(report) {
-                Some(Notice::Heartbeat) => {
-                    let ok = send(&HEARTBEAT_RESPONSE);
-                    if !ok && !heartbeat_failed && connection.output_len.is_some() {
-                        crate::diagnostic!("展台 heartbeat response write failed");
-                    }
-                    heartbeat_failed = !ok;
-                }
-                Some(Notice::Light { on, level }) => {
-                    light.update(on, level);
-                    crate::diagnostic!("展台 lamp reported {}", if on { "on" } else { "off" });
-                }
-                Some(Notice::McuVersion(version)) => {
-                    crate::diagnostic!("展台 MCU version {version}");
-                }
-                None => {}
+            if !selected() {
+                break;
+            }
+            if !send(command) {
+                crate::diagnostic!("展台 HID 握手写入失败 {command:02X?}");
             }
         }
-        if !selected() {
-            // 关闭触摸指示灯。下次打开指示灯时固件会恢复照明灯状态。
-            let _ = send(&TOUCH_LED_OFF);
-        } else if upgraded.is_none() {
-            crate::diagnostic!("展台 HID 会话中断，正在重新打开");
-        }
-        CloseHandle(read_event);
-        CloseHandle(write_event);
-        upgraded
     }
+    let mut buf = vec![0u8; connection.input_len];
+    let mut last: Option<(DeviceKey, Instant)> = None;
+    let mut heartbeat_failed = false;
+    let mut probe_at = Instant::now() + WRITE_RETRY;
+    let mut upgraded = None;
+    let mut service = || {
+        if connection.output_len.is_none() && Instant::now() >= probe_at {
+            probe_at = Instant::now() + WRITE_RETRY;
+            if let Ok(writable) = Connection::open_path(&connection.path, target.pid, false)
+                && writable.output_len.is_some()
+            {
+                upgraded = Some(writable);
+                return false;
+            }
+        }
+        if let Some(action) = next_light() {
+            let level = match action {
+                LightAction::Toggle => light.next_level(target.pid),
+                LightAction::EnsureOn if light.is_on() => return true,
+                LightAction::EnsureOn => DEFAULT_LIGHT_LEVEL,
+            };
+            let on = level != 0;
+            let ok = send(&light_command(on, level));
+            if ok {
+                light.update(on, on.then_some(level));
+            }
+            if !ok || action == LightAction::Toggle {
+                light_result(light, ok);
+            }
+        }
+        true
+    };
+    while selected() {
+        if !service() {
+            break;
+        }
+        let Some(count) = connection.transfer(&read_event, Report::Read(&mut buf), 100, || {
+            selected() && service()
+        }) else {
+            break;
+        };
+        let report = &buf[..count];
+        if let Some(key) = parse_report(report).or_else(|| cover_event(model, report)) {
+            let now = Instant::now();
+            let interval = if matches!(key, DeviceKey::ZoomIn | DeviceKey::ZoomOut) {
+                Duration::from_millis(90)
+            } else {
+                Duration::from_millis(800)
+            };
+            if last
+                .is_some_and(|(previous, at)| previous == key && now.duration_since(at) < interval)
+            {
+                continue;
+            }
+            match tx.try_send((light.clone(), key)) {
+                Ok(()) => {
+                    last = Some((key, now));
+                    notify();
+                }
+                Err(mpsc::TrySendError::Full(_)) => {}
+                Err(mpsc::TrySendError::Disconnected(_)) => break,
+            }
+            continue;
+        }
+        match parse_notice(report) {
+            Some(Notice::Heartbeat) => {
+                let ok = send(&HEARTBEAT_RESPONSE);
+                if !ok && !heartbeat_failed && connection.output_len.is_some() {
+                    crate::diagnostic!("展台 heartbeat response write failed");
+                }
+                heartbeat_failed = !ok;
+            }
+            Some(Notice::Light { on, level }) => {
+                light.update(on, level);
+                crate::diagnostic!("展台 lamp reported {}", if on { "on" } else { "off" });
+            }
+            Some(Notice::McuVersion(version)) => {
+                crate::diagnostic!("展台 MCU version {version}");
+            }
+            None => {}
+        }
+    }
+    if !selected() {
+        // 关闭触摸指示灯。下次打开指示灯时固件会恢复照明灯状态。
+        let _ = send(&TOUCH_LED_OFF);
+    } else if upgraded.is_none() {
+        crate::diagnostic!("展台 HID 会话中断，正在重新打开");
+    }
+    upgraded
 }
 
 fn failure(message: &str) -> Error {
@@ -604,6 +610,66 @@ fn failure(message: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_overlapped_read_can_reuse_the_event_and_buffer() {
+        use std::io::{Read, Write};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+        };
+        use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS};
+
+        // 用本地双向管道让 Windows 真正挂起一次读请求，不依赖教室硬件。
+        let path = format!(r"\\.\pipe\easicam-hid-test-{}", std::process::id());
+        let wide: Vec<_> = path.encode_utf16().chain([0]).collect();
+        let handle = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                128,
+                128,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(handle, INVALID_HANDLE_VALUE);
+        let conn = Connection {
+            handle,
+            path,
+            input_len: 4,
+            output_len: Some(4),
+        };
+        let mut peer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&conn.path)
+            .unwrap();
+        let event = manual_event().unwrap();
+        let mut buf = [0; 4];
+        let mut timed_out = false;
+        assert_eq!(
+            conn.transfer(&event, Report::Read(&mut buf), 1, || {
+                timed_out = true;
+                false
+            }),
+            None
+        );
+        assert!(timed_out);
+        peer.write_all(b"keys").unwrap();
+        assert_eq!(
+            conn.transfer(&event, Report::Read(&mut buf), 1000, || false),
+            Some(4)
+        );
+        assert_eq!(&buf, b"keys");
+        assert_eq!(
+            conn.transfer(&event, Report::Write(b"lamp"), 1000, || false),
+            Some(4)
+        );
+        peer.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"lamp");
+    }
 
     #[test]
     fn camera_reopen_on_same_path_retires_previous_hid_target() {

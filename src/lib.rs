@@ -31,6 +31,8 @@ pub mod icons;
 pub mod ink_predict;
 pub mod ipc;
 pub mod layout;
+#[cfg(any(windows, test))]
+mod pending_io;
 pub mod perf;
 pub mod photo_gallery;
 pub mod pool;
