@@ -549,7 +549,7 @@ impl Camera {
     }
 }
 impl Reader {
-    /// 短时间等待下一帧，并写入长度为 [`Self::frame_len`] 的 `out`。
+    /// 短时间等待下一帧，并写入长度为 [`Camera::frame_len`] 的 `out`。
     pub fn read(&self, out: &mut [u8], convert_time: Option<&mut Duration>) -> Read {
         let since = self.waiting_since.get().unwrap_or_else(Instant::now);
         self.waiting_since.set(Some(since));

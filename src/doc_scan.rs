@@ -1,16 +1,11 @@
-//! 自动扫描 (4419 `ImageEnhance`): find a sheet of paper in the presenter's
-//! picture, straighten it into an upright rectangle and clean it up.
+//! 自动扫描。寻找展台画面中的纸张，将其矫正为矩形并增强内容。
 //!
-//! 4419 finds the sheet with a DexiNed edge network and line fitting in
-//! `libda_cropper.dll`, and warps and enhances it in `libHexinPaper.dll`
-//! (docs/reference/4419-behavior.md §9). This is a pure Rust equivalent:
-//! [`detect`] finds the corners, [`rectify`] warps the sheet upright and
-//! [`enhance`] cleans it up for the chosen [`Kind`]. [`flow`] is the scan's
-//! state machine with the original's timings and [`worker`] runs the image
-//! work off the window's thread.
+//! 希沃 4419 在 `libda_cropper.dll` 中用 DexiNed 边缘网络和直线拟合定位纸张，在
+//! `libHexinPaper.dll` 中执行透视变换和增强，详见 `docs/reference/4419-behavior.md` 第九节。
+//! 这里使用纯 Rust 实现。[`detect()`] 寻找角点，[`rectify`] 矫正透视，[`enhance()`] 按
+//! [`Kind`] 处理图像。[`flow`] 管理扫描状态和时序，[`worker`] 在窗口线程外处理图像。
 //!
-//! Everything works on packed BGRA pictures ([`Pixels`]) in the camera's own
-//! orientation, as 4419 detects on `CurrentSnap` before rotation or mirroring.
+//! 和原版的 `CurrentSnap` 一样，检测使用旋转和镜像之前的原始 BGRA 画面（[`Pixels`]）。
 
 pub mod desk;
 mod detect;
