@@ -3,10 +3,10 @@
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU16, Ordering};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_Device_IDW, CM_Get_Parent, CR_SUCCESS, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO,
-    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
-    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInterfaceDetailW,
+    CM_Get_Device_IDW, CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS,
+    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
+    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList,
+    SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
 };
 use windows::Win32::Devices::HumanInterfaceDevice::HidD_GetHidGuid;
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS};
@@ -596,6 +596,7 @@ fn interface_chains(class: &windows::core::GUID) -> Result<Vec<(String, Vec<Stri
             DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
         )?;
         let _cleanup = DeviceInfoSet(set);
+        let root = device_tree_root()?;
         let mut result = Vec::new();
         for index in 0.. {
             let mut interface = SP_DEVICE_INTERFACE_DATA {
@@ -655,30 +656,45 @@ fn interface_chains(class: &windows::core::GUID) -> Result<Vec<(String, Vec<Stri
             // words 全部已初始化，actual 不超过分配时指定的字节容量。
             let bytes = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), actual as usize);
             let path = parse_interface_path(bytes).ok_or_else(|| failure("设备接口路径无效"))?;
-            let chain = instance_chain(info.DevInst)?;
+            let chain = instance_chain(info.DevInst, root)?;
             result.push((path, chain));
         }
         Ok(result)
     }
 }
 
-unsafe fn instance_chain(mut devinst: u32) -> Result<Vec<String>> {
-    unsafe {
-        let mut chain = Vec::new();
-        for _ in 0..32 {
-            let mut id = [0u16; 512];
-            if CM_Get_Device_IDW(devinst, &mut id, 0) != CR_SUCCESS {
-                return Err(failure("无法读取设备实例标识"));
-            }
-            chain.push(crate::device_path::decode(id).ok_or_else(|| failure("设备实例标识无效"))?);
-            let mut parent = 0u32;
-            if CM_Get_Parent(&mut parent, devinst, 0) != CR_SUCCESS || parent == devinst {
-                break;
-            }
-            devinst = parent;
-        }
-        Ok(chain)
+fn device_tree_root() -> Result<u32> {
+    let mut root = 0;
+    // 空设备标识按配置管理器约定取得本机设备树的根节点。
+    if unsafe { CM_Locate_DevNodeW(&mut root, PCWSTR::null(), CM_LOCATE_DEVNODE_NORMAL) }
+        != CR_SUCCESS
+    {
+        return Err(failure("无法定位设备树根节点"));
     }
+    Ok(root)
+}
+
+fn instance_chain(mut devinst: u32, root: u32) -> Result<Vec<String>> {
+    let mut chain = Vec::new();
+    for _ in 0..32 {
+        // 两个输出缓冲区均在同步调用期间独占，接口返回成功后才使用结果。
+        let mut id = [u16::MAX; 512];
+        if unsafe { CM_Get_Device_IDW(devinst, &mut id, 0) } != CR_SUCCESS {
+            return Err(failure("无法读取设备实例标识"));
+        }
+        chain.push(crate::device_path::decode(id).ok_or_else(|| failure("设备实例标识无效"))?);
+        // 只有到达已知根节点才能结束。若热拔插导致某条链提前中断，
+        // SC03 的同一集线器检查可能漏算另一台展台。
+        if devinst == root {
+            return Ok(chain);
+        }
+        let mut parent = 0u32;
+        if unsafe { CM_Get_Parent(&mut parent, devinst, 0) } != CR_SUCCESS || parent == devinst {
+            return Err(failure("设备父节点查询失败或指向自身"));
+        }
+        devinst = parent;
+    }
+    Err(failure("设备父节点链过长或存在循环"))
 }
 
 struct DeviceInfoSet(HDEVINFO);
@@ -698,6 +714,14 @@ fn failure(message: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_known_root_can_end_an_instance_chain() {
+        let root = device_tree_root().unwrap();
+        assert_eq!(instance_chain(root, root).unwrap().len(), 1);
+        // 真实根节点没有父节点。若期望的根不同，查询失败不可当作枚举结束。
+        assert!(instance_chain(root, root.wrapping_add(1)).is_err());
+    }
 
     #[test]
     fn only_no_more_items_ends_interface_enumeration() {
