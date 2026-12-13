@@ -204,23 +204,22 @@ fn apply_pressure_strength(pressure: f32, strength: u8) -> f32 {
     }
 }
 
-/// `p` in the image of `region` as `t` shows it, and window pixels per image
-/// pixel there.
-fn to_image(t: &ViewTransform, region: &Region, p: Point) -> (Point, f32) {
-    let ((w, h), r) = (region.image, region.rect);
-    let q = t.screen_to_image(
-        w,
-        h,
-        r.w,
-        r.h,
+impl Region {
+    fn projection(self, t: &ViewTransform) -> crate::session::Projection {
+        t.projection(self.image.0, self.image.1, self.rect.w, self.rect.h)
+    }
+
+    fn local(self, p: Point) -> Point {
         Point {
-            x: p.x - r.x,
-            y: p.y - r.y,
-        },
-    );
-    let a = t.image_to_screen(w, h, r.w, r.h, Point { x: 0.0, y: 0.0 });
-    let b = t.image_to_screen(w, h, r.w, r.h, Point { x: 1.0, y: 0.0 });
-    (q, dist(a, b).max(0.001))
+            x: p.x - self.rect.x,
+            y: p.y - self.rect.y,
+        }
+    }
+}
+
+fn to_image(t: &ViewTransform, region: &Region, p: Point) -> (Point, f32) {
+    let map = region.projection(t);
+    (map.unproject(region.local(p)), map.scale().max(0.001))
 }
 
 /// Zoom `t` (showing a picture in `rect`) by `factor` about the window point
@@ -544,15 +543,12 @@ impl Touches {
                 c.arrived = Instant::now();
             }
             Role::Erase((w, h)) => {
-                // All the way it went, so a fast hand leaves nothing behind;
-                // upright on screen is upright in the image turned on its side.
-                let (a, scale) = to_image(&i.transform, &c.region, from.unwrap_or(s.point));
-                let (b, _) = to_image(&i.transform, &c.region, s.point);
-                let (w, h) = if i.transform.quarter_turns % 2 == 1 {
-                    (h, w)
-                } else {
-                    (w, h)
-                };
+                // 同次擦除的两端和擦除框使用同一个变换，快速移动时也覆盖整条轨迹。
+                let map = c.region.projection(&i.transform);
+                let scale = map.scale().max(0.001);
+                let a = map.unproject(c.region.local(from.unwrap_or(s.point)));
+                let b = map.unproject(c.region.local(s.point));
+                let (w, h) = map.axes(w, h);
                 if let Some(sweep) = c.sweep {
                     i.erase_sweep(
                         a,
@@ -1657,6 +1653,22 @@ mod tests {
             (t.role(2), t.role(3)),
             (Some(Role::Gesture), Some(Role::Gesture))
         );
+    }
+
+    #[test]
+    fn far_pan_does_not_change_pen_or_eraser_scale() {
+        let (_, region) = board();
+        for turns in 0..4 {
+            let t = ViewTransform {
+                pan_x: 33554432.,
+                pan_y: -33554432.,
+                quarter_turns: turns,
+                mirror: true,
+                ..Default::default()
+            };
+            let (_, scale) = to_image(&t, &region, Point::default());
+            assert_eq!(scale, if turns % 2 == 0 { 1. } else { 0.5 });
+        }
     }
 
     #[test]

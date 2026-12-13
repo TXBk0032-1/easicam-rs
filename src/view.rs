@@ -20,8 +20,8 @@ use crate::platform::{DeviceCommand, Shot};
 use crate::render_canvas::{D2dCanvas, GdiCanvas, TextFormats};
 use crate::resident::Msg;
 use crate::session::{
-    Area, INK_TOLERANCE, Instance, Point, Session, Source, Stroke, StrokeBounds, ViewTransform,
-    ink_taper_factor, ink_taper_width,
+    Area, INK_TOLERANCE, Instance, Point, Projection, Session, Source, Stroke, StrokeBounds,
+    ViewTransform, ink_taper_factor, ink_taper_width,
 };
 use crate::state::Event;
 use crate::still::{self, Calibration, Correction};
@@ -4861,15 +4861,15 @@ unsafe fn gdi_thumbnail(hdc: HDC, frame: &Frame, bounds: Rect) {
     }
 }
 fn transform_matrix(i: &Instance, r: Rect, w: f32, h: f32) -> Matrix3x2 {
-    let t = &i.transform;
-    let o = t.image_to_screen(w, h, r.w, r.h, Point { x: 0.0, y: 0.0 });
-    let x = t.image_to_screen(w, h, r.w, r.h, Point { x: 1.0, y: 0.0 });
-    let y = t.image_to_screen(w, h, r.w, r.h, Point { x: 0.0, y: 1.0 });
+    let map = i.transform.projection(w, h, r.w, r.h);
+    let o = map.project(Point::default());
+    let x = map.vector(1., 0.);
+    let y = map.vector(0., 1.);
     Matrix3x2 {
-        M11: x.x - o.x,
-        M12: x.y - o.y,
-        M21: y.x - o.x,
-        M22: y.y - o.y,
+        M11: x.x,
+        M12: x.y,
+        M21: y.x,
+        M22: y.y,
         M31: r.x + o.x,
         M32: r.y + o.y,
     }
@@ -5168,37 +5168,25 @@ fn pump_input(hwnd: HWND, deadline: Option<Instant>) {
 }
 
 /// 将画面中的墨迹坐标转换为窗口像素。
-struct InkView<'a> {
-    t: &'a ViewTransform,
+struct InkView {
+    map: Projection,
     r: Rect,
-    image: (f32, f32),
-    scale: f32,
 }
-impl<'a> InkView<'a> {
-    fn new(i: &'a Instance, r: Rect, w: f32, h: f32) -> Self {
-        let t = &i.transform;
-        let (rw, rh) = if t.quarter_turns.is_multiple_of(2) {
-            (w, h)
-        } else {
-            (h, w)
-        };
+impl InkView {
+    fn new(i: &Instance, r: Rect, w: f32, h: f32) -> Self {
         Self {
-            t,
+            map: i.transform.projection(w, h, r.w, r.h),
             r,
-            image: (w, h),
-            scale: (r.w / rw).min(r.h / rh) * t.zoom,
         }
     }
     /// 以窗口像素保守包围整笔轮廓，含平滑、压感、连接处和抗锯齿。
     fn coverage(&self, bounds: StrokeBounds) -> Option<Rect> {
-        let (w, h, r) = (self.image.0, self.image.1, self.r);
-        // 视图只做正交旋转、镜像、等比缩放和平移。与实际绘制使用同一坐标转换。
-        let project = |p| self.t.image_to_screen(w, h, r.w, r.h, p);
-        let (a, b) = (project(bounds.min), project(bounds.max));
+        let r = self.r;
+        let (a, b) = (self.map.project(bounds.min), self.map.project(bounds.max));
         let (dx, dy) = ((a.x - b.x).abs(), (a.y - b.y).abs());
         // Catmull-Rom 对应的贝塞尔控制点最多超出采样范围的 1/6。
         // 半径也随曲线插值，轮廓法线最长再放大 1.25 倍，合计用 1.5 倍覆盖。
-        let pad = bounds.radius * self.scale * 1.5 + 2.0;
+        let pad = bounds.radius * self.map.scale() * 1.5 + 2.0;
         let (px, py) = (dx / 6.0 + pad, dy / 6.0 + pad);
         let x = (r.x + a.x.min(b.x) - px).floor();
         let y = (r.y + a.y.min(b.y) - py).floor();
@@ -5226,11 +5214,11 @@ impl<'a> InkView<'a> {
     }
 
     fn sample(&self, s: &Stroke, i: usize) -> (f32, f32, f32) {
-        let (w, h, r) = (self.image.0, self.image.1, self.r);
-        let q = self.t.image_to_screen(w, h, r.w, r.h, s.points[i]);
+        let r = self.r;
+        let q = self.map.project(s.points[i]);
         let pressure = s.pressure.get(i).or_else(|| s.pressure.last()).copied();
         let radius =
-            s.width * self.scale * 0.5 * pressure.map_or(1.0, crate::session::pressure_scale);
+            s.width * self.map.scale() * 0.5 * pressure.map_or(1.0, crate::session::pressure_scale);
         (q.x + r.x, q.y + r.y, radius)
     }
 
@@ -5240,7 +5228,11 @@ impl<'a> InkView<'a> {
         s: &Stroke,
         tip: Option<Point>,
     ) -> Vec<Vec<(f32, f32)>> {
-        taper_ink_start(ink, s.width * self.scale, s.start_distance * self.scale);
+        taper_ink_start(
+            ink,
+            s.width * self.map.scale(),
+            s.start_distance * self.map.scale(),
+        );
         extend_ink_tip(ink, tip);
         crate::canvas::stroke_outline(ink, INK_TOLERANCE)
     }
@@ -5261,7 +5253,7 @@ fn extend_ink_tip(ink: &mut Vec<(f32, f32, f32)>, tip: Option<Point>) {
 struct ActiveInk(HashMap<u64, ActiveStroke>);
 
 struct ActiveStroke {
-    view: (ViewTransform, Rect, (f32, f32), bool),
+    view: (Projection, Rect, bool),
     samples: usize,
     curve: crate::canvas::LiveSmoothing,
     scratch: Vec<(f32, f32, f32)>,
@@ -5274,7 +5266,7 @@ struct ActiveStroke {
 }
 
 impl ActiveInk {
-    fn draw(&mut self, c: &mut D2dCanvas<'_>, view: &InkView<'_>, s: &Stroke, tip: Option<Point>) {
+    fn draw(&mut self, c: &mut D2dCanvas<'_>, view: &InkView, s: &Stroke, tip: Option<Point>) {
         const CONTACTS: usize = 8;
         const POINTS: usize = 16_384;
         const PREFIX_VERTICES: usize = 32_768;
@@ -5284,7 +5276,7 @@ impl ActiveInk {
             view.stroke(c, s, tip);
             return;
         }
-        let key = (*view.t, view.r, view.image, !s.pressure.is_empty());
+        let key = (view.map, view.r, !s.pressure.is_empty());
         let new = || ActiveStroke {
             view: key,
             samples: 0,
@@ -5317,8 +5309,11 @@ impl ActiveInk {
             .extend((cached.samples..count).map(|i| view.sample(s, i)));
         cached.samples = count;
         cached.tip = tip;
-        cached.geometry =
-            cached.build_geometry(c, s.width * view.scale, s.start_distance * view.scale);
+        cached.geometry = cached.build_geometry(
+            c,
+            s.width * view.map.scale(),
+            s.start_distance * view.map.scale(),
+        );
         if let Some(geometry) = &cached.geometry {
             c.fill_geometry(geometry, Color(s.color));
         } else {
@@ -6909,6 +6904,38 @@ mod pointer_tests {
 mod d2d_tests {
     use super::*;
     use crate::theme::Metrics;
+
+    #[test]
+    fn camera_matrix_matches_ink_projection_in_every_orientation() {
+        let mut session = Session::new();
+        let i = session.current_mut();
+        let r = Rect::new(71., 33., 731., 419.);
+        let (w, h) = (1920., 1080.);
+        for quarter_turns in 0..4 {
+            for mirror in [false, true] {
+                i.transform = ViewTransform {
+                    zoom: 1.7,
+                    pan_x: -420.,
+                    pan_y: 69.,
+                    quarter_turns,
+                    mirror,
+                };
+                let matrix = transform_matrix(i, r, w, h);
+                let ink = InkView::new(i, r, w, h);
+                for p in [
+                    Point::default(),
+                    Point { x: w, y: h },
+                    Point { x: 261.5, y: 98.25 },
+                ] {
+                    let screen = ink.map.project(p);
+                    let x = matrix.M11 * p.x + matrix.M21 * p.y + matrix.M31;
+                    let y = matrix.M12 * p.x + matrix.M22 * p.y + matrix.M32;
+                    assert!((screen.x + r.x - x).abs() < 0.001);
+                    assert!((screen.y + r.y - y).abs() < 0.001);
+                }
+            }
+        }
+    }
 
     #[test]
     fn active_ink_reuses_geometry_and_matches_full_outline_as_prediction_changes() {

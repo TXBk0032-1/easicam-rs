@@ -267,7 +267,43 @@ impl ViewTransform {
         };
     }
 
-    /// Maps source-image pixel coordinates to screen pixels, fitting the rotated image first.
+    /// 同一画面所有笔迹和触点共用正逆变换。旋转只会交换坐标轴或改变方向。
+    pub(crate) fn projection(
+        &self,
+        image_width: f32,
+        image_height: f32,
+        screen_width: f32,
+        screen_height: f32,
+    ) -> Projection {
+        let (w, h) = (image_width.max(1.), image_height.max(1.));
+        let (swap, mut sx, sy) = match self.quarter_turns % 4 {
+            1 => (true, 1., -1.),
+            2 => (false, -1., -1.),
+            3 => (true, -1., 1.),
+            _ => (false, 1., 1.),
+        };
+        if self.mirror {
+            sx = -sx;
+        }
+        let (rw, rh) = if swap { (h, w) } else { (w, h) };
+        let scale =
+            (screen_width / rw).min(screen_height / rh) * self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        Projection {
+            image_center: Point {
+                x: w * 0.5,
+                y: h * 0.5,
+            },
+            screen_center: Point {
+                x: screen_width * 0.5 + self.pan_x,
+                y: screen_height * 0.5 + self.pan_y,
+            },
+            x_scale: sx * scale,
+            y_scale: sy * scale,
+            swap,
+        }
+    }
+
+    /// 将原图坐标换算到以视口左上角为原点的屏幕坐标。
     pub fn image_to_screen(
         &self,
         image_width: f32,
@@ -276,32 +312,11 @@ impl ViewTransform {
         screen_height: f32,
         p: Point,
     ) -> Point {
-        let (iw, ih) = (image_width.max(1.0), image_height.max(1.0));
-        let (rw, rh) = if self.quarter_turns.is_multiple_of(2) {
-            (iw, ih)
-        } else {
-            (ih, iw)
-        };
-        let scale =
-            (screen_width / rw).min(screen_height / rh) * self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
-        let mut x = p.x - iw * 0.5;
-        let y = p.y - ih * 0.5;
-        if self.mirror {
-            x = -x;
-        }
-        let (x, y) = match self.quarter_turns % 4 {
-            1 => (ih * 0.5 - (y + ih * 0.5), x),
-            2 => (-x, -y),
-            3 => (y, -x),
-            _ => (x, y),
-        };
-        Point {
-            x: screen_width * 0.5 + self.pan_x + x * scale,
-            y: screen_height * 0.5 + self.pan_y + y * scale,
-        }
+        self.projection(image_width, image_height, screen_width, screen_height)
+            .project(p)
     }
 
-    /// Inverse of [`image_to_screen`] for the same dimensions and transform.
+    /// 相同尺寸和视图下 [`Self::image_to_screen`] 的逆变换。
     pub fn screen_to_image(
         &self,
         image_width: f32,
@@ -310,28 +325,48 @@ impl ViewTransform {
         screen_height: f32,
         p: Point,
     ) -> Point {
-        let (iw, ih) = (image_width.max(1.0), image_height.max(1.0));
-        let (rw, rh) = if self.quarter_turns.is_multiple_of(2) {
-            (iw, ih)
-        } else {
-            (ih, iw)
-        };
-        let scale =
-            (screen_width / rw).min(screen_height / rh) * self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
-        let x = (p.x - screen_width * 0.5 - self.pan_x) / scale;
-        let y = (p.y - screen_height * 0.5 - self.pan_y) / scale;
-        let (mut ix, iy) = match self.quarter_turns % 4 {
-            1 => (y, -x),
-            2 => (-x, -y),
-            3 => (-y, x),
-            _ => (x, y),
-        };
-        if self.mirror {
-            ix = -ix;
-        }
+        self.projection(image_width, image_height, screen_width, screen_height)
+            .unproject(p)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Projection {
+    image_center: Point,
+    screen_center: Point,
+    x_scale: f32,
+    y_scale: f32,
+    swap: bool,
+}
+
+impl Projection {
+    pub(crate) fn scale(&self) -> f32 {
+        self.x_scale.abs()
+    }
+
+    pub(crate) fn axes(&self, x: f32, y: f32) -> (f32, f32) {
+        if self.swap { (y, x) } else { (x, y) }
+    }
+
+    /// 对方向向量只旋转、镜像和缩放，避免从两个大坐标相减求比例时丢失精度。
+    pub(crate) fn vector(&self, dx: f32, dy: f32) -> Point {
+        let (x, y) = self.axes(dx * self.x_scale, dy * self.y_scale);
+        Point { x, y }
+    }
+
+    pub(crate) fn project(&self, p: Point) -> Point {
+        let delta = self.vector(p.x - self.image_center.x, p.y - self.image_center.y);
         Point {
-            x: ix + iw * 0.5,
-            y: iy + ih * 0.5,
+            x: self.screen_center.x + delta.x,
+            y: self.screen_center.y + delta.y,
+        }
+    }
+
+    pub(crate) fn unproject(&self, p: Point) -> Point {
+        let (x, y) = self.axes(p.x - self.screen_center.x, p.y - self.screen_center.y);
+        Point {
+            x: self.image_center.x + x / self.x_scale,
+            y: self.image_center.y + y / self.y_scale,
         }
     }
 }
@@ -1547,6 +1582,38 @@ mod tests {
         assert_eq!(s.cells().iter().map(|c| c.area).collect::<Vec<_>>(), before);
         let _ = original;
     }
+    #[test]
+    fn projection_fits_rotated_axes_and_mirrors_before_turning() {
+        for (turns, x_axis, y_axis) in [
+            (0, (1., 0.), (0., 1.)),
+            (1, (0., 1.), (-1., 0.)),
+            (2, (-1., 0.), (0., -1.)),
+            (3, (0., -1.), (1., 0.)),
+        ] {
+            for mirror in [false, true] {
+                for (zoom, expected) in [(0., MIN_ZOOM), (1., 1.), (32., MAX_ZOOM)] {
+                    let t = ViewTransform {
+                        zoom,
+                        pan_x: 8.,
+                        pan_y: -4.,
+                        quarter_turns: turns,
+                        mirror,
+                    };
+                    let map = t.projection(800., 400., 1600., 400.);
+                    let scale = expected * if turns % 2 == 0 { 1. } else { 0.5 };
+                    let sign = if mirror { -1. } else { 1. };
+                    assert_eq!(map.scale(), scale);
+                    assert_eq!(map.project(at(400., 200.)), at(808., 196.));
+                    assert_eq!(
+                        map.vector(1., 0.),
+                        at(sign * x_axis.0 * scale, sign * x_axis.1 * scale)
+                    );
+                    assert_eq!(map.vector(0., 1.), at(y_axis.0 * scale, y_axis.1 * scale));
+                }
+            }
+        }
+    }
+
     #[test]
     fn transform_round_trips_all_orientations() {
         for turns in 0..4 {
