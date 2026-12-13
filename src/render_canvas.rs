@@ -29,6 +29,22 @@ pub struct D2dCanvas<'a> {
     pub(crate) brushes: Brushes,
 }
 
+fn rounded_rect(r: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT {
+        rect: rect(r),
+        radiusX: radius,
+        radiusY: radius,
+    }
+}
+
+fn ellipse(x: f32, y: f32, rx: f32, ry: f32) -> D2D1_ELLIPSE {
+    D2D1_ELLIPSE {
+        point: Vector2 { X: x, Y: y },
+        radiusX: rx,
+        radiusY: ry,
+    }
+}
+
 impl D2dCanvas<'_> {
     fn brush(&self, c: Color) -> Option<ID2D1SolidColorBrush> {
         if let Some(brush) = self.brushes.borrow().get(&c.0) {
@@ -114,60 +130,28 @@ impl Canvas for D2dCanvas<'_> {
     fn fill_round_rect(&mut self, r: Rect, radius: f32, c: Color) {
         if let Some(b) = self.brush(c) {
             unsafe {
-                self.ctx.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: rect(r),
-                        radiusX: radius,
-                        radiusY: radius,
-                    },
-                    &b,
-                );
+                self.ctx.FillRoundedRectangle(&rounded_rect(r, radius), &b);
             }
         }
     }
     fn stroke_round_rect(&mut self, r: Rect, radius: f32, c: Color, width: f32) {
         if let Some(b) = self.brush(c) {
             unsafe {
-                self.ctx.DrawRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: rect(r),
-                        radiusX: radius,
-                        radiusY: radius,
-                    },
-                    &b,
-                    width,
-                    None,
-                );
+                self.ctx
+                    .DrawRoundedRectangle(&rounded_rect(r, radius), &b, width, None);
             }
         }
     }
     fn fill_ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, c: Color) {
         if let Some(b) = self.brush(c) {
-            unsafe {
-                self.ctx.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: Vector2 { X: cx, Y: cy },
-                        radiusX: rx,
-                        radiusY: ry,
-                    },
-                    &b,
-                )
-            }
+            unsafe { self.ctx.FillEllipse(&ellipse(cx, cy, rx, ry), &b) }
         }
     }
     fn stroke_ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, c: Color, width: f32) {
         if let Some(b) = self.brush(c) {
             unsafe {
-                self.ctx.DrawEllipse(
-                    &D2D1_ELLIPSE {
-                        point: Vector2 { X: cx, Y: cy },
-                        radiusX: rx,
-                        radiusY: ry,
-                    },
-                    &b,
-                    width,
-                    None,
-                )
+                self.ctx
+                    .DrawEllipse(&ellipse(cx, cy, rx, ry), &b, width, None)
             }
         }
     }
@@ -190,14 +174,8 @@ impl Canvas for D2dCanvas<'_> {
                     );
                 }
                 for &(x, y) in pts {
-                    self.ctx.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: Vector2 { X: x, Y: y },
-                            radiusX: width / 2.0,
-                            radiusY: width / 2.0,
-                        },
-                        &b,
-                    );
+                    self.ctx
+                        .FillEllipse(&ellipse(x, y, width / 2., width / 2.), &b);
                 }
             }
         }
@@ -329,37 +307,59 @@ impl GdiCanvas {
             } else {
                 c
             };
-            let pen = CreatePen(
-                PS_SOLID,
-                width.unwrap_or(1.0).round().max(1.0) as i32,
-                rgb(c),
-            );
-            let brush = CreateSolidBrush(rgb(c));
-            let old_pen = SelectObject(
-                self.0,
-                if width.is_some() {
-                    HGDIOBJ(pen.0)
-                } else {
-                    GetStockObject(NULL_PEN)
-                },
-            );
-            let old_brush = SelectObject(
-                self.0,
-                if width.is_some() {
-                    GetStockObject(NULL_BRUSH)
-                } else {
-                    HGDIOBJ(brush.0)
-                },
-            );
-            f(self.0);
-            SelectObject(self.0, old_pen);
-            SelectObject(self.0, old_brush);
-            let _ = DeleteObject(HGDIOBJ(pen.0));
-            let _ = DeleteObject(HGDIOBJ(brush.0));
+            // 填充只创建画刷，描边只创建画笔。另一项使用系统空对象，不能释放。
+            let (owned, empty) = match width {
+                Some(w) => (
+                    HGDIOBJ(CreatePen(PS_SOLID, w.round().max(1.) as i32, rgb(c)).0),
+                    NULL_BRUSH,
+                ),
+                None => (HGDIOBJ(CreateSolidBrush(rgb(c)).0), NULL_PEN),
+            };
+            if owned.is_invalid() {
+                return;
+            }
+            let previous = SelectObject(self.0, owned);
+            let other = SelectObject(self.0, GetStockObject(empty));
+            if !previous.is_invalid() && !other.is_invalid() {
+                f(self.0);
+            }
+            if !other.is_invalid() {
+                SelectObject(self.0, other);
+            }
+            if !previous.is_invalid() {
+                SelectObject(self.0, previous);
+            }
+            let _ = DeleteObject(owned);
         }
     }
-}
-impl GdiCanvas {
+
+    fn rounded_rect(&self, r: Rect, rad: f32, c: Color, width: Option<f32>) {
+        self.shape(c, width, |h| unsafe {
+            let diameter = (rad * 2.) as i32;
+            let _ = RoundRect(
+                h,
+                r.x as i32,
+                r.y as i32,
+                r.right() as i32,
+                r.bottom() as i32,
+                diameter,
+                diameter,
+            );
+        });
+    }
+
+    fn ellipse(&self, x: f32, y: f32, rx: f32, ry: f32, c: Color, width: Option<f32>) {
+        self.shape(c, width, |h| unsafe {
+            let _ = Ellipse(
+                h,
+                (x - rx) as i32,
+                (y - ry) as i32,
+                (x + rx) as i32,
+                (y + ry) as i32,
+            );
+        });
+    }
+
     fn fill_contours(
         &mut self,
         contours: &[Vec<(f32, f32)>],
@@ -397,52 +397,16 @@ impl Canvas for GdiCanvas {
         self.fill_contours(contours, color, WINDING);
     }
     fn fill_round_rect(&mut self, r: Rect, rad: f32, c: Color) {
-        self.shape(c, None, |h| unsafe {
-            let _ = RoundRect(
-                h,
-                r.x as i32,
-                r.y as i32,
-                r.right() as i32,
-                r.bottom() as i32,
-                (rad * 2.0) as i32,
-                (rad * 2.0) as i32,
-            );
-        });
+        self.rounded_rect(r, rad, c, None);
     }
     fn stroke_round_rect(&mut self, r: Rect, rad: f32, c: Color, w: f32) {
-        self.shape(c, Some(w), |h| unsafe {
-            let _ = RoundRect(
-                h,
-                r.x as i32,
-                r.y as i32,
-                r.right() as i32,
-                r.bottom() as i32,
-                (rad * 2.0) as i32,
-                (rad * 2.0) as i32,
-            );
-        });
+        self.rounded_rect(r, rad, c, Some(w));
     }
     fn fill_ellipse(&mut self, x: f32, y: f32, rx: f32, ry: f32, c: Color) {
-        self.shape(c, None, |h| unsafe {
-            let _ = Ellipse(
-                h,
-                (x - rx) as i32,
-                (y - ry) as i32,
-                (x + rx) as i32,
-                (y + ry) as i32,
-            );
-        });
+        self.ellipse(x, y, rx, ry, c, None);
     }
     fn stroke_ellipse(&mut self, x: f32, y: f32, rx: f32, ry: f32, c: Color, w: f32) {
-        self.shape(c, Some(w), |h| unsafe {
-            let _ = Ellipse(
-                h,
-                (x - rx) as i32,
-                (y - ry) as i32,
-                (x + rx) as i32,
-                (y + ry) as i32,
-            );
-        });
+        self.ellipse(x, y, rx, ry, c, Some(w));
     }
     fn polyline(&mut self, p: &[(f32, f32)], c: Color, w: f32) {
         self.shape(c, Some(w), |h| unsafe {
@@ -505,6 +469,36 @@ impl Canvas for GdiCanvas {
             SetBkMode(self.0, BACKGROUND_MODE(bg as u32));
             SelectObject(self.0, old);
             let _ = DeleteObject(HGDIOBJ(font.0));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gdi_fill_and_stroke_restore_original_pen_and_brush() {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            assert!(!dc.is_invalid());
+            let current = || {
+                (
+                    GetCurrentObject(dc, OBJ_PEN),
+                    GetCurrentObject(dc, OBJ_BRUSH),
+                )
+            };
+            let original = current();
+            let canvas = GdiCanvas(dc);
+            for width in [None, Some(2.), None] {
+                canvas.shape(Color(0xff123456), width, |_| {
+                    let (pen, brush) = current();
+                    assert_eq!(pen == GetStockObject(NULL_PEN), width.is_none());
+                    assert_eq!(brush == GetStockObject(NULL_BRUSH), width.is_some());
+                });
+                assert_eq!(current(), original);
+            }
+            assert!(DeleteDC(dc).as_bool());
         }
     }
 }
