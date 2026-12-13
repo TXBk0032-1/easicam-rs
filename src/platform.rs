@@ -1865,14 +1865,14 @@ impl Capture {
     }
 
     fn advance_focus(&mut self, decision: Decision) {
+        let Some(mut search) = self.focus_search.take() else {
+            return;
+        };
         if self.shared.logging_enabled() {
             crate::diagnostic!("camera software_focus={decision:?}");
         }
         match decision {
             Decision::Auto => {
-                let Some(mut search) = self.focus_search.take() else {
-                    return;
-                };
                 let current = self.cam.as_ref().and_then(|cam| cam.read_focus().ok());
                 let supported = current.and_then(|s| s.range).is_some_and(|r| r.auto);
                 let (state, failed) = if supported {
@@ -1900,24 +1900,22 @@ impl Capture {
                 }
                 self.report_software_focus(restored.or(state), !self.focus_managed);
             }
-            Decision::Probe(value) => {
-                if self.write_focus(FocusCommand::Manual(value)).1 {
-                    let origin = self.focus_search.take().unwrap().origin;
-                    let (state, _) = self.write_focus(FocusCommand::Manual(origin));
-                    self.report_software_focus(state, true);
-                }
-            }
-            Decision::Finish(value) => {
-                let search = self.focus_search.take().unwrap();
+            Decision::Probe(value) | Decision::Finish(value) => {
                 let (mut state, failed) = self.write_focus(FocusCommand::Manual(value));
-                if !failed {
-                    self.focus_search = Some(search.monitor(value, Instant::now()));
+                if !failed && matches!(decision, Decision::Probe(_)) {
+                    self.focus_search = Some(search);
+                    return;
+                }
+                // 写入失败的试探和回位共用恢复路径。只在确认原位后重新跟踪，
+                // 不把失败前采集的曲线带入下一轮。
+                let target = if failed { search.origin } else { value };
+                if target != value {
+                    state = self.write_focus(FocusCommand::Manual(target)).0.or(state);
+                }
+                self.focus_managed = state.is_some_and(|s| s.matches_manual(target));
+                if self.focus_managed {
+                    self.focus_search = Some(search.monitor(target, Instant::now()));
                     self.update_prior();
-                } else if value != search.origin {
-                    state = self
-                        .write_focus(FocusCommand::Manual(search.origin))
-                        .0
-                        .or(state);
                 }
                 self.report_software_focus(state, failed);
             }

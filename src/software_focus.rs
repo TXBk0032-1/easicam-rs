@@ -738,7 +738,7 @@ mod tests {
     }
 
     // 生成不同镜头位置对应的模糊条纹，经过真实像素采样后再拟合。
-    fn image(steps: f64) -> Sample {
+    fn blurred_chart(steps: f64) -> Vec<u8> {
         let sigma = 0.85f64.hypot(steps * 1.25);
         let row = (0usize..1920)
             .flat_map(|i| {
@@ -756,8 +756,13 @@ mod tests {
                 [(l / sum).round() as u8; 4]
             })
             .collect::<Vec<_>>();
-        sample(&row.repeat(1080), 1920, 1080).unwrap()
+        row.repeat(1080)
     }
+
+    fn image(steps: f64) -> Sample {
+        sample(&blurred_chart(steps), 1920, 1080).unwrap()
+    }
+
     fn learning_search(settings: &SoftwareFocusSettings, now: Instant) -> Search {
         let mut search = Search::new(65, 0, 100, 5, now).unwrap();
         search.configure(settings, "cam@1920x1080");
@@ -781,7 +786,33 @@ mod tests {
             assert_eq!(search.consider(Some(s), now), Some(planned));
         }
         assert!(search.take_learned().is_none());
-        search.monitor(50, now)
+        search
+    }
+
+    #[test]
+    fn failed_return_to_peak_resumes_at_the_origin_without_learning() {
+        use crate::storage::FocusChange::*;
+        let mut settings = SoftwareFocusSettings::default();
+        settings.apply(&Enabled(true));
+        settings.apply(&Learning(true));
+        let now = Instant::now();
+        let search = climb(&settings, now);
+        let origin = search.origin;
+        let mut search = search.monitor(origin, now);
+        let sharp = image(0.);
+        for n in 0..3 {
+            assert_eq!(
+                search.consider(Some(sharp), now + SETTLE + INTERVAL * n),
+                None
+            );
+            assert!(search.take_learned().is_none());
+        }
+        let mut other_page = image(3.);
+        other_page.scene = [30; 24];
+        for second in 4..=6 {
+            let decision = search.consider(Some(other_page), now + Duration::from_secs(second));
+            assert_eq!(decision, (second == 6).then_some(Decision::Probe(60)));
+        }
     }
 
     #[test]
@@ -794,7 +825,7 @@ mod tests {
         let now = Instant::now();
         let sharp = image(0.);
         for _ in 0..2 {
-            let mut search = climb(&settings, now);
+            let mut search = climb(&settings, now).monitor(50, now);
             assert_eq!(search.consider(Some(sharp), now + SETTLE), None);
             assert_eq!(search.take_learned(), None);
             assert_eq!(search.consider(Some(sharp), now + SETTLE + INTERVAL), None);
@@ -844,7 +875,7 @@ mod tests {
         let now = Instant::now();
         let peak = image(0.);
         for trial in 0..6 {
-            let mut search = climb(&settings, now);
+            let mut search = climb(&settings, now).monitor(50, now);
             let mut frame = peak;
             let mut t = now + SETTLE;
             match trial {
