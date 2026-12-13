@@ -1,5 +1,6 @@
 //! Windows 7 的视频取帧，调用线程负责初始化 COM 和 Media Foundation。
 
+use super::win7_reader::{read_sample, select_output, set_position};
 use super::{Info, PAGE, WAIT, failed, fit};
 use crate::storage::Pixels;
 use std::io;
@@ -8,8 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::core::{GUID, PCWSTR};
+use windows::core::PCWSTR;
 
 const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const TICKS_PER_SECOND: u64 = 10_000_000;
@@ -36,17 +36,7 @@ impl VideoReader {
                 .map_err(failed)?;
             let reader =
                 MFCreateSourceReaderFromURL(PCWSTR(url.as_ptr()), &attributes).map_err(failed)?;
-            reader
-                .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
-                .map_err(failed)?;
-            reader.SetStreamSelection(STREAM, true).map_err(failed)?;
-            let output = MFCreateMediaType().map_err(failed)?;
-            output
-                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .map_err(failed)?;
-            output
-                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
-                .map_err(failed)?;
+            let output = select_output(&reader, STREAM, &MFMediaType_Video, &MFVideoFormat_RGB32)?;
             if let Err(err) = reader.SetCurrentMediaType(STREAM, None, &output) {
                 // 旧版视频处理器不一定会转换 RGB24 AVI，可直接读取其原始像素。
                 let native = reader.GetNativeMediaType(STREAM, 0).map_err(failed)?;
@@ -99,8 +89,7 @@ impl VideoReader {
         } else {
             ticks
         };
-        let position = PROPVARIANT::from(start);
-        unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &position) }.map_err(failed)?;
+        set_position(&self.reader, start)?;
         self.seek_target = Some(ticks);
         self.eof = false;
         Ok(())
@@ -113,21 +102,7 @@ impl VideoReader {
             if Instant::now() >= deadline {
                 return Err(failed("读取画面超时"));
             }
-            let (mut flags, mut pts, mut sample) = (0, 0, None);
-            unsafe {
-                self.reader.ReadSample(
-                    STREAM,
-                    0,
-                    None,
-                    Some(&mut flags),
-                    Some(&mut pts),
-                    Some(&mut sample),
-                )
-            }
-            .map_err(failed)?;
-            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
-                return Err(failed("读取视频流失败"));
-            }
+            let (flags, pts, sample) = read_sample(&self.reader, STREAM, "读取视频流失败")?;
             self.eof = flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0;
             if flags
                 & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0

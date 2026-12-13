@@ -49,6 +49,8 @@ mod win7;
 mod win7_audio;
 #[cfg(any(target_vendor = "win7", test))]
 mod win7_frames;
+#[cfg(any(target_vendor = "win7", test))]
+mod win7_reader;
 
 pub use crate::storage::{
     VIDEO_EXTENSIONS as EXTENSIONS, VIDEO_PAGE as PAGE, is_video_path as is_video,

@@ -1,6 +1,7 @@
 //! Windows 7 的 PCM 解码和 waveOut 播放，调用线程负责初始化 COM 和 Media Foundation。
 
 use super::failed;
+use super::win7_reader::{read_sample, select_output, set_position};
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::io;
@@ -11,8 +12,7 @@ use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::MMSYSERR_NOERROR;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::core::{GUID, PCWSTR, PSTR};
+use windows::core::{PCWSTR, PSTR};
 
 const STREAM: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 const TICKS_PER_SECOND: i128 = 10_000_000;
@@ -42,15 +42,7 @@ impl Audio {
                 }
                 native => native.map_err(failed)?,
             };
-            reader
-                .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
-                .map_err(failed)?;
-            reader.SetStreamSelection(STREAM, true).map_err(failed)?;
-            let pcm = MFCreateMediaType().map_err(failed)?;
-            pcm.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
-                .map_err(failed)?;
-            pcm.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)
-                .map_err(failed)?;
+            let pcm = select_output(&reader, STREAM, &MFMediaType_Audio, &MFAudioFormat_PCM)?;
             reader
                 .SetCurrentMediaType(STREAM, None, &pcm)
                 .map_err(failed)?;
@@ -78,8 +70,7 @@ impl Audio {
         let was_playing = self.playing;
         self.set_playing(false)?;
         self.output.reset()?;
-        let position = PROPVARIANT::from(ticks);
-        unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &position) }.map_err(failed)?;
+        set_position(&self.reader, ticks)?;
         self.pending = None;
         self.next_frame = self.layout.frame_at(ticks);
         self.eof = false;
@@ -161,21 +152,7 @@ impl Audio {
     }
 
     fn read(&mut self) -> io::Result<Option<Decoded>> {
-        let (mut flags, mut pts, mut sample) = (0, 0, None);
-        unsafe {
-            self.reader.ReadSample(
-                STREAM,
-                0,
-                None,
-                Some(&mut flags),
-                Some(&mut pts),
-                Some(&mut sample),
-            )
-        }
-        .map_err(failed)?;
-        if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
-            return Err(failed("读取音频流失败"));
-        }
+        let (flags, pts, sample) = read_sample(&self.reader, STREAM, "读取音频流失败")?;
         if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
             let media_type = unsafe { self.reader.GetCurrentMediaType(STREAM) }.map_err(failed)?;
             if self.layout != PcmLayout::read(&media_type)? {
