@@ -475,15 +475,8 @@ impl Store {
         retain_preview: bool,
         confirm: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<(SavedPhoto, Option<Pixels>)> {
-        let (width, height) = oriented_dimensions(pixels.width, pixels.height, quarter_turns);
-        let (image, preview) = if retain_preview {
-            let preview = orient_bgra(pixels, quarter_turns, mirror)?;
-            (rgb_from_bgra(&preview)?, Some(preview))
-        } else {
-            let image = oriented_rgb(&pixels, quarter_turns, mirror)?;
-            drop(pixels);
-            (image, None)
-        };
+        let (image, preview) = prepare_photo(pixels, quarter_turns, mirror, retain_preview)?;
+        let (width, height) = image.dimensions();
         let dyn_image = DynamicImage::ImageRgb8(image);
         let (id, photo_root, path, created) = self.new_photo_path("jpg")?;
         let temp = temp_path(&path);
@@ -1346,86 +1339,82 @@ fn bgra_to_rgba(pixels: &Pixels) -> io::Result<RgbaImage> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid RGBA frame"))
 }
 
-fn oriented_dimensions(width: u32, height: u32, quarter_turns: u8) -> (u32, u32) {
-    if quarter_turns.is_multiple_of(2) {
-        (width, height)
-    } else {
-        (height, width)
-    }
-}
-
-fn oriented_position(
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
+/// 拍照时只做一次方向变换。普通方向沿用原帧作为预览，单独编码 JPEG 时只分配 RGB。
+fn prepare_photo(
+    mut pixels: Pixels,
     quarter_turns: u8,
     mirror: bool,
-) -> (usize, usize) {
-    let x = if mirror { width - 1 - x } else { x };
-    match quarter_turns % 4 {
-        1 => (height - 1 - y, x),
-        2 => (width - 1 - x, height - 1 - y),
-        3 => (y, width - 1 - x),
-        _ => (x, y),
-    }
-}
-
-fn orient_bgra(pixels: Pixels, quarter_turns: u8, mirror: bool) -> io::Result<Pixels> {
+    retain_preview: bool,
+) -> io::Result<(image::RgbImage, Option<Pixels>)> {
     let count = valid_pixel_count(&pixels)?;
-    let (width, height) = oriented_dimensions(pixels.width, pixels.height, quarter_turns);
-    let mut data = vec![0; count * 4];
-    let source_width = pixels.width as usize;
-    let source_height = pixels.height as usize;
-    let target_width = width as usize;
-    for y in 0..source_height {
-        for x in 0..source_width {
-            let (target_x, target_y) =
-                oriented_position(x, y, source_width, source_height, quarter_turns, mirror);
-            let source = (y * source_width + x) * 4;
-            let target = (target_y * target_width + target_x) * 4;
-            data[target..target + 4].copy_from_slice(&pixels.data[source..source + 4]);
+    let turns = quarter_turns % 4;
+    let transpose = !turns.is_multiple_of(2);
+    let (width, height) = if transpose {
+        (pixels.height, pixels.width)
+    } else {
+        (pixels.width, pixels.height)
+    };
+    let to_rgb = |[b, g, r, _]: [u8; 4]| [r, g, b];
+    if !transpose {
+        // 旋转 180° 等价于将全部像素倒序，水平镜像只反转每行。两种操作均可原地完成。
+        let source = pixels.data.as_chunks_mut::<4>().0;
+        if turns == 2 {
+            source.reverse();
         }
+        if mirror {
+            for row in source.chunks_exact_mut(width as usize) {
+                row.reverse();
+            }
+        }
+    } else if retain_preview {
+        let mut data = vec![0; count * 4];
+        quarter_turn(&pixels, turns, mirror, data.as_chunks_mut::<4>().0, |x| x);
+        pixels = Pixels {
+            data,
+            width,
+            height,
+        };
     }
-    Ok(Pixels {
-        data,
-        width,
-        height,
-    })
-}
-
-fn oriented_rgb(pixels: &Pixels, quarter_turns: u8, mirror: bool) -> io::Result<image::RgbImage> {
-    let count = valid_pixel_count(pixels)?;
-    let (width, height) = oriented_dimensions(pixels.width, pixels.height, quarter_turns);
     let mut rgb = vec![0; count * 3];
-    let source_width = pixels.width as usize;
-    let source_height = pixels.height as usize;
-    let target_width = width as usize;
-    for y in 0..source_height {
-        for x in 0..source_width {
-            let (target_x, target_y) =
-                oriented_position(x, y, source_width, source_height, quarter_turns, mirror);
-            let source = (y * source_width + x) * 4;
-            let target = (target_y * target_width + target_x) * 3;
-            rgb[target..target + 3].copy_from_slice(&[
-                pixels.data[source + 2],
-                pixels.data[source + 1],
-                pixels.data[source],
-            ]);
+    let target = rgb.as_chunks_mut::<3>().0;
+    // 保留预览时直接读取已定向的像素。
+    if !transpose || retain_preview {
+        for (out, &pixel) in target.iter_mut().zip(pixels.data.as_chunks::<4>().0) {
+            *out = to_rgb(pixel);
         }
+    } else {
+        quarter_turn(&pixels, turns, mirror, target, to_rgb);
     }
-    image::RgbImage::from_raw(width, height, rgb)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid RGB frame"))
+    let image = image::RgbImage::from_raw(width, height, rgb)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid RGB frame"))?;
+    Ok((image, retain_preview.then_some(pixels)))
 }
 
-fn rgb_from_bgra(pixels: &Pixels) -> io::Result<image::RgbImage> {
-    let count = valid_pixel_count(pixels)?;
-    let mut rgb = Vec::with_capacity(count * 3);
-    for pixel in pixels.data.as_chunks::<4>().0 {
-        rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+/// 旋转 90° 或 270°。分批读取相邻行，让每次写入的目标像素连续。
+fn quarter_turn<T>(
+    pixels: &Pixels,
+    turns: u8,
+    mirror: bool,
+    target: &mut [T],
+    convert: impl Fn([u8; 4]) -> T,
+) {
+    let w = pixels.width as usize;
+    let h = pixels.height as usize;
+    let source = pixels.data.as_chunks::<4>().0;
+    debug_assert!(matches!(turns, 1 | 3));
+    // 镜像发生在旋转之前，因此改变的是输出行顺序。
+    let reverse_rows = (turns == 3) != mirror;
+    const BLOCK: usize = 16;
+    for y0 in (0..h).step_by(BLOCK) {
+        let y1 = (y0 + BLOCK).min(h);
+        for x in 0..w {
+            let out_y = if reverse_rows { w - 1 - x } else { x };
+            for y in y0..y1 {
+                let pos = out_y * h + if turns == 1 { h - 1 - y } else { y };
+                target[pos] = convert(source[y * w + x]);
+            }
+        }
     }
-    image::RgbImage::from_raw(pixels.width, pixels.height, rgb)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid RGB frame"))
 }
 
 fn image_to_pixels(image: DynamicImage) -> Pixels {
@@ -3016,6 +3005,62 @@ mod tests {
             "bottom pixel should be red: {bottom:?}"
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn photo_conversion_preserves_colors_alpha_and_block_edges() {
+        for (w, h) in [(1, 1), (1, 17), (7, 16), (13, 35)] {
+            let frame = Pixels {
+                width: w,
+                height: h,
+                data: (0..w * h * 4).map(|i| (i * 53 + i / 5) as u8).collect(),
+            };
+            for turns in [0, 1, 2, 3, 4, 255] {
+                for mirror in [false, true] {
+                    let mut expected = bgra_to_rgba(&frame).unwrap();
+                    if mirror {
+                        image::imageops::flip_horizontal_in_place(&mut expected);
+                    }
+                    let expected = match turns % 4 {
+                        1 => image::imageops::rotate90(&expected),
+                        2 => image::imageops::rotate180(&expected),
+                        3 => image::imageops::rotate270(&expected),
+                        _ => expected,
+                    };
+                    let original = frame.clone();
+                    let address = original.data.as_ptr();
+                    let (image, preview) = prepare_photo(original, turns, mirror, true).unwrap();
+                    let preview = preview.unwrap();
+                    if turns.is_multiple_of(2) {
+                        assert_eq!(preview.data.as_ptr(), address);
+                    }
+                    assert_eq!(bgra_to_rgba(&preview).unwrap(), expected);
+                    assert_eq!(image, DynamicImage::ImageRgba8(expected).into_rgb8());
+                    let (jpeg_only, none) =
+                        prepare_photo(frame.clone(), turns, mirror, false).unwrap();
+                    assert!(none.is_none());
+                    assert_eq!(jpeg_only, image);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_frame_is_rejected_before_rotation_or_allocation() {
+        for (width, height, length) in [(0, 0, 0), (3, 2, 23), (3, 2, 25), (u32::MAX, u32::MAX, 0)]
+        {
+            for retain in [false, true] {
+                for turns in 0..4 {
+                    let pixels = Pixels {
+                        width,
+                        height,
+                        data: vec![0; length],
+                    };
+                    let error = prepare_photo(pixels, turns, true, retain).unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                }
+            }
+        }
     }
 
     #[test]
