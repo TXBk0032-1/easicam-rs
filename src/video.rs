@@ -271,19 +271,25 @@ impl Engine {
                 .target
                 .Lock(&whole, WICBitmapLockRead.0 as u32)
                 .map_err(failed)?;
-            let stride = lock.GetStride().map_err(failed)? as usize;
+            let stride = i32::try_from(lock.GetStride().map_err(failed)?).map_err(failed)?;
             let mut size = 0u32;
             let mut data = std::ptr::null_mut();
             lock.GetDataPointer(&mut size, &mut data).map_err(failed)?;
-            let row = pw as usize * 4;
-            if data.is_null() || stride < row || (size as usize) < stride * (ph as usize - 1) + row
-            {
-                return Err(failed("画面缓冲区不完整"));
-            }
-            let src = std::slice::from_raw_parts(data, size as usize);
-            let mut out = Vec::with_capacity(row * ph as usize);
-            for y in 0..ph as usize {
-                out.extend_from_slice(&src[y * stride..y * stride + row]);
+            let (row, len) =
+                crate::frame_layout::packed_layout(pw, ph).ok_or_else(|| failed("画面尺寸无效"))?;
+            // 已锁定整个 BGRA 位图。只读取每行有效像素，不借用可能未初始化的填充。
+            let src = crate::frame_layout::PixelRows::from_raw(
+                data,
+                size as usize,
+                0,
+                stride,
+                row as usize,
+                ph as usize,
+            )
+            .ok_or_else(|| failed("画面缓冲区不完整"))?;
+            let mut out = Vec::with_capacity(len);
+            for y in 0..src.height() {
+                out.extend_from_slice(src.row(y));
             }
             // Opaque, whatever the decoder left in alpha.
             for px in out.as_chunks_mut::<4>().0 {

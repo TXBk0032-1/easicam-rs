@@ -8,9 +8,12 @@
 //!
 //! Source Reader 异步返回样本，解码及设备控制仍在采集线程进行。
 
+pub(crate) mod buffer;
 mod dual;
+use self::buffer::LockedFrame;
 use crate::camera::{self, Format, Subtype};
 use crate::device_control::{self, LightState, PictureMode};
+use crate::frame_layout::PixelRows;
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
@@ -654,17 +657,8 @@ impl Reader {
     ) -> Read {
         let decoded = unsafe {
             sample.ConvertToContiguousBuffer().and_then(|buf| {
-                let mut data = std::ptr::null_mut();
-                let mut len = 0;
-                buf.Lock(&mut data, None, Some(&mut len))?;
-                let jpeg = if data.is_null() {
-                    &[][..]
-                } else {
-                    std::slice::from_raw_parts(data, len as usize)
-                };
-                let decoded = wic.decode(jpeg, self.width, self.height, out);
-                buf.Unlock()?;
-                decoded
+                // MJPEG 是连续的压缩字节流，WIC 的所有对象在回调返回前销毁。
+                buffer::with_bytes(buf, |jpeg| wic.decode(jpeg, self.width, self.height, out))?
             })
         };
         match decoded {
@@ -706,19 +700,10 @@ impl Reader {
         let copied = unsafe {
             sample.ConvertToContiguousBuffer().and_then(|buf| {
                 let locked = LockedFrame::new(buf, stride, self.height)?;
-                if locked.start.is_null() || locked.len == 0 {
-                    return Ok(false);
-                }
-                let src = std::slice::from_raw_parts(locked.start, locked.len);
-                Ok(convert_yuy2(
-                    src,
-                    locked.row0,
-                    locked.stride,
-                    self.width as usize,
-                    self.height as usize,
-                    color,
-                    out,
-                ))
+                // yuy2_layout 已验证每像素两字节，且本帧输出格式与协商尺寸相同。
+                Ok(locked
+                    .rows(self.width as usize * 2, self.height as usize)
+                    .is_some_and(|rows| convert_rows(&rows, color, out)))
             })
         };
         match copied {
@@ -832,80 +817,6 @@ unsafe fn yuy2_layout(t: &IMFMediaType) -> Result<(u32, u32, i32)> {
     }
 }
 
-/// Own the lock so every early return also releases the decoder's buffer.
-struct LockedFrame {
-    buffer: IMFMediaBuffer,
-    two_d: Option<IMF2DBuffer2>,
-    start: *mut u8,
-    len: usize,
-    row0: usize,
-    stride: i32,
-}
-
-impl LockedFrame {
-    unsafe fn new(buffer: IMFMediaBuffer, stride: i32, height: u32) -> Result<Self> {
-        unsafe {
-            let mut start = std::ptr::null_mut();
-            let mut len = 0;
-            match buffer.cast::<IMF2DBuffer2>() {
-                Ok(two_d) => {
-                    let mut scanline = std::ptr::null_mut();
-                    let mut pitch = 0;
-                    two_d.Lock2DSize(
-                        MF2DBuffer_LockFlags_Read,
-                        &mut scanline,
-                        &mut pitch,
-                        &mut start,
-                        &mut len,
-                    )?;
-                    // Validate addresses before constructing a slice. The converter also
-                    // verifies that every row lies inside the returned allocation.
-                    let row0 = (scanline as usize)
-                        .checked_sub(start as usize)
-                        .unwrap_or(usize::MAX);
-                    Ok(Self {
-                        buffer,
-                        two_d: Some(two_d),
-                        start,
-                        len: len as usize,
-                        row0,
-                        stride: pitch,
-                    })
-                }
-                _ => {
-                    buffer.Lock(&mut start, None, Some(&mut len))?;
-                    let row0 = if stride < 0 {
-                        (stride.unsigned_abs() as usize)
-                            .saturating_mul(height.saturating_sub(1) as usize)
-                    } else {
-                        0
-                    };
-                    Ok(Self {
-                        buffer,
-                        two_d: None,
-                        start,
-                        len: len as usize,
-                        row0,
-                        stride,
-                    })
-                }
-            }
-        }
-    }
-}
-
-impl Drop for LockedFrame {
-    fn drop(&mut self) {
-        unsafe {
-            if let Some(two_d) = &self.two_d {
-                let _ = two_d.Unlock2D();
-            } else {
-                let _ = self.buffer.Unlock();
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 struct YuvColor {
     bt709: bool,
@@ -929,8 +840,7 @@ impl YuvColor {
     }
 }
 
-/// Check all source/destination bounds before writing any pixel. YUY2 packs two
-/// pixels as Y0 U Y1 V. Matrix/range follow the negotiated decoder media type.
+/// DirectShow 的连续样本和 Media Foundation 的二维表面共用逐行转换。
 fn convert_yuy2(
     src: &[u8],
     row0: usize,
@@ -943,43 +853,28 @@ fn convert_yuy2(
     let Some(row) = width.checked_mul(2) else {
         return false;
     };
-    let Some(dst_row) = width.checked_mul(4) else {
+    PixelRows::from_slice(src, row0, stride, row, height)
+        .is_some_and(|rows| convert_rows(&rows, color, out))
+}
+
+fn convert_rows(src: &PixelRows<'_>, color: YuvColor, out: &mut [u8]) -> bool {
+    // 每四个源字节构成一对 YUY2 像素。写第一行前先验证完整目标范围。
+    let Some(dst_row) = src.row_bytes().checked_mul(2) else {
         return false;
     };
-    let pitch = stride.unsigned_abs() as usize;
-    if width == 0 || !width.is_multiple_of(2) || height == 0 || pitch < row {
-        return false;
-    }
-    let Some(span) = pitch.checked_mul(height - 1) else {
-        return false;
-    };
-    let last = if stride < 0 {
-        row0.checked_sub(span)
-    } else {
-        row0.checked_add(span)
-    };
-    let Some(last) = last else {
-        return false;
-    };
-    if row0
-        .max(last)
-        .checked_add(row)
-        .is_none_or(|n| n > src.len())
-        || dst_row.checked_mul(height).is_none_or(|n| n > out.len())
+    if !src.row_bytes().is_multiple_of(4)
+        || dst_row
+            .checked_mul(src.height())
+            .is_none_or(|n| n > out.len())
     {
         return false;
     }
     let k = crate::yuy2::Coeffs::new(color.bt709, color.full_range);
     let path = crate::yuy2::Path::detect();
-    for y in 0..height {
-        let sy = if stride < 0 {
-            row0 - y * pitch
-        } else {
-            row0 + y * pitch
-        };
+    for y in 0..src.height() {
         crate::yuy2::row(
             path,
-            &src[sy..sy + row],
+            src.row(y),
             &mut out[y * dst_row..(y + 1) * dst_row],
             k,
         );
@@ -1153,29 +1048,6 @@ mod tests {
         assert!(out[0] <= 3 && out[1] <= 3 && out[2] >= 253);
     }
 
-    #[test]
-    fn media_foundation_buffer_lock_uses_actual_pitch_and_unlocks() {
-        let _mf = MfThread::init().unwrap();
-        unsafe {
-            let buffer = MFCreate2DMediaBuffer(6, 2, MFVideoFormat_YUY2.data1, false).unwrap();
-            let two_d = buffer.cast::<IMF2DBuffer2>().unwrap();
-            let locked = LockedFrame::new(buffer, 12, 2).unwrap();
-            assert!(locked.stride >= 12);
-            assert!(locked.row0 + locked.stride as usize + 12 <= locked.len);
-            drop(locked);
-            // A second lock after guard destruction must still succeed.
-            let mut scanline = std::ptr::null_mut();
-            let mut pitch = 0;
-            two_d.Lock2D(&mut scanline, &mut pitch).unwrap();
-            two_d.Unlock2D().unwrap();
-            let flat = MFCreateMemoryBuffer(8).unwrap();
-            flat.SetCurrentLength(8).unwrap();
-            let locked = LockedFrame::new(flat, -4, 2).unwrap();
-            assert_eq!(locked.row0, 4);
-            assert_eq!(locked.len, 8);
-        }
-    }
-
     /// 使用生成的 MJPEG AVI 测试异步回调和 YUY2 转换。
     /// EASICAM_MJPEG_FIXTURE=<path> cargo test --release mjpeg_reader -- --ignored --nocapture
     #[test]
@@ -1227,18 +1099,9 @@ mod tests {
                 };
                 let buffer = sample.ConvertToContiguousBuffer().unwrap();
                 let locked = LockedFrame::new(buffer, stride, height).unwrap();
-                assert!(!locked.start.is_null());
-                let src = std::slice::from_raw_parts(locked.start, locked.len);
+                let rows = locked.rows(width as usize * 2, height as usize).unwrap();
                 let start = Instant::now();
-                assert!(convert_yuy2(
-                    src,
-                    locked.row0,
-                    locked.stride,
-                    width as usize,
-                    height as usize,
-                    color,
-                    &mut out
-                ));
+                assert!(convert_rows(&rows, color, &mut out));
                 conversion_time += start.elapsed();
                 assert!(out.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
                 assert!(

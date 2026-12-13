@@ -2,6 +2,8 @@
 
 use super::win7_reader::{read_sample, select_output, set_position};
 use super::{Info, PAGE, WAIT, failed, fit};
+use crate::frame_layout::PixelRows;
+use crate::mf::buffer::LockedFrame;
 use crate::storage::Pixels;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -196,19 +198,15 @@ impl FrameLayout {
 
     fn frame(self, sample: &IMFSample) -> io::Result<Pixels> {
         let buffer = unsafe { sample.ConvertToContiguousBuffer() }.map_err(failed)?;
-        let locked = LockedBuffer::new(&buffer)?;
-        self.render(locked.bytes()?)
+        let locked = LockedFrame::flat(buffer, self.stride, self.height).map_err(failed)?;
+        // 每种协商成功的 RGB 格式都有确定的有效行宽，位图行尾填充不参与缩放。
+        let rows = unsafe { locked.rows(self.width * self.bytes_per_pixel, self.height) }
+            .ok_or_else(|| failed("视频画面缓冲区不完整"))?;
+        self.render(&rows)
     }
 
-    fn render(self, src: &[u8]) -> io::Result<Pixels> {
-        let row = self.width * self.bytes_per_pixel;
-        let pitch = self.stride.unsigned_abs() as usize;
-        if pitch < row
-            || pitch
-                .checked_mul(self.height - 1)
-                .and_then(|bytes| bytes.checked_add(row))
-                .is_none_or(|bytes| bytes > src.len())
-        {
+    fn render(self, src: &PixelRows<'_>) -> io::Result<Pixels> {
+        if src.height() != self.height || src.row_bytes() != self.width * self.bytes_per_pixel {
             return Err(failed("视频画面缓冲区不完整"));
         }
         let (page_width, page_height) = (self.page.0 as usize, self.page.1 as usize);
@@ -230,12 +228,7 @@ impl FrameLayout {
             .collect();
         for y in 0..height {
             let source_y = (y as u64 * self.height as u64 / height as u64) as usize;
-            let storage_y = if self.stride < 0 {
-                self.height - 1 - source_y
-            } else {
-                source_y
-            };
-            let src_row = &src[storage_y * pitch..storage_y * pitch + row];
+            let src_row = src.row(source_y);
             let dest_row = (top + y) * page_width + left;
             for (pixel, &column) in out[dest_row..dest_row + width]
                 .iter_mut()
@@ -249,40 +242,6 @@ impl FrameLayout {
             width: self.page.0,
             height: self.page.1,
         })
-    }
-}
-
-struct LockedBuffer<'a> {
-    buffer: &'a IMFMediaBuffer,
-    start: *mut u8,
-    len: usize,
-}
-
-impl<'a> LockedBuffer<'a> {
-    fn new(buffer: &'a IMFMediaBuffer) -> io::Result<Self> {
-        let (mut start, mut len) = (std::ptr::null_mut(), 0);
-        // Lock 返回连续缓冲区，行距取自协商后的媒体类型。
-        unsafe { buffer.Lock(&mut start, None, Some(&mut len)) }.map_err(failed)?;
-        Ok(Self {
-            buffer,
-            start,
-            len: len as usize,
-        })
-    }
-
-    fn bytes(&self) -> io::Result<&[u8]> {
-        if self.start.is_null() || self.len > isize::MAX as usize {
-            return Err(failed("视频画面缓冲区无效"));
-        }
-        Ok(unsafe { std::slice::from_raw_parts(self.start, self.len) })
-    }
-}
-
-impl Drop for LockedBuffer<'_> {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = self.buffer.Unlock();
-        }
     }
 }
 
@@ -301,7 +260,8 @@ mod tests {
             page: PAGE,
         };
         let source = [10, 20, 30, 0, 40, 50, 60];
-        let frame = layout.render(&source).unwrap();
+        let rows = PixelRows::from_slice(&source, 4, -4, 3, 2).unwrap();
+        let frame = layout.render(&rows).unwrap();
         let row = PAGE.0 as usize;
         let pixels = frame.data.as_chunks::<4>().0;
         assert_eq!(pixels[0], [0, 0, 0, 255]);
@@ -310,7 +270,7 @@ mod tests {
             pixels[(PAGE.1 as usize - 1) * row + row / 2],
             [10, 20, 30, 255]
         );
-        assert!(layout.render(&source[..6]).is_err());
+        assert!(PixelRows::from_slice(&source[..6], 4, -4, 3, 2).is_none());
     }
 
     #[test]
@@ -335,7 +295,8 @@ mod tests {
             }
         }
 
-        let frame = layout.render(&source).unwrap();
+        let rows = PixelRows::from_slice(&source, 0, 16, 16, 3).unwrap();
+        let frame = layout.render(&rows).unwrap();
         assert_eq!((frame.width, frame.height), super::super::THUMBNAIL_PAGE);
         let pixel = |x: usize, y: usize| {
             let at = (y * frame.width as usize + x) * 4;

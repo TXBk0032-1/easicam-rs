@@ -227,17 +227,14 @@ impl PcmLayout {
 
 unsafe fn copy_sample(sample: &IMFSample, block: usize) -> io::Result<Vec<u8>> {
     let buffer = unsafe { sample.ConvertToContiguousBuffer() }.map_err(failed)?;
-    let (mut source, mut max, mut len) = (null_mut(), 0, 0);
-    unsafe { buffer.Lock(&mut source, Some(&mut max), Some(&mut len)) }.map_err(failed)?;
-    let bytes = if len == 0 {
-        Ok(Vec::new())
-    } else if source.is_null() || len > max || !(len as usize).is_multiple_of(block) {
-        Err(failed("音频缓冲区不完整"))
-    } else {
-        Ok(unsafe { std::slice::from_raw_parts(source, len as usize) }.to_vec())
-    };
-    unsafe { buffer.Unlock() }.map_err(failed)?;
-    bytes
+    // PCM 的当前长度只包含连续的样本字节，整块复制前还要验证采样对齐。
+    unsafe {
+        crate::mf::buffer::with_bytes(buffer, |bytes| {
+            (block != 0 && bytes.len().is_multiple_of(block)).then(|| bytes.to_vec())
+        })
+    }
+    .map_err(failed)?
+    .ok_or_else(|| failed("音频缓冲区不完整"))
 }
 
 fn scale_pcm(data: &mut [u8], width: usize, gain: f64) {
