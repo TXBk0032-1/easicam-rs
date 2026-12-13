@@ -23,10 +23,19 @@ impl Wic {
         Ok(Self { factory })
     }
 
-    /// Decode `jpeg` into `out` as `width`×`height` BGRA, rows top-down with no
-    /// padding. `Ok(false)`, with `out` untouched, when the frame is another size or
-    /// `out` is too small.
+    /// 将 JPEG 解码为自顶向下的 BGRA。尺寸不符、超出 WIC 上限或输出过小时
+    /// 返回 Ok(false)，不写入输出缓冲区。
     pub fn decode(&self, jpeg: &[u8], width: u32, height: u32, out: &mut [u8]) -> Result<bool> {
+        // windows-rs 在两个接口内部都会将切片长度转换为 UINT 并解包。
+        if jpeg.is_empty() || u32::try_from(jpeg.len()).is_err() {
+            return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+        }
+        let Some((pitch, len)) = crate::frame_layout::packed_layout(width, height) else {
+            return Ok(false);
+        };
+        if u32::try_from(len).is_err() || len > out.len() {
+            return Ok(false);
+        }
         unsafe {
             let stream = self.factory.CreateStream()?;
             stream.InitializeFromMemory(jpeg)?;
@@ -38,8 +47,7 @@ impl Wic {
             let frame = decoder.GetFrame(0)?;
             let (mut w, mut h) = (0, 0);
             frame.GetSize(&mut w, &mut h)?;
-            let len = width as usize * height as usize * 4;
-            if (w, h) != (width, height) || out.len() < len {
+            if (w, h) != (width, height) {
                 return Ok(false);
             }
             let converter = self.factory.CreateFormatConverter()?;
@@ -51,7 +59,7 @@ impl Wic {
                 0.0,
                 WICBitmapPaletteTypeCustom,
             )?;
-            converter.CopyPixels(std::ptr::null(), width * 4, &mut out[..len])?;
+            converter.CopyPixels(std::ptr::null(), pitch, &mut out[..len])?;
             Ok(true)
         }
     }
@@ -142,6 +150,10 @@ mod tests {
         com();
         let wic = Wic::new().unwrap();
         let mut out = vec![7; 64 * 48 * 4];
+        for (w, h) in [(0, 1), (u32::MAX, u32::MAX), (65536, 16384)] {
+            // 即使输入无效也应先拒绝无法表示的布局，无需调用系统解码器。
+            assert!(!wic.decode(&[1], w, h, &mut out).unwrap());
+        }
         assert!(!wic.decode(&sample(32, 48), 64, 48, &mut out).unwrap());
         assert!(
             !wic.decode(&sample(64, 48), 64, 48, &mut out[..100])
