@@ -244,7 +244,7 @@ fn undo_returns_every_ink_step_exactly() {
                 4 => {
                     log.push("clear");
                     if !before.is_empty() {
-                        push(&mut steps, false, before.clone());
+                        push(&mut steps, false, before);
                     }
                     i.clear();
                 }

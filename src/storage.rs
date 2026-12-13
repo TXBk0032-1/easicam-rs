@@ -3233,7 +3233,7 @@ mod tests {
         assert_eq!(listed[0].id, photo.id);
         // The length is kept for the sidebar across starts.
         let reopened = Store::at(root.join("config"), store.settings()).unwrap();
-        assert_eq!(reopened.list_photos(), [photo.clone(), video.clone()]);
+        assert_eq!(reopened.list_photos(), [photo, video.clone()]);
         let registry = fs::read_to_string(root.join("config/managed-photos.json")).unwrap();
         assert_eq!(registry.matches("duration_ms").count(), 1, "{registry}");
         assert!(store.delete_photo(video.id).unwrap());
@@ -3315,7 +3315,7 @@ mod tests {
         fs::write(&old_path, b"managed").unwrap();
         registry.photos.push(ManagedPhoto {
             id: 1,
-            photo_root: settings.photo_dir.clone(),
+            photo_root: settings.photo_dir,
             relative_path: relative,
             created: Local::now() - chrono::Duration::days(181),
             width: 1,

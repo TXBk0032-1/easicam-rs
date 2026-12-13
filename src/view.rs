@@ -6400,7 +6400,7 @@ mod import_tests {
             },
         )
         .unwrap();
-        let worker = Worker::spawn(store.clone(), ViewHandle(0));
+        let worker = Worker::spawn(store, ViewHandle(0));
         let pixels = Pixels {
             width: 2,
             height: 1,
@@ -6496,7 +6496,7 @@ mod import_tests {
             .unwrap();
         // Posting to no window lands in the worker's own queue.
         let worker = Worker::spawn(store.clone(), ViewHandle(0));
-        assert!(worker.submit(Job::Import(1, vec![video.clone(), broken, sound, picture])));
+        assert!(worker.submit(Job::Import(1, vec![video, broken, sound, picture])));
         let WorkResult::Photo(1, PhotoOrigin::Import, Ok(saved)) = worker.next_result() else {
             panic!("the video first");
         };

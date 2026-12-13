@@ -1152,7 +1152,7 @@ mod tests {
         unsafe {
             let buffer = MFCreate2DMediaBuffer(6, 2, MFVideoFormat_YUY2.data1, false).unwrap();
             let two_d = buffer.cast::<IMF2DBuffer2>().unwrap();
-            let locked = LockedFrame::new(buffer.clone(), 12, 2).unwrap();
+            let locked = LockedFrame::new(buffer, 12, 2).unwrap();
             assert!(locked.stride >= 12);
             assert!(locked.row0 + locked.stride as usize + 12 <= locked.len);
             drop(locked);
