@@ -423,7 +423,11 @@ impl Search {
 // 轻度高斯模糊下，细宽梯度比减去 1 的倒数近似随边缘扩散方差线性变化。
 // 比值太接近 1 时，噪声会被倒数放大，放弃估算。
 fn spread(s: Sample) -> Option<f32> {
-    (s.sharpness >= 1.03 && !s.severe).then(|| 1. / (s.sharpness - 1.))
+    if s.sharpness >= 1.03 && !s.severe {
+        Some(1. / (s.sharpness - 1.))
+    } else {
+        None
+    }
 }
 
 /// 设起点距峰值 d 步，模糊量为 base + k*d²，试探一步后为 base + k*(d-1)²。

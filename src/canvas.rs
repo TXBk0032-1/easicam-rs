@@ -367,7 +367,11 @@ pub(crate) fn stroke_outline_chunk(
 fn direction(a: Pt, b: Pt) -> Option<Pt> {
     let (x, y) = (b.0 - a.0, b.1 - a.1);
     let len = x.hypot(y);
-    (len >= 1e-3).then(|| (x / len, y / len))
+    if len >= 1e-3 {
+        Some((x / len, y / len))
+    } else {
+        None
+    }
 }
 
 /// One stretch of [`stroke_outline`]: `dir` holds its segments' directions.

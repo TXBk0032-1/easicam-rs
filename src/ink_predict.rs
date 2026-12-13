@@ -49,9 +49,9 @@ impl Axis {
             *xi = (0..3).map(|k| f[i][k] * self.x[k]).sum();
         }
         let mut fp = [[0.0; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                fp[i][j] = (0..3).map(|k| f[i][k] * self.p[k][j]).sum();
+        for (row, coefficients) in fp.iter_mut().zip(f) {
+            for (j, value) in row.iter_mut().enumerate() {
+                *value = (0..3).map(|k| coefficients[k] * self.p[k][j]).sum();
             }
         }
         let mut p = [[0.0; 3]; 3];
