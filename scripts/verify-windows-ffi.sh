@@ -33,4 +33,5 @@ for model in '' '-Zmiri-tree-borrows'; do
     "$sysroot/bin/miri" --sysroot "$MIRI_SYSROOT" --edition=2024 --test \
         -Zmiri-strict-provenance $model "$suite"
 done
-kani-driver "$suite" --output-format terse
+# 独立编译时告知 rustc 这些生产模块还包含普通测试，保持测试与证明分开运行。
+RUSTFLAGS="--check-cfg=cfg(test)" kani-driver "$suite" --output-format terse
