@@ -1,6 +1,7 @@
 //! 用 Direct2D 绘制 D3D11 动态纹理。首次直播时在实际画面上比较
 //! `Map(WRITE_DISCARD)` 与 `CopyFromMemory`，选用上传更快的一种。
 
+use crate::frame_layout::{bgra, mapped_span, packed_layout};
 use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -18,31 +19,26 @@ const BGRA: D2D1_PIXEL_FORMAT = D2D1_PIXEL_FORMAT {
     alphaMode: D2D1_ALPHA_MODE_IGNORE,
 };
 
+/// 直播纹理和单线程 D2D 视图留在创建它们的渲染线程。
+///
+/// ```compile_fail
+/// fn detach(texture: easicam::live_texture::LiveTexture) {
+///     std::thread::spawn(move || drop(texture.bitmap));
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn send(texture: easicam::live_texture::LiveTexture) {
+///     std::thread::spawn(move || drop(texture));
+/// }
+/// ```
 pub struct LiveTexture {
     context: ID3D11DeviceContext,
     texture: ID3D11Texture2D,
-    pub bitmap: ID2D1Bitmap1,
+    bitmap: ID2D1Bitmap1,
     width: u32,
     height: u32,
-    // The immediate context and single-threaded D2D view belong to this thread.
     _thread: PhantomData<Rc<()>>,
-}
-
-fn packed_layout(width: u32, height: u32) -> Option<(usize, usize)> {
-    let row = usize::try_from(width).ok()?.checked_mul(4)?;
-    let len = row.checked_mul(usize::try_from(height).ok()?)?;
-    (row != 0 && len != 0 && len <= isize::MAX as usize).then_some((row, len))
-}
-
-fn mapped_span(row: usize, height: usize, pitch: usize) -> Option<usize> {
-    if row == 0 || pitch < row {
-        return None;
-    }
-    let span = height
-        .checked_sub(1)?
-        .checked_mul(pitch)?
-        .checked_add(row)?;
-    (span <= isize::MAX as usize).then_some(span)
 }
 
 struct MappedTexture<'a> {
@@ -53,15 +49,13 @@ struct MappedTexture<'a> {
 
 impl Drop for MappedTexture<'_> {
     fn drop(&mut self) {
-        // SAFETY: the guard is constructed only after a successful Map of this
-        // exact subresource and owns its matching Unmap.
+        // 只在同一子资源映射成功后构造守卫，由守卫唯一负责解除映射。
         unsafe { self.context.Unmap(self.texture, 0) };
     }
 }
 
 impl LiveTexture {
-    /// A `width`×`height` BGRA texture on `device`, drawable through `ctx`, which
-    /// must be a Direct2D context on that same device.
+    /// 在渲染线程上创建 BGRA 纹理，D2D 上下文须属于同一设备。
     pub fn new(
         device: &ID3D11Device,
         ctx: &ID2D1DeviceContext,
@@ -112,18 +106,21 @@ impl LiveTexture {
         }
     }
 
-    /// Dimensions of the allocated texture.
+    /// 仅供窗口渲染器在创建线程内借用。
+    pub(crate) fn bitmap(&self) -> &ID2D1Bitmap1 {
+        &self.bitmap
+    }
+
+    /// 实际分配的纹理尺寸。
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
 
-    /// Replace the picture with `bgra`: top-down rows of `width * 4` bytes.
-    pub fn upload(&self, bgra: &[u8]) -> Result<()> {
-        let (row, len) = packed_layout(self.width, self.height)
+    /// 上传自顶向下紧密排列的 BGRA 像素。
+    pub fn upload(&self, pixels: &[u8]) -> Result<()> {
+        let (row, bgra) = bgra(self.width, self.height, pixels)
             .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
-        let bgra = bgra
-            .get(..len)
-            .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
+        let row = row as usize;
         let height = self.height as usize;
         let mut data = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
@@ -145,13 +142,11 @@ impl LiveTexture {
             return Err(E_UNEXPECTED.into());
         }
         let dst = mapped.data.pData.cast::<u8>();
-        // SAFETY: the successful Map is kept alive by the guard. The private
-        // dimensions are those used to allocate this texture; RowPitch comes
-        // from that mapping. Both the source range and the last destination
-        // row's end have been checked, and the Rust slice does not alias it.
+        // 守卫保持映射有效。源切片和映射不重叠，已按创建尺寸和实际行距
+        // 检查源数据及目标末行边界。逐行复制时不写行尾填充。
         unsafe {
             if pitch == row {
-                std::ptr::copy_nonoverlapping(bgra.as_ptr(), dst, len);
+                std::ptr::copy_nonoverlapping(bgra.as_ptr(), dst, bgra.len());
             } else {
                 for (y, src) in bgra.chunks_exact(row).enumerate() {
                     std::ptr::copy_nonoverlapping(src.as_ptr(), dst.add(y * pitch), row);
@@ -467,18 +462,6 @@ mod tests {
         let mut c = UploadChoice::new(None);
         c.refuse(Upload::Texture);
         assert_eq!(c.next(), Upload::Copy);
-    }
-
-    #[test]
-    fn validates_packed_and_mapped_layouts() {
-        assert_eq!(packed_layout(37, 21), Some((148, 3108)));
-        assert_eq!(packed_layout(0, 21), None);
-        assert_eq!(packed_layout(37, 0), None);
-        assert_eq!(packed_layout(u32::MAX, u32::MAX), None);
-        assert_eq!(mapped_span(148, 21, 160), Some(3348));
-        assert_eq!(mapped_span(148, 21, 147), None);
-        assert_eq!(mapped_span(148, 0, 160), None);
-        assert_eq!(mapped_span(148, 2, isize::MAX as usize), None);
     }
 
     #[test]

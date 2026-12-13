@@ -27,6 +27,8 @@ mod device_path;
 pub mod diagnostics;
 pub mod doc_scan;
 pub mod enhance;
+#[cfg(any(windows, test))]
+mod frame_layout;
 pub mod icons;
 pub mod ink_predict;
 pub mod ipc;

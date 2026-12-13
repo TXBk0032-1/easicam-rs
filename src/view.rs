@@ -109,6 +109,34 @@ pub struct Frame {
     pub height: u32,
 }
 
+impl Frame {
+    fn bgra(&self) -> Result<(u32, &[u8])> {
+        crate::frame_layout::bgra(self.width, self.height, &self.data)
+            .ok_or_else(|| E_INVALIDARG.into())
+    }
+
+    /// 两处 GDI 绘图共用同一份经过验证的位图头和有效像素范围。
+    fn dib(&self) -> Option<(BITMAPINFO, &[u8])> {
+        let (_, data) = self.bgra().ok()?;
+        let header = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: i32::try_from(self.width).ok()?,
+            biHeight: -i32::try_from(self.height).ok()?,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        Some((
+            BITMAPINFO {
+                bmiHeader: header,
+                ..Default::default()
+            },
+            data,
+        ))
+    }
+}
+
 pub struct LiveFrame {
     pub(crate) frame: Frame,
     pub(crate) corrected: bool,
@@ -4282,7 +4310,7 @@ impl D2d {
         let live = self
             .live
             .as_ref()
-            .map_or(0, |texture| bytes(&texture.bitmap))
+            .map_or(0, |texture| bytes(texture.bitmap()))
             + self
                 .copied
                 .as_ref()
@@ -4461,7 +4489,9 @@ impl D2d {
             self.bind_target()
         }
     }
-    unsafe fn bitmap_for(ctx: &ID2D1DeviceContext, f: &Frame) -> Result<ID2D1Bitmap1> {
+    fn bitmap_for(ctx: &ID2D1DeviceContext, f: &Frame) -> Result<ID2D1Bitmap1> {
+        let (pitch, data) = f.bgra()?;
+        // 此格式每个像素占四字节。创建时直接复制已校验的全部行。
         unsafe {
             let p = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: BGRA_IGNORE,
@@ -4469,21 +4499,30 @@ impl D2d {
                 dpiY: 96.0,
                 ..Default::default()
             };
-            let b = ctx.CreateBitmap(
+            ctx.CreateBitmap(
                 D2D_SIZE_U {
                     width: f.width,
                     height: f.height,
                 },
-                None,
-                0,
+                Some(data.as_ptr().cast()),
+                pitch,
                 &p,
-            )?;
-            b.CopyFromMemory(None, f.data.as_ptr() as *const _, f.width * 4)?;
-            Ok(b)
+            )
         }
     }
 
-    unsafe fn upload_asset(
+    fn update_bitmap(bitmap: &ID2D1Bitmap1, frame: &Frame) -> Result<()> {
+        let (pitch, data) = frame.bgra()?;
+        // 目标矩形为空时 D2D 按目标位图的实际尺寸读取，不能只依赖缓存的尺寸。
+        let size = unsafe { bitmap.GetPixelSize() };
+        if (size.width, size.height) != (frame.width, frame.height) {
+            return Err(E_INVALIDARG.into());
+        }
+        // 缓存位图均由 bitmap_for 创建，像素格式固定为 BGRA。
+        unsafe { bitmap.CopyFromMemory(None, data.as_ptr().cast(), pitch) }
+    }
+
+    fn upload_asset(
         &self,
         id: u64,
         frame: &Frame,
@@ -4491,14 +4530,10 @@ impl D2d {
     ) -> Result<AssetBitmap> {
         let preview = bitmap_preview(frame, self.max_bitmap_size);
         let pixels = preview.as_ref().unwrap_or(frame);
-        let result = unsafe {
-            if let Some(bitmap) = previous {
-                bitmap
-                    .CopyFromMemory(None, pixels.data.as_ptr().cast(), pixels.width * 4)
-                    .map(|()| bitmap.clone())
-            } else {
-                Self::bitmap_for(&self.ctx, pixels)
-            }
+        let result = if let Some(bitmap) = previous {
+            Self::update_bitmap(bitmap, pixels).map(|()| bitmap.clone())
+        } else {
+            Self::bitmap_for(&self.ctx, pixels)
         };
         let bitmap = match result {
             Ok(bitmap) => Some(bitmap),
@@ -4523,46 +4558,51 @@ impl D2d {
     }
 
     /// 更新指定的上传资源。新建资源的耗时不计入测速。
-    unsafe fn upload_live(&mut self, f: &Frame, way: Upload, stale: bool) -> Result<bool> {
+    fn upload_live(&mut self, f: &Frame, way: Upload, stale: bool) -> Result<bool> {
         let fresh;
-        unsafe {
-            match way {
-                Upload::Texture => {
-                    fresh = self.live.is_none();
-                    if fresh {
-                        self.live = Some(LiveTexture::new(
-                            &self.device,
-                            &self.ctx,
-                            f.width,
-                            f.height,
-                        )?);
-                    }
-                    let live = self.live.as_ref().unwrap();
-                    if fresh || stale {
-                        live.upload(&f.data)?;
-                    }
-                    self.bitmap = Some((live.bitmap.clone(), f.width, f.height));
+        match way {
+            Upload::Texture => {
+                fresh = self
+                    .live
+                    .as_ref()
+                    .is_none_or(|live| live.dimensions() != (f.width, f.height));
+                if fresh {
+                    self.live = Some(LiveTexture::new(
+                        &self.device,
+                        &self.ctx,
+                        f.width,
+                        f.height,
+                    )?);
                 }
-                Upload::Copy => {
-                    fresh = self.copied.is_none();
-                    if fresh {
-                        self.copied = Some((Self::bitmap_for(&self.ctx, f)?, f.width, f.height));
-                    } else if stale {
-                        self.copied.as_ref().unwrap().0.CopyFromMemory(
-                            None,
-                            f.data.as_ptr() as *const _,
-                            f.width * 4,
-                        )?;
-                    }
-                    self.bitmap = self.copied.clone();
+                let live = self.live.as_ref().unwrap();
+                if fresh || stale {
+                    live.upload(&f.data)?;
                 }
+                self.bitmap = Some((live.bitmap().clone(), f.width, f.height));
+            }
+            Upload::Copy => {
+                fresh = self
+                    .copied
+                    .as_ref()
+                    .is_none_or(|(_, w, h)| (*w, *h) != (f.width, f.height));
+                if fresh {
+                    self.copied = Some((Self::bitmap_for(&self.ctx, f)?, f.width, f.height));
+                } else if stale {
+                    Self::update_bitmap(&self.copied.as_ref().unwrap().0, f)?;
+                }
+                self.bitmap = self.copied.clone();
             }
         }
         self.shown_way = Some(way);
         Ok(fresh)
     }
 
-    unsafe fn show_live(&mut self, f: &Frame, upload: bool) -> Result<()> {
+    fn show_live(&mut self, f: &Frame, upload: bool) -> Result<()> {
+        // 坏帧不能被当作显卡故障，不能污染测速结果或触发另一条上传路径。
+        if f.bgra().is_err() {
+            self.clear_live();
+            return Ok(());
+        }
         if self
             .bitmap
             .as_ref()
@@ -4578,7 +4618,7 @@ impl D2d {
             let way = self.upload_choice.next();
             let stale = upload || self.shown_way != Some(way);
             let started = (upload && self.upload_choice.chosen().is_none()).then(Instant::now);
-            let fresh = match unsafe { self.upload_live(f, way, stale) } {
+            let fresh = match self.upload_live(f, way, stale) {
                 Ok(fresh) => fresh,
                 Err(e) if way == Upload::Texture => {
                     if e.code() == D2DERR_RECREATE_TARGET {
@@ -4822,6 +4862,7 @@ fn bitmap_preview(frame: &Frame, max_bitmap_size: u32) -> Option<Frame> {
     if longest <= max_bitmap_size {
         return None;
     }
+    let (pitch, pixels) = frame.bgra().ok()?;
     // 超过纹理上限才缩放，预览最长边最多 4096 像素。
     let limit = u64::from(max_bitmap_size.clamp(1, 4096));
     let scaled = |edge| (u64::from(edge) * limit / u64::from(longest)).max(1) as u32;
@@ -4832,10 +4873,10 @@ fn bitmap_preview(frame: &Frame, max_bitmap_size: u32) -> Option<Frame> {
         ((2 * u64::from(pos) + 1) * u64::from(from) / (2 * u64::from(to))) as usize
     };
     for y in 0..height {
-        let row = sample(y, frame.height, height) * frame.width as usize * 4;
+        let row = sample(y, frame.height, height) * pitch as usize;
         for x in 0..width {
             let at = row + sample(x, frame.width, width) * 4;
-            data.extend_from_slice(&frame.data[at..at + 4]);
+            data.extend_from_slice(&pixels[at..at + 4]);
         }
     }
     Some(Frame {
@@ -4867,20 +4908,11 @@ fn drag_thumbnail_rect(point: Point) -> Rect {
     Rect::new(point.x - 90.0, point.y - 112.0, 180.0, 120.0)
 }
 unsafe fn gdi_thumbnail(hdc: HDC, frame: &Frame, bounds: Rect) {
+    let Some((bmi, pixels)) = frame.dib() else {
+        return;
+    };
     unsafe {
         let r = fit_rect(frame.width, frame.height, bounds);
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: frame.width as i32,
-                biHeight: -(frame.height as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
         StretchDIBits(
             hdc,
             r.x as i32,
@@ -4891,7 +4923,7 @@ unsafe fn gdi_thumbnail(hdc: HDC, frame: &Frame, bounds: Rect) {
             0,
             frame.width as i32,
             frame.height as i32,
-            Some(frame.data.as_ptr().cast()),
+            Some(pixels.as_ptr().cast()),
             &bmi,
             DIB_RGB_COLORS,
             SRCCOPY,
@@ -6089,7 +6121,9 @@ unsafe fn gdi_region(
             r.right() as i32,
             r.bottom() as i32,
         );
-        if let Some(f) = frame {
+        if let Some(f) = frame
+            && let Some((bmi, pixels)) = f.dib()
+        {
             let m = transform_matrix(i, r, f.width as f32, f.height as f32);
             SetGraphicsMode(hdc, GM_ADVANCED);
             let _ = SetWorldTransform(
@@ -6103,18 +6137,6 @@ unsafe fn gdi_region(
                     eDy: m.M32,
                 },
             );
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: f.width as i32,
-                    biHeight: -(f.height as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
             SetStretchBltMode(hdc, COLORONCOLOR);
             StretchDIBits(
                 hdc,
@@ -6126,7 +6148,7 @@ unsafe fn gdi_region(
                 0,
                 f.width as i32,
                 f.height as i32,
-                Some(f.data.as_ptr() as *const _),
+                Some(pixels.as_ptr().cast()),
                 &bmi,
                 DIB_RGB_COLORS,
                 SRCCOPY,
@@ -7248,6 +7270,39 @@ mod d2d_tests {
                 assert!(!text_x.is_empty() && text_x.iter().all(|x| expected.contains(x)));
             }
         }
+    }
+
+    #[test]
+    fn direct2d_and_gdi_reject_incomplete_or_mismatched_frames() {
+        let o = unsafe { offscreen(D3D_DRIVER_TYPE_WARP, 4, 2) };
+        let mut frame = Frame {
+            width: 4,
+            height: 2,
+            data: vec![42; 32],
+        };
+        let bitmap = D2d::bitmap_for(&o.ctx, &frame).unwrap();
+        D2d::update_bitmap(&bitmap, &frame).unwrap();
+        let (info, pixels) = frame.dib().unwrap();
+        assert_eq!((info.bmiHeader.biWidth, info.bmiHeader.biHeight), (4, -2));
+        assert_eq!(pixels.len(), 32);
+        frame.data.pop();
+        assert!(frame.dib().is_none());
+        assert!(bitmap_preview(&frame, 2).is_none());
+        assert_eq!(
+            D2d::bitmap_for(&o.ctx, &frame).unwrap_err().code(),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            D2d::update_bitmap(&bitmap, &frame).unwrap_err().code(),
+            E_INVALIDARG
+        );
+        // 源自身完整，但高度与旧缓存不符，不能按整个目标位图的尺寸复制。
+        frame.height = 1;
+        assert!(frame.dib().is_some());
+        assert_eq!(
+            D2d::update_bitmap(&bitmap, &frame).unwrap_err().code(),
+            E_INVALIDARG
+        );
     }
 
     #[test]
