@@ -667,6 +667,24 @@ mod tests {
     }
 
     #[test]
+    fn calibration_waits_between_frames_and_times_out_without_writing() {
+        let now = Instant::now();
+        let mut run = CalibrationRun::new(35, 50, 0, 100, 5, now).unwrap();
+        let frame = chart(1);
+        assert_eq!(run.observe(&frame, 640, 360, now), None);
+        assert_eq!(run.observe(&frame, 640, 360, now), None);
+        assert_eq!(
+            run.observe(&frame, 640, 360, now + INTERVAL),
+            Some(Decision::Probe(45))
+        );
+        assert_eq!(
+            run.observe(&frame, 640, 360, now + Duration::from_secs(6)),
+            Some(Decision::Finish(50))
+        );
+        assert!(run.result.is_none());
+    }
+
+    #[test]
     fn fit_two_sides_and_verify_a_predicted_jump() {
         let now = Instant::now();
         let mut run = CalibrationRun::new(35, 50, 0, 100, 5, now).unwrap();

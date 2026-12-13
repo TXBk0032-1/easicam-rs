@@ -287,6 +287,7 @@ impl Touches {
     }
 
     /// 持续单指按住、且触点一直在容差内时，返回可拖动的画面和触点。
+    #[cfg(any(windows, test))]
     pub(crate) fn held_gesture(&self, hold: Duration, tolerance: f32) -> Option<(u32, u64, Point)> {
         let (id, c) = self.single_contact()?;
         (c.role == Role::Gesture
@@ -571,6 +572,7 @@ impl Touches {
     }
 
     /// 合入抬手位置。设备在抬笔时报告的零压感沿用最后一个有效值。
+    #[cfg(any(windows, test))]
     pub(crate) fn finish(
         &mut self,
         session: &mut Session,

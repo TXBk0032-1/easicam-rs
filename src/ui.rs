@@ -30,8 +30,10 @@ use palette::Palette;
 #[path = "ui_media.rs"]
 mod media;
 pub use media::{MediaAction, MediaBar, PlayState, refresh_interval};
+#[cfg(any(windows, test))]
 #[path = "ui_info.rs"]
 mod info;
+#[cfg(any(windows, test))]
 pub(crate) use info::InfoDialog;
 #[path = "ui_scan.rs"]
 mod scan;
@@ -299,7 +301,9 @@ enum Hit {
     /// 自动扫描's mode dialog: a mode, and its close button.
     ScanMode(crate::doc_scan::Kind),
     ScanClose,
+    #[cfg(any(windows, test))]
     InfoClose,
+    #[cfg(any(windows, test))]
     InfoDismiss,
     /// 退出扫描 or 重新扫描.
     ScanButton(Command),
@@ -453,6 +457,7 @@ pub struct Model {
     pub scan: Option<ScanState>,
     /// 自动扫描模式选择框是否打开。
     scan_dialog: bool,
+    #[cfg(any(windows, test))]
     info_dialog: Option<InfoDialog>,
 }
 
@@ -530,6 +535,7 @@ impl Model {
             clear_drag_progress: 0.0,
             scan: None,
             scan_dialog: false,
+            #[cfg(any(windows, test))]
             info_dialog: None,
         };
         for item in default_items() {
@@ -730,7 +736,7 @@ impl Model {
     }
 
     /// Finish the sidebar slide and popup fade at once, for still pictures.
-    #[cfg(test)]
+    #[cfg(all(windows, test))]
     pub(crate) fn settle(&mut self) {
         if let Some(t) = self.panel_transition.as_mut() {
             t.started = Instant::now() - PANEL_TRANSITION_DURATION;
@@ -1132,7 +1138,10 @@ impl Model {
         self.list_touch = None;
         self.toast = None;
         self.scan_dialog = false;
-        self.info_dialog = None;
+        #[cfg(any(windows, test))]
+        {
+            self.info_dialog = None;
+        }
     }
 
     /// Returns true if the hover highlight changed.
@@ -1408,6 +1417,7 @@ impl Model {
                 Some(Command::StartScan(kind))
             }
             Hit::ScanButton(cmd) => Some(cmd),
+            #[cfg(any(windows, test))]
             Hit::InfoClose | Hit::InfoDismiss => {
                 self.close_info_dialog();
                 None
@@ -1588,6 +1598,7 @@ impl Model {
     }
 
     fn hit_test(&self, x: f32, y: f32) -> Option<Hit> {
+        #[cfg(any(windows, test))]
         if let Some(hit) = self.info_dialog_hit(x, y) {
             return Some(hit);
         }
@@ -2000,6 +2011,7 @@ impl Model {
         let layout = self.layout();
         self.draw_base_at(c, &layout);
         self.draw_top_at(c, &layout);
+        #[cfg(any(windows, test))]
         self.draw_info_dialog(c);
     }
 

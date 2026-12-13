@@ -29,12 +29,10 @@
 //! digitizers' samples carry, as some drivers and the mouse do. It needs to
 //! run at medium integrity (see `synthetic`).
 
-mod synthetic;
-
+use crate::synthetic::{Device, app_at, in_contact, info};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use synthetic::{Device, app_at, in_contact, info};
 use windows::Win32::Foundation::{E_INVALIDARG, HMODULE, POINT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
@@ -490,7 +488,7 @@ fn summarize(seen: &[(i64, usize)], marked: i64, freq: f64) -> Result<Seen, Stri
     })
 }
 
-fn main() {
+pub(super) fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // `--frames` lists the pictures around each turn.
     let trace = args.iter().any(|a| a == "--frames");

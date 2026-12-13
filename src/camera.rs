@@ -387,6 +387,7 @@ pub(crate) fn negotiate<T, E>(
 }
 
 /// 动态模式优先选 720p，缺少时使用支持采集的最小分辨率。
+#[cfg(any(windows, test))]
 pub(crate) fn choose_dynamic_format(formats: &[Format]) -> Option<usize> {
     let size = formats
         .iter()

@@ -27,12 +27,10 @@
 //! contact would land on anything else. It needs to run at medium integrity
 //! (see `synthetic`).
 
-mod synthetic;
-
+use crate::synthetic::{Device, app_at, in_contact, info};
 use std::f32::consts::TAU;
 use std::thread::sleep;
 use std::time::Duration;
-use synthetic::{Device, app_at, in_contact, info};
 use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, HORZRES, HORZSIZE, ReleaseDC};
 use windows::Win32::UI::Controls::{POINTER_TYPE_INFO, POINTER_TYPE_INFO_0};
@@ -197,7 +195,7 @@ fn play(touches: &[Touch], pens: Option<&Pen>) -> bool {
     true
 }
 
-fn main() {
+pub(super) fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
