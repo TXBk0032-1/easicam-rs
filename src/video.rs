@@ -27,7 +27,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-#[cfg(not(target_vendor = "win7"))]
+#[cfg(any(not(target_vendor = "win7"), test))]
 use std::time::Instant;
 use windows::Win32::Foundation::RECT;
 #[cfg(not(target_vendor = "win7"))]
