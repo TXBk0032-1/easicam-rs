@@ -2,6 +2,8 @@
 //! `Map(WRITE_DISCARD)` 与 `CopyFromMemory`，选用上传更快的一种。
 
 use serde::{Deserialize, Serialize};
+use std::marker::PhantomData;
+use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, E_UNEXPECTED};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT};
@@ -20,8 +22,41 @@ pub struct LiveTexture {
     context: ID3D11DeviceContext,
     texture: ID3D11Texture2D,
     pub bitmap: ID2D1Bitmap1,
-    pub width: u32,
-    pub height: u32,
+    width: u32,
+    height: u32,
+    // The immediate context and single-threaded D2D view belong to this thread.
+    _thread: PhantomData<Rc<()>>,
+}
+
+fn packed_layout(width: u32, height: u32) -> Option<(usize, usize)> {
+    let row = usize::try_from(width).ok()?.checked_mul(4)?;
+    let len = row.checked_mul(usize::try_from(height).ok()?)?;
+    (row != 0 && len != 0 && len <= isize::MAX as usize).then_some((row, len))
+}
+
+fn mapped_span(row: usize, height: usize, pitch: usize) -> Option<usize> {
+    if row == 0 || pitch < row {
+        return None;
+    }
+    let span = height
+        .checked_sub(1)?
+        .checked_mul(pitch)?
+        .checked_add(row)?;
+    (span <= isize::MAX as usize).then_some(span)
+}
+
+struct MappedTexture<'a> {
+    context: &'a ID3D11DeviceContext,
+    texture: &'a ID3D11Texture2D,
+    data: D3D11_MAPPED_SUBRESOURCE,
+}
+
+impl Drop for MappedTexture<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the guard is constructed only after a successful Map of this
+        // exact subresource and owns its matching Unmap.
+        unsafe { self.context.Unmap(self.texture, 0) };
+    }
 }
 
 impl LiveTexture {
@@ -33,6 +68,9 @@ impl LiveTexture {
         width: u32,
         height: u32,
     ) -> Result<Self> {
+        if packed_layout(width, height).is_none() {
+            return Err(E_INVALIDARG.into());
+        }
         unsafe {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: width,
@@ -69,43 +107,56 @@ impl LiveTexture {
                 bitmap,
                 width,
                 height,
+                _thread: PhantomData,
             })
         }
     }
 
+    /// Dimensions of the allocated texture.
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     /// Replace the picture with `bgra`: top-down rows of `width * 4` bytes.
     pub fn upload(&self, bgra: &[u8]) -> Result<()> {
-        let row = self.width as usize * 4;
-        if bgra.len() < row * self.height as usize {
-            return Err(E_INVALIDARG.into());
-        }
+        let (row, len) = packed_layout(self.width, self.height)
+            .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
+        let bgra = bgra
+            .get(..len)
+            .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
+        let height = self.height as usize;
+        let mut data = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context.Map(
                 &self.texture,
                 0,
                 D3D11_MAP_WRITE_DISCARD,
                 0,
-                Some(&mut mapped),
+                Some(&mut data),
             )?;
-            let pitch = mapped.RowPitch as usize;
-            if mapped.pData.is_null() || pitch < row {
-                self.context.Unmap(&self.texture, 0);
-                return Err(E_UNEXPECTED.into());
-            }
-            let dst = mapped.pData as *mut u8;
+        }
+        let mapped = MappedTexture {
+            context: &self.context,
+            texture: &self.texture,
+            data,
+        };
+        let pitch = mapped.data.RowPitch as usize;
+        if mapped.data.pData.is_null() || mapped_span(row, height, pitch).is_none() {
+            return Err(E_UNEXPECTED.into());
+        }
+        let dst = mapped.data.pData.cast::<u8>();
+        // SAFETY: the successful Map is kept alive by the guard. The private
+        // dimensions are those used to allocate this texture; RowPitch comes
+        // from that mapping. Both the source range and the last destination
+        // row's end have been checked, and the Rust slice does not alias it.
+        unsafe {
             if pitch == row {
-                std::ptr::copy_nonoverlapping(bgra.as_ptr(), dst, row * self.height as usize);
+                std::ptr::copy_nonoverlapping(bgra.as_ptr(), dst, len);
             } else {
-                for (y, src) in bgra
-                    .chunks_exact(row)
-                    .take(self.height as usize)
-                    .enumerate()
-                {
+                for (y, src) in bgra.chunks_exact(row).enumerate() {
                     std::ptr::copy_nonoverlapping(src.as_ptr(), dst.add(y * pitch), row);
                 }
             }
-            self.context.Unmap(&self.texture, 0);
         }
         Ok(())
     }
@@ -326,7 +377,7 @@ mod tests {
 
     /// Draw `live` 1:1 onto a target and read the target back.
     fn drawn(ctx: &ID2D1DeviceContext, live: &LiveTexture) -> Vec<u8> {
-        let (w, h) = (live.width, live.height);
+        let (w, h) = live.dimensions();
         unsafe {
             let target = bitmap(ctx, w, h, D2D1_BITMAP_OPTIONS_TARGET).unwrap();
             ctx.SetTarget(&target);
@@ -416,6 +467,18 @@ mod tests {
         let mut c = UploadChoice::new(None);
         c.refuse(Upload::Texture);
         assert_eq!(c.next(), Upload::Copy);
+    }
+
+    #[test]
+    fn validates_packed_and_mapped_layouts() {
+        assert_eq!(packed_layout(37, 21), Some((148, 3108)));
+        assert_eq!(packed_layout(0, 21), None);
+        assert_eq!(packed_layout(37, 0), None);
+        assert_eq!(packed_layout(u32::MAX, u32::MAX), None);
+        assert_eq!(mapped_span(148, 21, 160), Some(3348));
+        assert_eq!(mapped_span(148, 21, 147), None);
+        assert_eq!(mapped_span(148, 0, 160), None);
+        assert_eq!(mapped_span(148, 2, isize::MAX as usize), None);
     }
 
     #[test]

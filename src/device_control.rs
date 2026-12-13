@@ -564,6 +564,28 @@ fn interface_chain(class: &windows::core::GUID, path: &str) -> Result<Option<Vec
         .map(|(_, chain)| chain))
 }
 
+const DETAIL_PATH_OFFSET: usize =
+    std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+const MAX_DETAIL_BYTES: usize = 1024 * 1024;
+const _: () = assert!(align_of::<u32>() >= align_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>());
+const _: () = assert!(std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, cbSize) == 0);
+
+fn parse_interface_path(bytes: &[u8]) -> Option<String> {
+    let tail = bytes.get(DETAIL_PATH_OFFSET..)?;
+    if !tail.len().is_multiple_of(size_of::<u16>()) {
+        return None;
+    }
+    let mut path = Vec::new();
+    for pair in tail.chunks_exact(2) {
+        let unit = u16::from_ne_bytes([pair[0], pair[1]]);
+        if unit == 0 {
+            return (!path.is_empty()).then(|| String::from_utf16_lossy(&path));
+        }
+        path.push(unit);
+    }
+    None
+}
+
 fn interface_chains(class: &windows::core::GUID) -> Result<Vec<(String, Vec<String>)>> {
     unsafe {
         let set = SetupDiGetClassDevsW(
@@ -585,38 +607,42 @@ fn interface_chains(class: &windows::core::GUID) -> Result<Vec<(String, Vec<Stri
             let mut needed = 0u32;
             let _ =
                 SetupDiGetDeviceInterfaceDetailW(set, &interface, None, 0, Some(&mut needed), None);
-            if needed < (size_of::<u32>() + size_of::<u16>()) as u32 {
+            if !(DETAIL_PATH_OFFSET + size_of::<u16>()..=MAX_DETAIL_BYTES)
+                .contains(&(needed as usize))
+            {
                 continue;
             }
-            let mut bytes = vec![0u8; needed as usize];
-            let detail = bytes
+            // The first DWORD is cbSize. Use SDK layout without creating a
+            // reference to any field of the potentially packed structure.
+            let mut words = vec![u32::MAX; (needed as usize).div_ceil(size_of::<u32>())];
+            words[0] = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+            let detail = words
                 .as_mut_ptr()
                 .cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
-            (*detail).cbSize = if size_of::<usize>() == 8 { 8 } else { 6 };
             let mut info = SP_DEVINFO_DATA {
                 cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
                 ..Default::default()
             };
+            let mut actual = 0;
             if SetupDiGetDeviceInterfaceDetailW(
                 set,
                 &interface,
                 Some(detail),
                 needed,
-                None,
+                Some(&mut actual),
                 Some(&mut info),
             )
             .is_err()
+                || actual > needed
             {
                 continue;
             }
-            let path_ptr = bytes.as_ptr().add(size_of::<u32>()).cast::<u16>();
-            let path_len = (needed as usize - size_of::<u32>()) / size_of::<u16>();
-            let path_slice = std::slice::from_raw_parts(path_ptr, path_len);
-            let path_end = path_slice
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(path_slice.len());
-            let path = String::from_utf16_lossy(&path_slice[..path_end]);
+            // SAFETY: the initialized word allocation is still live and
+            // actual is bounded by the supplied byte capacity.
+            let bytes = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), actual as usize);
+            let Some(path) = parse_interface_path(bytes) else {
+                continue;
+            };
             let chain = instance_chain(info.DevInst);
             result.push((path, chain));
         }
@@ -661,6 +687,28 @@ fn failure(message: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interface_path_requires_complete_terminated_utf16() {
+        let make = |units: &[u16]| {
+            let mut bytes = vec![0; DETAIL_PATH_OFFSET];
+            bytes.extend(units.iter().copied().flat_map(u16::to_ne_bytes));
+            bytes
+        };
+        assert_eq!(
+            parse_interface_path(&make(&[65, 0x4e2d, 0, 42])).as_deref(),
+            Some("A中")
+        );
+        assert_eq!(parse_interface_path(&make(&[65])), None);
+        assert_eq!(parse_interface_path(&make(&[0])), None);
+        let mut odd = make(&[65, 0]);
+        odd.push(1);
+        assert_eq!(parse_interface_path(&odd), None);
+        assert_eq!(
+            parse_interface_path(&make(&[])[..DETAIL_PATH_OFFSET - 1]),
+            None
+        );
+    }
 
     #[test]
     fn manual_focus_aligns_to_the_driver_steps_without_exceeding_the_maximum() {
