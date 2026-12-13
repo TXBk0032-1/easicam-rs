@@ -23,8 +23,15 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{GUID, HRESULT, Interface, PWSTR, Ref, Result, implement};
 
-/// COM + Media Foundation for the current thread; undone on drop.
-pub struct MfThread(());
+/// 在创建线程上成对初始化和释放 COM、Media Foundation。
+/// 即使两个线程都属于 MTA，也不能代替对方调用 CoUninitialize。
+///
+/// ```compile_fail
+/// fn move_guard(guard: easicam::mf::MfThread) {
+///     std::thread::spawn(move || drop(guard));
+/// }
+/// ```
+pub struct MfThread(std::marker::PhantomData<std::rc::Rc<()>>);
 
 impl MfThread {
     pub fn init() -> Result<Self> {
@@ -35,7 +42,7 @@ impl MfThread {
                 return Err(e);
             }
         }
-        Ok(Self(()))
+        Ok(Self(std::marker::PhantomData))
     }
 }
 

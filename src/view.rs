@@ -1087,7 +1087,8 @@ thread_local! {
     static DEFERRED_LIFECYCLE: RefCell<VecDeque<(u32, WPARAM, LPARAM)>> =
         const { RefCell::new(VecDeque::new()) };
 }
-struct ComApartment;
+// STA 的初始化计数属于窗口线程，不能把释放职责移交给其他线程。
+struct ComApartment(std::marker::PhantomData<std::rc::Rc<()>>);
 impl Drop for ComApartment {
     fn drop(&mut self) {
         unsafe { CoUninitialize() };
@@ -1105,7 +1106,7 @@ fn with_ui(f: impl FnOnce(&mut Ui)) {
 fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>) {
     // The native folder dialog runs in the UI thread's STA.
     let _com = match unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() } {
-        Ok(()) => ComApartment,
+        Ok(()) => ComApartment(std::marker::PhantomData),
         Err(e) => {
             let _ = ready.send(Err(e));
             return;
