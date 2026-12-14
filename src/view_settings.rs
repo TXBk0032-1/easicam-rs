@@ -1783,6 +1783,16 @@ mod tests {
     #[test]
     fn settings_header_stays_fixed_and_controls_forward_actions() -> Result<()> {
         use crate::device_control::FocusRange;
+        struct TestOwner(HWND);
+        impl Drop for TestOwner {
+            fn drop(&mut self) {
+                // 断言失败也在测试线程退出、线程局部状态销毁之前关闭窗口。
+                close();
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
         let owner = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -1799,6 +1809,7 @@ mod tests {
                 None,
             )?
         };
+        let _guard = TestOwner(owner);
         let hwnd = create(owner, Page::Camera)?;
         let mut model = Model::new(crate::theme::Metrics::BASE);
         model.cameras = vec![(0, "SC06".into())];
@@ -1864,6 +1875,7 @@ mod tests {
             select_page(hwnd, page);
             with_window(|w| assert_eq!(w.scroll, 0));
             if let Some(dir) = std::env::var_os("EASICAM_SETTINGS_SHOTS") {
+                println!("生成设置预览 {name}");
                 std::fs::create_dir_all(&dir).unwrap();
                 snapshot(
                     hwnd,
@@ -1878,9 +1890,8 @@ mod tests {
                 take_actions().pop_front(),
                 Some(Action::Focus(FocusCommand::Read))
             ));
-            close();
-            DestroyWindow(owner)
         }
+        Ok(())
     }
 
     // 仅把测试构造的隐藏窗口绘制到内存位图，不读取桌面或外部图像。
