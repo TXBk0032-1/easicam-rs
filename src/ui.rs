@@ -2009,6 +2009,7 @@ impl Model {
     /// Draw everything above the video.
     pub fn draw(&self, c: &mut dyn Canvas) {
         let layout = self.layout();
+        self.draw_standalone_placeholder(c);
         self.draw_base_at(c, &layout);
         self.draw_top_at(c, &layout);
         #[cfg(any(windows, test))]
@@ -2030,7 +2031,15 @@ impl Model {
     /// Toolbar and sidebar. The view paints the sidebar thumbnails over this, then
     /// calls [`Self::draw_top`].
     pub fn draw_base(&self, c: &mut dyn Canvas) {
+        self.draw_standalone_placeholder(c);
         self.draw_base_at(c, &self.layout());
+    }
+
+    // 独立绘制时补上直播提示。窗口已按区域绘制，draw_chrome 只负责界面控件。
+    fn draw_standalone_placeholder(&self, c: &mut dyn Canvas) {
+        if self.is_live && !self.has_frame {
+            self.draw_live_placeholder(c, self.video_rect());
+        }
     }
 
     fn draw_base_at(&self, c: &mut dyn Canvas, l: &Layout) {
@@ -2040,15 +2049,6 @@ impl Model {
         // The scan's tips lie on the picture, under the toolbar.
         self.draw_scan_tips(c);
 
-        if !self.has_frame {
-            let r = self.video_rect();
-            c.text(
-                "正在查找展台设备...",
-                r,
-                m.placeholder_size,
-                theme::PLACEHOLDER_TEXT,
-            );
-        }
         // MainWindow: the MediaEditor lies under the SlidePanel (ZIndex 1).
         self.draw_media(c);
 
@@ -3457,11 +3457,7 @@ mod tests {
         m.show_toast("该功能暂未开放");
         let mut rec = Recorder::default();
         m.draw(&mut rec);
-        assert!(
-            rec.ops
-                .iter()
-                .any(|o| o.starts_with("text 正在查找展台设备"))
-        );
+        assert!(rec.ops.iter().any(|o| o.starts_with("text 正在连接展台")));
         for &(x, y) in &rec.points {
             assert!(
                 (-4.0..=1284.0).contains(&x) && (-4.0..=764.0).contains(&y),
@@ -3488,6 +3484,34 @@ mod tests {
             orange.iter().all(|o| o.starts_with("fill_path")),
             "{orange:?}"
         );
+    }
+
+    #[test]
+    fn live_status_is_drawn_once_before_the_first_frame() {
+        for connected in [true, false] {
+            let mut m = model();
+            let r = m.video_rect();
+            let expected = if connected {
+                m.cameras = vec![(0, "SC06".into())];
+                m.connection_status = "已连接 SC06（1920 × 1080）".into();
+                "text 已连接 SC06"
+            } else {
+                "text 正在查找展台设备"
+            };
+            // 模拟窗口先绘制直播格，再叠加工具栏的顺序。
+            let mut rec = Recorder::default();
+            m.draw_live_placeholder(&mut rec, r);
+            m.draw_chrome(&mut rec, |_, _| {});
+            let prompts: Vec<_> = rec
+                .ops
+                .iter()
+                .filter(|op| {
+                    op.starts_with("text 正在查找展台设备") || op.starts_with("text 已连接")
+                })
+                .collect();
+            assert_eq!(prompts.len(), 1, "{prompts:?}");
+            assert!(prompts[0].starts_with(expected));
+        }
     }
 
     #[test]

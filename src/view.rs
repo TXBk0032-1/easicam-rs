@@ -2098,7 +2098,6 @@ impl Ui {
             Source::Photo(id) => Some(id),
             _ => None,
         };
-        self.model.has_frame = true; // Each image region owns its placeholder.
         self.model.compare = self.session.comparison_active;
         self.model.is_live = self.session.current().source == Source::Live;
         self.model.mirrored = self.session.current().transform.mirror;
@@ -4144,7 +4143,6 @@ impl Ui {
             scan::draw_scan_outline(&mut c, &outline, dip);
         }
         draw_erasers(&mut c, &self.touches.erasers());
-        self.model.has_frame = true;
         self.model.draw_chrome(&mut c, |id, r| {
             if let Some(f) = self.thumbnails.get(&id) {
                 unsafe {
