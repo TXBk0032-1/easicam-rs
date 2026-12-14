@@ -428,6 +428,10 @@ impl Canvas for GdiCanvas {
         self.text_in(s, r, size, c, Align::Center);
     }
     fn text_in(&mut self, s: &str, r: Rect, size: f32, c: Color, align: Align) {
+        // 空编辑框没有可绘制的字符。空 Vec 的指针不能用作 Win32 字符串地址。
+        if s.is_empty() || r.w <= 0. || r.h <= 0. {
+            return;
+        }
         let alignment = match align {
             Align::Left => DT_LEFT,
             Align::Center => DT_CENTER,
