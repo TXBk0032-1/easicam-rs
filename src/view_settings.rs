@@ -403,7 +403,7 @@ fn create(owner: HWND, page: Page) -> Result<HWND> {
         };
         // 重开窗口时复用本进程已注册的窗口类。
         RegisterClassW(&class);
-        let (width, height) = (scale(736), scale(574));
+        let (width, height) = (scale(736), scale(520));
         let hwnd = CreateWindowExW(
             WS_EX_CONTROLPARENT,
             CLASS,
@@ -1062,14 +1062,12 @@ impl Window {
                     Some(LPARAM(1)),
                 );
                 if widget.kind == Kind::Combo {
-                    for index in [usize::MAX, 0] {
-                        SendMessageW(
-                            widget.hwnd,
-                            CB_SETITEMHEIGHT,
-                            Some(WPARAM(index)),
-                            Some(LPARAM(self.px(32) as isize)),
-                        );
-                    }
+                    SendMessageW(
+                        widget.hwnd,
+                        CB_SETITEMHEIGHT,
+                        Some(WPARAM(usize::MAX)),
+                        Some(LPARAM(self.px(32) as isize)),
+                    );
                 }
             }
             delete_font(self.font);
@@ -1834,6 +1832,9 @@ mod tests {
         let mut body = HWND::default();
         with_window(|w| {
             body = w.body;
+            assert_eq!(read_text(w.child(Id::Value)), "9");
+            assert_eq!(read_text(w.child(Id::Photos)), model.storage_path);
+            assert_eq!(read_text(w.child(Id::Data)), r"C:\EasiCam\Data");
             let rect = |w: &Window, id| {
                 let mut r = RECT::default();
                 unsafe {
@@ -1849,7 +1850,11 @@ mod tests {
             assert_eq!(header, rect(w, Id::Heading));
             assert_eq!(rail, rect(w, Id::CameraTab));
             assert!(rect(w, Id::Camera).top < camera.top);
-            assert!(rect(w, Id::Points).bottom <= header.top + w.px(574));
+            let mut viewport = RECT::default();
+            unsafe {
+                GetWindowRect(w.body, &mut viewport).unwrap();
+            }
+            assert!(rect(w, Id::Points).bottom <= viewport.bottom);
         });
         for ((page, _), name) in
             Page::ALL

@@ -177,7 +177,12 @@ pub(super) fn frame(w: &Window, dc: HDC) {
 }
 
 pub(super) fn navigation(w: &Window, item: &DRAWITEMSTRUCT, page: Page, name: &str) {
-    let dc = item.hDC;
+    smooth(item.hDC, item.rcItem, |dc| {
+        draw_tab(w, item, page, name, dc)
+    });
+}
+
+fn draw_tab(w: &Window, item: &DRAWITEMSTRUCT, page: Page, name: &str, dc: HDC) {
     let mut c = GdiCanvas(dc);
     let px = |n| w.px(n) as f32;
     let r = Rect::new(0., 0., item.rcItem.right as f32, item.rcItem.bottom as f32);
@@ -304,7 +309,7 @@ fn draw_fields(w: &Window, dc: HDC) {
         Page::Camera => &[236, 516, 650, 811],
         Page::Capture => &[184, 335],
         Page::Display => &[255],
-        Page::Files => &[245],
+        Page::Files => &[],
         Page::Prediction => &[],
     };
     for &y in rules {
@@ -381,6 +386,34 @@ unsafe extern "system" fn control_proc(
         let edit = tag == Kind::Edit as usize || tag == Kind::Path as usize;
         let custom = !edit && tag != Kind::Navigation as usize;
         match msg {
+            // 隐藏的原生编辑框不会通过 WM_PRINT 输出文本。屏幕上的选区和光标仍由系统绘制。
+            WM_PRINT | WM_PRINTCLIENT if edit && wp.0 != 0 => {
+                let dc = HDC(wp.0 as *mut _);
+                let rect = client_rect(hwnd);
+                let s = crate::win_compat::window_dpi(hwnd) as f32 / 96.;
+                solid(dc, &rect, rgb(WHITE));
+                GdiCanvas(dc).text_in(
+                    &read_text(hwnd),
+                    Rect::new(0., 0., rect.right as f32, rect.bottom as f32),
+                    14. * s,
+                    if IsWindowEnabled(hwnd).as_bool() {
+                        INK
+                    } else {
+                        MUTED
+                    },
+                    Align::Left,
+                );
+                return LRESULT(0);
+            }
+            // 收起的下拉框不应在滚动设置页时意外切换摄像头。
+            WM_MOUSEWHEEL
+                if tag == Kind::Combo as usize
+                    && SendMessageW(hwnd, CB_GETDROPPEDSTATE, None, None).0 == 0 =>
+            {
+                if let Ok(body) = GetParent(hwnd) {
+                    return SendMessageW(body, msg, Some(wp), Some(lp));
+                }
+            }
             WM_ERASEBKGND if custom => return LRESULT(1),
             WM_PAINT if custom => {
                 paint(hwnd, |dc| draw_control(hwnd, tag, dc));
@@ -433,7 +466,67 @@ unsafe extern "system" fn control_proc(
     }
 }
 
+// 将小控件以两倍尺寸绘制到内存后一次缩小，平滑圆角和图标并避免悬停时闪白。
+// 只处理有界的小区域，资源不足或驱动不支持缩放时直接绘制。
+fn smooth(target: HDC, rect: RECT, draw: impl Fn(HDC)) {
+    let (w, h) = (rect.right, rect.bottom);
+    if !(1..=1600).contains(&w) || !(1..=120).contains(&h) {
+        draw(target);
+        return;
+    }
+    unsafe {
+        let dc = CreateCompatibleDC(Some(target));
+        if dc.is_invalid() {
+            draw(target);
+            return;
+        }
+        let bitmap = CreateCompatibleBitmap(target, w * 2, h * 2);
+        let mut copied = false;
+        if !bitmap.is_invalid() {
+            let old = SelectObject(dc, bitmap.into());
+            if !old.is_invalid() {
+                if SetMapMode(dc, MM_ANISOTROPIC) != 0
+                    && SetWindowExtEx(dc, 1, 1, None).as_bool()
+                    && SetViewportExtEx(dc, 2, 2, None).as_bool()
+                {
+                    draw(dc);
+                    if SetMapMode(dc, MM_TEXT) != 0 {
+                        copied = shrink(dc, target, w, h);
+                    }
+                }
+                SelectObject(dc, old);
+            }
+        }
+        let _ = DeleteDC(dc);
+        if !bitmap.is_invalid() {
+            let _ = DeleteObject(bitmap.into());
+        }
+        if !copied {
+            draw(target);
+        }
+    }
+}
+
+fn shrink(dc: HDC, target: HDC, w: i32, h: i32) -> bool {
+    unsafe {
+        let saved = SaveDC(target);
+        if saved == 0 {
+            return false;
+        }
+        SetStretchBltMode(target, HALFTONE);
+        let _ = SetBrushOrgEx(target, 0, 0, None);
+        let copied =
+            StretchBlt(target, 0, 0, w, h, Some(dc), 0, 0, w * 2, h * 2, SRCCOPY).as_bool();
+        let _ = RestoreDC(target, saved);
+        copied
+    }
+}
+
 fn draw_control(hwnd: HWND, tag: usize, dc: HDC) {
+    smooth(dc, client_rect(hwnd), |buffer| draw_face(hwnd, tag, buffer));
+}
+
+fn draw_face(hwnd: HWND, tag: usize, dc: HDC) {
     let mut c = GdiCanvas(dc);
     let rect = client_rect(hwnd);
     let s = crate::win_compat::window_dpi(hwnd) as f32 / 96.;
@@ -510,7 +603,7 @@ fn draw_control(hwnd: HWND, tag: usize, dc: HDC) {
         let thumb = bounds(TBM_GETTHUMBRECT);
         let track = bounds(TBM_GETCHANNELRECT);
         let x = (thumb.left + thumb.right) as f32 / 2.;
-        let y = (thumb.top + thumb.bottom) as f32 / 2.;
+        let y = mid;
         let left = track.left as f32;
         let accent = if active { BLUE } else { Color(0xFFB3C4D9) };
         c.fill_round_rect(
