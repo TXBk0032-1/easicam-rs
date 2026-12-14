@@ -13,19 +13,20 @@ use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, REC
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetCapture, GetFocus, ReleaseCapture, SetCapture, VK_ESCAPE, VK_NEXT, VK_PRIOR,
+    VK_TAB,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
+#[path = "settings_style.rs"]
+mod style;
+use style::{HEADER, RAIL, Scroll, client_rect, repaint};
+
 pub(super) const MESSAGE: u32 = WM_APP + 12;
 const CLASS: PCWSTR = w!("EasiCamSettings");
-const RAIL: i32 = 152;
-const CONTENT: i32 = 180;
-const WHITE: COLORREF = COLORREF(0x00FFFFFF);
-const PANE: COLORREF = COLORREF(0x00F5F0EB);
-const INK: COLORREF = COLORREF(0x0032261C);
-const SELECTED: COLORREF = COLORREF(0x00FAE8D4);
-const BLUE: COLORREF = COLORREF(0x00935414);
+const CONTENT: i32 = RAIL + 28;
 const TBM_GETPOS: u32 = WM_USER;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,7 +49,7 @@ impl Page {
 
     fn height(self) -> i32 {
         match self {
-            Self::Camera => 1170,
+            Self::Camera => 1114,
             Self::Capture => 390,
             Self::Display => 355,
             Self::Prediction => 470,
@@ -157,6 +158,7 @@ enum Id {
     TurnAccelerationValue,
     ResetPrediction,
     ApplyPrediction,
+    Close,
     CameraTab = 200,
     CaptureTab,
     DisplayTab,
@@ -213,7 +215,7 @@ const WEIGHTS: [(Id, Id, &str, &str); 4] = [
     ),
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Label,
     Button,
@@ -240,17 +242,15 @@ impl Kind {
             Self::Radio => (w!("BUTTON"), (BS_RADIOBUTTON as u32) | tab),
             Self::CheckBox => (w!("BUTTON"), (BS_AUTOCHECKBOX as u32) | tab),
             Self::Slider => (TRACKBAR_CLASSW, TBS_NOTICKS | tab),
-            Self::Edit => (w!("EDIT"), ES_AUTOHSCROLL as u32 | WS_BORDER.0 | tab),
-            Self::Path => (
-                w!("EDIT"),
-                (ES_READONLY | ES_AUTOHSCROLL) as u32 | WS_BORDER.0 | tab,
-            ),
+            Self::Edit => (w!("EDIT"), ES_AUTOHSCROLL as u32 | tab),
+            Self::Path => (w!("EDIT"), (ES_READONLY | ES_AUTOHSCROLL) as u32 | tab),
         }
     }
 }
 
 struct Control {
     hwnd: HWND,
+    kind: Kind,
     id: Option<Id>,
     page: Option<Page>,
     pos: [i32; 4],
@@ -264,6 +264,8 @@ struct Choices {
 
 struct Window {
     hwnd: HWND,
+    body: HWND,
+    thumb_drag: Option<i32>,
     owner: HWND,
     page: Page,
     controls: Vec<Control>,
@@ -318,7 +320,53 @@ pub(super) fn translate(msg: &MSG) -> bool {
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             return true;
         }
-        IsDialogMessageW(hwnd, msg).as_bool()
+        if msg.message == WM_KEYDOWN
+            && (msg.wParam.0 == VK_PRIOR.0 as usize || msg.wParam.0 == VK_NEXT.0 as usize)
+        {
+            let mut handled = false;
+            with_window(|w| {
+                if !w
+                    .controls
+                    .iter()
+                    .any(|c| c.hwnd == msg.hwnd && matches!(c.kind, Kind::Combo | Kind::Slider))
+                {
+                    let step = w.scroll_area().view;
+                    w.scroll_to(
+                        w.scroll
+                            + if msg.wParam.0 == VK_PRIOR.0 as usize {
+                                -step
+                            } else {
+                                step
+                            },
+                    );
+                    handled = true;
+                }
+            });
+            if handled {
+                return true;
+            }
+        }
+        let handled = IsDialogMessageW(hwnd, msg).as_bool();
+        if handled && msg.message == WM_KEYDOWN && msg.wParam.0 == VK_TAB.0 as usize {
+            with_window(|w| {
+                let focus = GetFocus();
+                if IsChild(w.body, focus).as_bool() {
+                    let mut rect = RECT::default();
+                    let mut viewport = RECT::default();
+                    if GetWindowRect(focus, &mut rect).is_ok()
+                        && GetWindowRect(w.body, &mut viewport).is_ok()
+                    {
+                        let pad = w.px(8);
+                        w.scroll_to(
+                            w.scroll
+                                + (rect.top - viewport.top - pad).min(0)
+                                + (rect.bottom - viewport.bottom + pad).max(0),
+                        );
+                    }
+                }
+            });
+        }
+        handled
     })
 }
 
@@ -331,6 +379,15 @@ pub(super) fn show(owner: HWND, page: Page) -> Result<()> {
         }
         return Ok(());
     }
+    let hwnd = create(owner, page)?;
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    Ok(())
+}
+
+fn create(owner: HWND, page: Page) -> Result<HWND> {
     let instance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
     let scale = |n| n * crate::win_compat::window_dpi(owner) as i32 / 96;
     let mut owner_rect = RECT::default();
@@ -346,12 +403,12 @@ pub(super) fn show(owner: HWND, page: Page) -> Result<()> {
         };
         // 重开窗口时复用本进程已注册的窗口类。
         RegisterClassW(&class);
-        let (width, height) = (scale(682), scale(540));
+        let (width, height) = (scale(736), scale(574));
         let hwnd = CreateWindowExW(
             WS_EX_CONTROLPARENT,
             CLASS,
-            w!("设置"),
-            WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN | WS_VSCROLL,
+            w!("EasiCam 设置"),
+            WS_POPUP | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN,
             owner_rect.left + ((owner_rect.right - owner_rect.left - width) / 2).max(0),
             owner_rect.top + ((owner_rect.bottom - owner_rect.top - height) / 2).max(0),
             width.min(owner_rect.right - owner_rect.left),
@@ -361,6 +418,15 @@ pub(super) fn show(owner: HWND, page: Page) -> Result<()> {
             Some(instance),
             None,
         )?;
+        // 支持圆角的系统使用 DWM 裁剪，旧版 Windows 保留直角。
+        use windows::Win32::Graphics::Dwm::*;
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner).cast(),
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
         let window = Window::new(hwnd, owner, page, instance);
         match window {
             Ok(window) => WINDOW.with(|slot| *slot.borrow_mut() = Some(window)),
@@ -370,10 +436,8 @@ pub(super) fn show(owner: HWND, page: Page) -> Result<()> {
             }
         }
         select_page(hwnd, page);
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        Ok(hwnd)
     }
-    Ok(())
 }
 
 fn with_window(f: impl FnOnce(&mut Window)) {
@@ -543,8 +607,11 @@ pub(super) fn sync(
 impl Window {
     fn new(hwnd: HWND, owner: HWND, page: Page, instance: HINSTANCE) -> Result<Self> {
         let dpi = crate::win_compat::window_dpi(hwnd);
+        let body = style::viewport(hwnd, instance)?;
         let mut window = Self {
             hwnd,
+            body,
+            thumb_drag: None,
             owner,
             page,
             dpi,
@@ -591,7 +658,7 @@ impl Window {
                     Navigation,
                     Some(id),
                     text,
-                    [12, 25 + i as i32 * 43, 128, 38],
+                    [12, 78 + i as i32 * 50, RAIL - 24, 42],
                 ),
             )?;
         }
@@ -599,7 +666,12 @@ impl Window {
         window.add(
             instance,
             None,
-            (Label, Some(Id::Heading), "", [x, 25, 0, 30]),
+            (Label, Some(Id::Heading), "", [x, 16, -48, 34]),
+        )?;
+        window.add(
+            instance,
+            None,
+            (Button, Some(Id::Close), "关闭设置", [-54, 13, 38, 38]),
         )?;
         for (page, kind, id, text, pos) in [
             (capture, Label, None, "照片画质（JPEG）", [x, 79, 0, 24]),
@@ -634,127 +706,127 @@ impl Window {
             ),
             (camera, Label, None, "信号源", [x, 79, 0, 24]),
             (camera, Combo, Some(Id::Camera), "", [x, 104, 0, 230]),
-            (camera, Label, None, "分辨率", [x, 153, 0, 24]),
-            (camera, Combo, Some(Id::Resolution), "", [x, 178, 0, 230]),
-            (camera, Label, None, "帧率偏好", [x, 227, 0, 24]),
-            (camera, Combo, Some(Id::Rate), "", [x, 252, 160, 130]),
-            (camera, Label, None, "对焦", [x, 306, 0, 24]),
-            (camera, Radio, Some(Id::Auto), "自动", [x, 334, 75, 28]),
-            (camera, Radio, Some(Id::Lock), "手动", [x + 82, 334, 75, 28]),
+            (camera, Label, None, "分辨率", [x, 162, -134, 24]),
+            (camera, Combo, Some(Id::Resolution), "", [x, 188, -134, 230]),
+            (camera, Label, None, "帧率偏好", [-140, 162, 116, 24]),
+            (camera, Combo, Some(Id::Rate), "", [-140, 188, 116, 130]),
+            (camera, Label, None, "对焦", [x, 250, 0, 24]),
+            (camera, Radio, Some(Id::Auto), "自动", [x, 278, 75, 28]),
+            (camera, Radio, Some(Id::Lock), "手动", [x + 82, 278, 75, 28]),
             (
                 camera,
                 Button,
                 Some(Id::Refresh),
                 "读取状态",
-                [x + 179, 334, 94, 29],
+                [-120, 276, 96, 32],
             ),
-            (camera, Slider, Some(Id::Slider), "", [x, 377, -180, 36]),
-            (camera, Edit, Some(Id::Value), "", [-192, 381, 82, 28]),
-            (camera, Button, Some(Id::Apply), "应用", [-98, 381, 74, 28]),
-            (camera, Label, Some(Id::Status), "", [x, 423, 0, 43]),
+            (camera, Slider, Some(Id::Slider), "", [x, 321, -180, 36]),
+            (camera, Edit, Some(Id::Value), "", [-192, 325, 82, 28]),
+            (camera, Button, Some(Id::Apply), "应用", [-98, 325, 74, 28]),
+            (camera, Label, Some(Id::Status), "", [x, 367, 0, 43]),
             (
                 camera,
                 CheckBox,
                 Some(Id::SoftwareFocus),
                 "软件对焦（实验性）",
-                [x, 470, 225, 28],
+                [x, 414, 218, 28],
             ),
             (
                 camera,
                 Button,
                 Some(Id::SaveCalibration),
                 "保存桌面焦点",
-                [x, 507, 122, 31],
+                [-150, 412, 126, 32],
             ),
             (
                 camera,
                 Label,
                 Some(Id::CalibrationStatus),
                 "",
-                [x, 545, 0, 40],
+                [x, 458, 0, 46],
             ),
             (
                 camera,
                 Label,
                 None,
                 "展台梯形校正（实验性）",
-                [x, 590, 0, 24],
+                [x, 534, 0, 24],
             ),
             (
                 camera,
                 Button,
                 Some(Id::Desk),
                 "用 A4 纸校正",
-                [x, 619, 125, 31],
+                [x, 563, 125, 31],
             ),
             (
                 camera,
                 Button,
                 Some(Id::DeskReset),
                 "恢复原画",
-                [x + 137, 619, 96, 31],
+                [x + 137, 563, 96, 31],
             ),
             (
                 camera,
                 Button,
                 Some(Id::CompareDesk),
                 "对比 3 秒",
-                [x + 241, 619, 86, 31],
+                [x + 241, 563, 86, 31],
             ),
-            (camera, Label, Some(Id::DeskStatus), "", [x, 660, 0, 52]),
+            (camera, Label, Some(Id::DeskStatus), "", [x, 604, 0, 52]),
             (
                 camera,
                 CheckBox,
                 Some(Id::PredictFocus),
                 "两帧估焦（实验性）",
-                [x, 722, 240, 28],
+                [x, 666, 240, 28],
             ),
             (
                 camera,
                 CheckBox,
                 Some(Id::LearnFocus),
                 "自动学习焦点（实验性）",
-                [x, 758, 205, 30],
+                [x, 702, 228, 30],
             ),
             (
                 camera,
                 Button,
                 Some(Id::ClearLearned),
                 "清除学习记录",
-                [x + 213, 757, 114, 31],
+                [-138, 701, 114, 31],
             ),
-            (camera, Label, Some(Id::LearnStatus), "", [x, 798, 0, 74]),
+            (camera, Label, Some(Id::LearnStatus), "", [x, 742, 0, 74]),
             (
                 camera,
                 Label,
                 None,
                 "手动距离标定（可选）　手动调清细字，输入镜头到纸面的厘米数。标定会向两侧各试一步再回位。",
-                [x, 880, 0, 78],
+                [x, 824, 0, 78],
             ),
-            (camera, Edit, Some(Id::Distance), "", [x, 962, 60, 28]),
-            (camera, Label, None, "厘米", [x + 68, 965, 45, 25]),
+            (camera, Edit, Some(Id::Distance), "", [x, 906, 60, 28]),
+            (camera, Label, None, "厘米", [x + 68, 909, 45, 25]),
             (
                 camera,
                 Button,
                 Some(Id::Fit),
                 "标定此距离",
-                [x + 115, 960, 102, 32],
+                [x + 115, 904, 102, 32],
             ),
             (
                 camera,
                 Button,
                 Some(Id::ResetFit),
                 "清除记录",
-                [x + 225, 960, 92, 32],
+                [x + 225, 904, 92, 32],
             ),
             (
                 camera,
                 Button,
                 Some(Id::Recall),
                 "按距离调焦（标定范围内）",
-                [x, 1002, 240, 32],
+                [x, 946, 240, 32],
             ),
-            (camera, Label, Some(Id::Points), "", [x, 1044, 0, 116]),
+            (camera, Label, Some(Id::Points), "", [x, 988, 0, 116]),
             (display, Label, None, "主题", [x, 79, 0, 24]),
             (display, Combo, Some(Id::Theme), "", [x, 104, 168, 120]),
             (display, Label, None, "笔压强度", [x, 155, 0, 24]),
@@ -930,14 +1002,16 @@ impl Window {
                 0,
                 0,
                 0,
-                Some(self.hwnd),
+                Some(if page.is_some() { self.body } else { self.hwnd }),
                 id.map(|id| HMENU(id as usize as *mut _)),
                 Some(instance),
                 None,
             )?
         };
+        style::skin(hwnd, kind)?;
         self.controls.push(Control {
             hwnd,
+            kind,
             id,
             page,
             pos,
@@ -969,7 +1043,7 @@ impl Window {
                     w!("Microsoft YaHei UI"),
                 )
             };
-            let (normal, heading) = (create(15, 400), create(22, 600));
+            let (normal, heading) = (create(14, 400), create(20, 600));
             for widget in &self.controls {
                 let font = if widget.id == Some(Id::Heading) {
                     heading
@@ -987,6 +1061,16 @@ impl Window {
                     Some(WPARAM(font as usize)),
                     Some(LPARAM(1)),
                 );
+                if widget.kind == Kind::Combo {
+                    for index in [usize::MAX, 0] {
+                        SendMessageW(
+                            widget.hwnd,
+                            CB_SETITEMHEIGHT,
+                            Some(WPARAM(index)),
+                            Some(LPARAM(self.px(32) as isize)),
+                        );
+                    }
+                }
             }
             delete_font(self.font);
             delete_font(self.heading_font);
@@ -995,65 +1079,83 @@ impl Window {
         }
     }
 
-    fn layout(&mut self) {
-        let mut client = RECT::default();
-        unsafe {
-            let _ = GetClientRect(self.hwnd, &mut client);
-        }
+    fn scroll_area(&self) -> Scroll {
         let extra = if self.page == Page::Capture && self.enhancement_open {
             7 * 36
         } else {
             0
         };
-        let content = self.px(self.page.height() + extra + 18);
-        self.scroll = self.scroll.clamp(0, (content - client.bottom).max(0));
-        let scroll = SCROLLINFO {
-            cbSize: size_of::<SCROLLINFO>() as u32,
-            fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
-            nMin: 0,
-            nMax: content - 1,
-            nPage: client.bottom.max(0) as u32,
-            nPos: self.scroll,
-            ..Default::default()
-        };
+        Scroll::new(
+            client_rect(self.hwnd).bottom - self.px(HEADER + 6),
+            self.px(self.page.height() + extra + 20 - HEADER),
+            self.scroll,
+            self.px(38),
+        )
+    }
+
+    fn layout(&mut self) {
+        let client = client_rect(self.hwnd);
+        let area = self.scroll_area();
+        self.scroll = area.offset;
+        let left = self.px(RAIL);
+        let top = self.px(HEADER);
         unsafe {
-            SetScrollInfo(self.hwnd, SB_VERT, &scroll, true);
-            let _ = GetClientRect(self.hwnd, &mut client);
+            let _ = SetWindowPos(
+                self.body,
+                None,
+                left,
+                top,
+                (client.right - left - self.px(20)).max(1),
+                area.view,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
         }
         for widget in &self.controls {
             let [x, y, w, h] = widget.pos;
-            let x = if x < 0 {
-                client.right + self.px(x)
-            } else {
-                self.px(x)
-            };
+            let x = self.px(x) + if x < 0 { client.right } else { 0 };
             let w = if w <= 0 {
                 (client.right - x - self.px(24 - w)).max(1)
             } else {
                 self.px(w)
             };
-            let y = self.px(y)
-                - if widget.page.is_some() || widget.id == Some(Id::Heading) {
-                    self.scroll
-                } else {
-                    0
-                };
+            let (mut x, mut y) = if widget.page.is_some() {
+                (x - left, self.px(y) - top - self.scroll)
+            } else {
+                (x, self.px(y))
+            };
+            let (mut w, mut h) = (w, self.px(h));
+            if matches!(widget.kind, Kind::Edit | Kind::Path) {
+                x += self.px(8);
+                y += self.px(4);
+                w = (w - self.px(16)).max(1);
+                h -= self.px(6);
+            }
+            let show = widget.page.is_none_or(|page| page == self.page)
+                && (self.enhancement_open
+                    || !FEATURES[1..].iter().any(|(id, ..)| widget.id == Some(*id)));
             unsafe {
-                let show = widget.page.is_none_or(|page| page == self.page)
-                    && (self.enhancement_open
-                        || !FEATURES[1..].iter().any(|(id, ..)| widget.id == Some(*id)));
                 let _ = SetWindowPos(
                     widget.hwnd,
                     None,
                     x,
                     y,
                     w,
-                    self.px(h),
+                    h,
                     SWP_NOZORDER
                         | SWP_NOACTIVATE
                         | if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW },
                 );
             }
+        }
+        repaint(self.body);
+        repaint(self.hwnd);
+    }
+
+    fn scroll_to(&mut self, offset: i32) {
+        let target = offset.clamp(0, self.scroll_area().limit());
+        if self.scroll != target {
+            self.scroll = target;
+            self.layout();
         }
     }
 
@@ -1498,71 +1600,28 @@ fn send_action(owner: HWND, action: Action) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
-            WM_ERASEBKGND => LRESULT(1),
-            WM_PAINT => {
-                let mut paint = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut paint);
-                let mut client = RECT::default();
-                let _ = GetClientRect(hwnd, &mut client);
-                solid(hdc, &client, WHITE);
-                client.right = RAIL * crate::win_compat::window_dpi(hwnd) as i32 / 96;
-                solid(hdc, &client, PANE);
-                with_window(|window| {
-                    let mut rect = RECT::default();
-                    let _ = GetClientRect(hwnd, &mut rect);
-                    rect.left = window.px(CONTENT);
-                    rect.right -= window.px(24);
-                    rect.top = window.px(65) - window.scroll;
-                    rect.bottom = rect.top + 1;
-                    solid(hdc, &rect, COLORREF(0x00F0EAE3));
-                });
-                let _ = EndPaint(hwnd, &paint);
+            WM_NCCALCSIZE => LRESULT(0),
+            WM_NCHITTEST => style::hit_test(hwnd, lp),
+            WM_PRINTCLIENT if wp.0 != 0 => {
+                with_window(|w| style::frame(w, HDC(wp.0 as *mut _)));
                 LRESULT(0)
             }
-            WM_CTLCOLORSTATIC => {
-                let hdc = HDC(wp.0 as *mut _);
-                SetTextColor(hdc, INK);
-                SetBkColor(hdc, WHITE);
-                LRESULT(GetStockObject(WHITE_BRUSH).0 as isize)
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                style::paint(hwnd, |dc| with_window(|w| style::frame(w, dc)));
+                LRESULT(0)
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+                style::label(HDC(wp.0 as *mut _), HWND(lp.0 as *mut _))
             }
             WM_DRAWITEM if lp.0 != 0 => {
                 let item = &*(lp.0 as *const DRAWITEMSTRUCT);
                 let index = item.CtlID.wrapping_sub(Id::CameraTab as u32) as usize;
-                let Some((page, label)) = Page::ALL.get(index) else {
-                    return LRESULT(0);
-                };
-                with_window(|window| {
-                    let selected = window.page == *page;
-                    solid(
-                        item.hDC,
-                        &item.rcItem,
-                        if selected { SELECTED } else { PANE },
-                    );
-                    if selected {
-                        let mut bar = item.rcItem;
-                        bar.top += window.px(7);
-                        bar.bottom -= window.px(7);
-                        bar.right = bar.left + window.px(3);
-                        solid(item.hDC, &bar, BLUE);
-                    }
-                    let old = SelectObject(item.hDC, window.font.into());
-                    SetTextColor(item.hDC, if selected { BLUE } else { INK });
-                    SetBkMode(item.hDC, TRANSPARENT);
-                    let mut area = item.rcItem;
-                    area.left += window.px(14);
-                    let mut label: Vec<_> = label.encode_utf16().collect();
-                    DrawTextW(
-                        item.hDC,
-                        &mut label,
-                        &mut area,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                    );
-                    if item.itemState.0 & ODS_FOCUS.0 != 0 {
-                        let _ = DrawFocusRect(item.hDC, &item.rcItem);
-                    }
-                    SelectObject(item.hDC, old);
-                });
-                LRESULT(1)
+                if let Some((page, name)) = Page::ALL.get(index) {
+                    with_window(|w| style::navigation(w, item, *page, name));
+                    return LRESULT(1);
+                }
+                LRESULT(0)
             }
             WM_SIZE => {
                 with_window(Window::layout);
@@ -1571,8 +1630,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_GETMINMAXINFO if lp.0 != 0 => {
                 let dpi = crate::win_compat::window_dpi(hwnd) as i32;
                 let info = &mut *(lp.0 as *mut MINMAXINFO);
-                info.ptMinTrackSize.x = 525 * dpi / 96;
-                info.ptMinTrackSize.y = 302 * dpi / 96;
+                info.ptMinTrackSize.x = 592 * dpi / 96;
+                info.ptMinTrackSize.y = 348 * dpi / 96;
                 LRESULT(0)
             }
             WM_DPICHANGED if lp.0 != 0 => {
@@ -1593,42 +1652,49 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with_window(Window::layout);
                 LRESULT(0)
             }
-            WM_VSCROLL if lp.0 == 0 => {
-                with_window(|window| {
-                    let mut info = SCROLLINFO {
-                        cbSize: size_of::<SCROLLINFO>() as u32,
-                        fMask: SIF_PAGE | SIF_TRACKPOS,
-                        ..Default::default()
-                    };
-                    let _ = GetScrollInfo(hwnd, SB_VERT, &mut info);
-                    let line = window.px(40);
-                    let page = info.nPage as i32;
-                    window.scroll = match (wp.0 & 0xffff) as u16 {
-                        code if code == SB_LINEUP.0 as u16 => window.scroll - line,
-                        code if code == SB_LINEDOWN.0 as u16 => window.scroll + line,
-                        code if code == SB_PAGEUP.0 as u16 => window.scroll - page,
-                        code if code == SB_PAGEDOWN.0 as u16 => window.scroll + page,
-                        code if code == SB_THUMBTRACK.0 as u16
-                            || code == SB_THUMBPOSITION.0 as u16 =>
-                        {
-                            info.nTrackPos
-                        }
-                        code if code == SB_TOP.0 as u16 => 0,
-                        code if code == SB_BOTTOM.0 as u16 => i32::MAX,
-                        _ => return,
-                    };
-                    window.layout();
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+            WM_LBUTTONDOWN => {
+                let (x, y) = style::point(lp);
+                let mut drag = false;
+                with_window(|w| {
+                    let area = w.scroll_area();
+                    let pos = y - w.px(HEADER);
+                    if x < client_rect(hwnd).right - w.px(20) || pos < 0 || area.limit() == 0 {
+                        return;
+                    }
+                    let (top, height) = area.thumb();
+                    if (top..top + height).contains(&pos) {
+                        w.thumb_drag = Some(pos - top);
+                        drag = true;
+                    } else {
+                        w.scroll_to(w.scroll + if pos < top { -area.view } else { area.view });
+                    }
                 });
+                if drag {
+                    SetCapture(hwnd);
+                    repaint(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                with_window(|w| {
+                    if let Some(grab) = w.thumb_drag {
+                        let top = style::point(lp).1 - w.px(HEADER) - grab;
+                        w.scroll_to(w.scroll_area().offset_at(top));
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_LBUTTONUP | WM_CAPTURECHANGED => {
+                with_window(|w| w.thumb_drag = None);
+                if msg == WM_LBUTTONUP && GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+                repaint(hwnd);
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
                 let delta = (wp.0 >> 16) as i16 as i32;
-                with_window(|window| {
-                    window.scroll -= delta * window.px(75) / 120;
-                    window.layout();
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                });
+                with_window(|w| w.scroll_to(w.scroll - delta * w.px(68) / 120));
                 LRESULT(0)
             }
             WM_HSCROLL => {
@@ -1659,6 +1725,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_COMMAND => {
                 let id = wp.0 as u16;
                 let notification = (wp.0 >> 16) as u16;
+                if id == Id::Close as u16 && notification == BN_CLICKED as u16 {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    return LRESULT(0);
+                }
                 let index = id.wrapping_sub(Id::CameraTab as u16) as usize;
                 if notification == BN_CLICKED as u16
                     && let Some((page, _)) = Page::ALL.get(index)
@@ -1696,6 +1766,178 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_thumb_matches_both_ends_and_clamps() {
+        for scale in [96, 120, 144, 192] {
+            let px = |v| v * scale / 96;
+            let area = Scroll::new(px(500), px(1080), 0, px(38));
+            let (start, size) = area.thumb();
+            assert_eq!(start, 0);
+            assert_eq!(area.offset_at(-5), 0);
+            assert_eq!(area.offset_at(area.view - size), area.limit());
+            let bottom = Scroll::new(area.view, px(1080), i32::MAX, px(38));
+            assert_eq!(bottom.thumb().0 + size, area.view);
+            assert_eq!(Scroll::new(px(600), px(300), px(400), px(38)).offset, 0);
+        }
+    }
+
+    #[test]
+    fn settings_header_stays_fixed_and_controls_forward_actions() -> Result<()> {
+        use crate::device_control::FocusRange;
+        let owner = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1600,
+                1200,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let hwnd = create(owner, Page::Camera)?;
+        let mut model = Model::new(crate::theme::Metrics::BASE);
+        model.cameras = vec![(0, "SC06".into())];
+        model.current_camera = Some(0);
+        model.presenter = crate::camera::presenter("vid_1ff7&pid_0f51");
+        model.current_resolution = Some((1920, 1080));
+        model.storage_path = r"C:\EasiCam\Photos".into();
+        model.prefer_high_frame_rate = true;
+        let focus = FocusDisplay {
+            state: Some(FocusState {
+                mode: Some(FocusMode::Auto),
+                value: 9,
+                range: Some(FocusRange {
+                    min: 0,
+                    max: 64,
+                    step: 1,
+                    auto: true,
+                    manual: true,
+                }),
+            }),
+            experimental: true,
+            ..Default::default()
+        };
+        sync(
+            &model,
+            r"C:\EasiCam\Data",
+            focus,
+            &crate::storage::Settings::default(),
+            "",
+        );
+        let mut body = HWND::default();
+        with_window(|w| {
+            body = w.body;
+            let rect = |w: &Window, id| {
+                let mut r = RECT::default();
+                unsafe {
+                    GetWindowRect(w.child(id), &mut r).unwrap();
+                }
+                r
+            };
+            let header = rect(w, Id::Heading);
+            let rail = rect(w, Id::CameraTab);
+            let camera = rect(w, Id::Camera);
+            assert!(rect(w, Id::Resolution).right < rect(w, Id::Rate).left);
+            w.scroll_to(i32::MAX);
+            assert_eq!(header, rect(w, Id::Heading));
+            assert_eq!(rail, rect(w, Id::CameraTab));
+            assert!(rect(w, Id::Camera).top < camera.top);
+            assert!(rect(w, Id::Points).bottom <= header.top + w.px(574));
+        });
+        for ((page, _), name) in
+            Page::ALL
+                .into_iter()
+                .zip(["camera", "capture", "display", "prediction", "files"])
+        {
+            select_page(hwnd, page);
+            with_window(|w| assert_eq!(w.scroll, 0));
+            if let Some(dir) = std::env::var_os("EASICAM_SETTINGS_SHOTS") {
+                std::fs::create_dir_all(&dir).unwrap();
+                snapshot(
+                    hwnd,
+                    &std::path::PathBuf::from(dir).join(format!("{name}.png")),
+                );
+            }
+        }
+        select_page(hwnd, Page::Camera);
+        unsafe {
+            SendMessageW(body, WM_COMMAND, Some(WPARAM(Id::Refresh as usize)), None);
+            assert!(matches!(
+                take_actions().pop_front(),
+                Some(Action::Focus(FocusCommand::Read))
+            ));
+            close();
+            DestroyWindow(owner)
+        }
+    }
+
+    // 仅把测试构造的隐藏窗口绘制到内存位图，不读取桌面或外部图像。
+    fn snapshot(hwnd: HWND, path: &std::path::Path) {
+        let r = client_rect(hwnd);
+        let (w, h) = (r.right, r.bottom);
+        assert!((1..=4096).contains(&w) && (1..=4096).contains(&h));
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        unsafe {
+            let screen = GetDC(Some(hwnd));
+            let dc = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, w, h);
+            ReleaseDC(Some(hwnd), screen);
+            assert!(!bitmap.is_invalid() && !dc.is_invalid());
+            let old = SelectObject(dc, bitmap.into());
+            solid(dc, &r, COLORREF(0x00ffffff));
+            SendMessageW(
+                hwnd,
+                WM_PRINT,
+                Some(WPARAM(dc.0 as usize)),
+                Some(LPARAM((PRF_CLIENT | PRF_CHILDREN) as isize)),
+            );
+            SelectObject(dc, old);
+            let mut info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            // 32 位整行无需填充，缓冲区恰好容纳 h 行，位图已从 DC 取出。
+            let lines = GetDIBits(
+                dc,
+                bitmap,
+                0,
+                h as u32,
+                Some(pixels.as_mut_ptr().cast()),
+                &mut info,
+                DIB_RGB_COLORS,
+            );
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
+            assert_eq!(lines, h);
+        }
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+            pixel[3] = 255;
+        }
+        image::save_buffer(
+            path,
+            &pixels,
+            w as u32,
+            h as u32,
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+    }
 
     // 使用隐藏的原生窗口，验证 Win32 控件的实际读写。
     fn test_window(page: Page) -> Result<Window> {
