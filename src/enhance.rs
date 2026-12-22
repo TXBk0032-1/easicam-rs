@@ -300,7 +300,7 @@ mod tests {
             pixels[4]
         };
         assert!(sample(175).abs_diff(sample(220)) <= 5);
-        for row in processor.tone.chunks_exact(256) {
+        for row in processor.tone.as_chunks::<256>().0 {
             assert!(row.windows(2).all(|p| p[0] <= p[1] + 1));
         }
     }
