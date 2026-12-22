@@ -149,20 +149,34 @@ impl Processor {
         let key = (opt.paper, opt.shadow, opt.contrast);
         if self.tone_settings != Some(key) {
             self.tone.resize(256 * 256, 0);
-            for bg in 80i32..=255 {
+            // 暗区逐渐引入补偿，避免纸色跨过 80 时整片跳亮。
+            for bg in 49i32..=255 {
+                let weight = (bg - 48).min(64);
                 let mut lift = 0;
                 if opt.paper {
-                    lift += ((231 - bg) * 2 / 3).clamp(-8, 30);
+                    // 只在较亮的纸面提高补偿上限，深色物体仍沿用较低增益。
+                    let cap = 30 + (bg - 120).clamp(0, 42) * 4 / 5;
+                    lift += ((239 - bg) * 9 / 10).clamp(-8, cap);
                 }
                 if opt.shadow {
                     lift += ((212 - bg) / 2).clamp(0, 36);
                 }
+                let mut previous = 0;
                 for l in 0..=255 {
-                    let mut d = lift.min(52) * l.min(bg) / bg;
+                    let mut d = lift.min(64) * l.min(bg) / bg;
+                    if opt.paper {
+                        // 轻压纸色附近的透字，随笔画加深退回原曲线。
+                        let delta = bg - l;
+                        let faint = (delta / 2).min((36 - delta) / 5).clamp(0, 5);
+                        d += faint * (bg - 120).clamp(0, 48) / 48;
+                    }
                     if opt.contrast {
                         d -= ((bg - l - 8) / 5).clamp(0, 22);
                     }
-                    self.tone[(bg * 256 + l) as usize] = d as i8;
+                    // 多项整数舍入叠加时，仍保持灰阶单调。
+                    let value = (l + ((d * weight + 32) >> 6)).max(previous);
+                    self.tone[(bg * 256 + l) as usize] = (value - l) as i8;
+                    previous = value;
                 }
             }
             self.tone_settings = Some(key);
@@ -187,7 +201,13 @@ impl Processor {
                     right = vertical((x / N + 1).min(cols - 1));
                 }
                 let [b, g, r, a] = *pixel;
-                if opt.protect && b.max(g).max(r) - b.min(g).min(r) > 48 {
+                // 低饱和区域保留增强，彩色笔迹逐渐过渡到原色。
+                let chroma = if opt.protect {
+                    b.max(g).max(r) - b.min(g).min(r)
+                } else {
+                    0
+                };
+                if chroma >= 80 {
                     continue;
                 }
                 let dx = ((x + N / 2) % N) as i32;
@@ -202,14 +222,35 @@ impl Processor {
                         d += (edge / 8).clamp(-16, 16);
                     }
                 }
-                let adjust =
-                    |c: u8, gain: i32| (((i32::from(c) * gain + 128) >> 8) + d).clamp(0, 255) as u8;
-                *pixel = [
+                let adjust = |c: u8, gain: i32| {
+                    let c = i32::from(c);
+                    let enhanced = (((c * gain + 128) >> 8) + d).clamp(0, 255);
+                    if chroma <= 32 {
+                        enhanced as u8
+                    } else {
+                        let weight = i32::from(80 - chroma);
+                        ((enhanced * weight + c * (48 - weight) + 24) / 48) as u8
+                    }
+                };
+                let mut out = [
                     adjust(b, gains[0]),
                     adjust(g, gains[1]),
                     adjust(r, gains[2]),
                     a,
                 ];
+                // 混合光源下，整帧白平衡仍可能让纸面一端偏青、另一端偏红。
+                // 仅对明亮且接近中性的纸面收窄色差。
+                if opt.balance && opt.paper && l > 136 {
+                    let [b, g, r, _] = out;
+                    let spread = i32::from(b.max(g).max(r) - b.min(g).min(r));
+                    let strength = (32 - spread).max(0) * (l - 136).min(64);
+                    let grey = grey(out);
+                    for c in &mut out[..3] {
+                        let v = i32::from(*c);
+                        *c = (v + (((grey - v) * strength + 1024) >> 11)) as u8;
+                    }
+                }
+                *pixel = out;
             }
         }
     }
@@ -218,6 +259,52 @@ impl Processor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dark_paper_and_colour_protection_have_no_abrupt_steps() {
+        let mut processor = Processor::default();
+        let mut sample = |bg: u8, chroma: u8| {
+            let mut pixels = [bg, bg, bg, 255].repeat(64);
+            pixels[2] += chroma;
+            processor.apply(
+                &mut pixels,
+                8,
+                Options {
+                    enabled: true,
+                    balance: false,
+                    ..Default::default()
+                },
+            );
+            pixels[0]
+        };
+        let dark: Vec<_> = (40..=120).map(|bg| sample(bg, 0)).collect();
+        assert_eq!((dark[0], dark[80]), (40, 150));
+        assert!(dark.windows(2).all(|p| p[0].abs_diff(p[1]) <= 2));
+        let colour: Vec<_> = (0..=90).map(|c| sample(120, c)).collect();
+        assert_eq!((colour[0], colour[90]), (150, 120));
+        assert!(colour.windows(2).all(|p| p[0].abs_diff(p[1]) <= 1));
+    }
+
+    #[test]
+    fn paper_tone_keeps_faint_marks_and_balances_uneven_light() {
+        let mut processor = Processor::default();
+        let options = Options {
+            enabled: true,
+            balance: false,
+            ..Default::default()
+        };
+        let mut sample = |bg: u8| {
+            let mut pixels = [bg, bg, bg, 255].repeat(64);
+            pixels[..3].fill(bg - 10);
+            processor.apply(&mut pixels, 8, options);
+            assert!(pixels[0] + 4 <= pixels[4] && pixels[4] < 255);
+            pixels[4]
+        };
+        assert!(sample(175).abs_diff(sample(220)) <= 5);
+        for row in processor.tone.chunks_exact(256) {
+            assert!(row.windows(2).all(|p| p[0] <= p[1] + 1));
+        }
+    }
+
     #[test]
     fn defaults_and_disabled_switch_keep_original_pixels() {
         let mut o: Options = serde_json::from_str("{}").unwrap();
