@@ -354,15 +354,12 @@ impl Surface {
 
 impl Pass<'_> {
     fn row(&self, y: usize, row: &mut [[u8; 4]]) {
-        #[cfg(target_arch = "x86_64")]
-        if matches!(self.kernel, Kernel::Avx2) {
-            // 在行首选择 AVX2，让每行的多个分段共用向量常量与寄存器。
-            unsafe {
-                self.row_avx2(y, row);
-            }
-            return;
+        match self.kernel {
+            Kernel::Scalar => self.row_impl::<false, false>(y, row),
+            #[cfg(target_arch = "x86_64")]
+            // 安全性：Kernel::detect 已确认当前 CPU 支持 AVX2。
+            Kernel::Avx2 => unsafe { self.row_avx2(y, row) },
         }
-        self.row_impl::<false, false>(y, row);
     }
 
     #[cfg(target_arch = "x86_64")]
