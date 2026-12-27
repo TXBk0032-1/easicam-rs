@@ -1062,6 +1062,16 @@ impl Session {
         self.fullscreen.as_ref().map(|(id, _)| *id)
     }
 
+    /// 仅处理真正打开过的页面，避免删除长文档时遍历全部页码。
+    #[cfg(any(windows, test))]
+    pub(crate) fn forget_pages(&mut self, first: u64, pages: u32) {
+        let end = first.saturating_add(u64::from(pages.saturating_sub(1)));
+        let ids: Vec<_> = self.photos.range(first..=end).map(|(&id, _)| id).collect();
+        for id in ids {
+            self.forget_photo(id);
+        }
+    }
+
     pub fn forget_photo(&mut self, id: u64) {
         if self.current_source == Source::Photo(id) {
             self.current_source = Source::Live;
@@ -1527,6 +1537,29 @@ mod tests {
             assert!(i.strokes.erased_since(previous).is_some());
         }
         assert!(i.strokes.erased_since(first).is_none());
+    }
+
+    #[test]
+    fn pdf_pages_keep_separate_ink_and_forget_only_the_deleted_document() {
+        let mut s = Session::new();
+        s.set_source(Source::Photo(40));
+        stroke(s.current_mut(), 10.);
+        s.set_source(Source::Photo(41));
+        assert!(s.current().strokes.is_empty());
+        s.current_mut().transform.quarter_turns = 1;
+        s.set_source(Source::Photo(40));
+        assert_eq!(s.current().strokes.len(), 1);
+        assert_eq!(s.current().transform.quarter_turns, 0);
+        s.add_comparison(Source::Photo(40)).unwrap();
+        s.add_comparison(Source::Photo(41)).unwrap();
+        s.add_comparison(Source::Photo(42)).unwrap();
+        s.forget_pages(40, 2);
+        assert_eq!(s.cells().len(), 1);
+        assert_eq!(s.current().source, Source::Photo(42));
+        s.exit_compare();
+        assert_eq!(s.current().source, Source::Live);
+        s.set_source(Source::Photo(40));
+        assert!(s.current().strokes.is_empty());
     }
 
     #[test]

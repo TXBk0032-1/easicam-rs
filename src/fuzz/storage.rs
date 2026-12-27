@@ -548,6 +548,7 @@ fn a_junction_below_the_photo_folder_is_never_followed() {
         width: 1,
         height: 1,
         duration_ms: None,
+        pdf: None,
         inferred: false,
         retention_start: None,
     };

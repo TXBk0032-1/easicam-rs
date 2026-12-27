@@ -6,11 +6,51 @@ pub(super) const TILE: usize = 32;
 const SIDE: usize = 6;
 const SAMPLES: usize = SIDE * SIDE;
 
+/// 插值区域里实际出现的两端底色。文字等孤立极值不参与扩展范围。
+#[derive(Default, Clone, Copy, Debug)]
+pub(super) struct Range {
+    pub low: i32,
+    pub high: i32,
+}
+
+impl Range {
+    pub fn new(v: i32) -> Self {
+        Self { low: v, high: v }
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            low: self.low.min(other.low),
+            high: self.high.max(other.high),
+        }
+    }
+
+    // 斜切或偏离格子中心的分界可能被 80 分位数完全忽略。沿格子四边取三点，
+    // 只有同一条边上的亮度足够一致时，才把它当成一片底色。
+    fn sides(samples: &[i32; SAMPLES]) -> Self {
+        let end = SIDE - 1;
+        let mut low = 255;
+        let mut high = 0;
+        for (start, stride) in [(0, 1), (SIDE * end, 1), (0, SIDE), (end, SIDE)] {
+            let a = samples[start];
+            let b = samples[start + SIDE / 2 * stride];
+            let c = samples[start + end * stride];
+            if a.max(b).max(c) - a.min(b).min(c) <= 12 {
+                let v = (a + b + c + 1) / 3;
+                low = low.min(v);
+                high = high.max(v);
+            }
+        }
+        Self { low, high }
+    }
+}
+
 #[derive(Default, Clone, Copy, Debug)]
 pub(super) struct Cell {
     pub bg: i32,
     /// 0 表示不做纸面补偿，256 表示完整补偿。
     pub confidence: i32,
+    pub range: Range,
 }
 
 #[derive(Default)]
@@ -66,11 +106,26 @@ impl White {
     }
 }
 
-fn sample_row(row: &mut [Cell], pixels: &[[u8; 4]], w: usize, y: usize, balance: bool) -> White {
+fn sample_row<const BACKGROUND: bool, const FLICKER: bool>(
+    row: &mut [Cell],
+    pixels: &[[u8; 4]],
+    w: usize,
+    y: usize,
+    balance: bool,
+) -> White {
     let mut white = White::default();
     let coords = |start: usize, end: usize| {
         let size = (end - start).min(TILE);
-        std::array::from_fn::<_, SIDE, _>(|i| start + (2 * i + 1) * size / (2 * SIDE))
+        let mut points =
+            std::array::from_fn::<_, SIDE, _>(|i| start + (2 * i + 1) * size / (2 * SIDE));
+        // 最外侧没有相邻网格可供参考，采到图边才能识别只露出一两像素的底色。
+        if start == 0 {
+            points[0] = start;
+        }
+        if start + size == end {
+            points[SIDE - 1] = end - 1;
+        }
+        points
     };
     let ys = coords(y * TILE, pixels.len() / w);
     for (x, cell) in row.iter_mut().enumerate() {
@@ -84,29 +139,57 @@ fn sample_row(row: &mut [Cell], pixels: &[[u8; 4]], w: usize, y: usize, balance:
                 let p = line[ix];
                 let [b, g, r, _] = p;
                 let l = grey(p);
-                *value = l;
+                if BACKGROUND || FLICKER {
+                    *value = l;
+                }
                 let spread = i32::from(b.max(g).max(r) - b.min(g).min(r));
                 if balance {
                     white.sample(p, l, spread);
                 }
-                // 深色皮肤和印刷色块在暗处的绝对色差也会变小。
-                neutral += (16 + l / 5 - spread).clamp(0, 20);
-                let slope = (l - grey(line[if ix + 1 < w { ix + 1 } else { ix - 1 }])).abs();
-                texture += (slope - 4).clamp(0, 16);
+                if BACKGROUND {
+                    // 深色皮肤和印刷色块在暗处的绝对色差也会变小。
+                    neutral += (16 + l / 5 - spread).clamp(0, 20);
+                    let slope = (l - grey(line[if ix + 1 < w { ix + 1 } else { ix - 1 }])).abs();
+                    texture += (slope - 4).clamp(0, 16);
+                }
             }
         }
+        if !BACKGROUND && !FLICKER {
+            continue;
+        }
+        let sides = if BACKGROUND {
+            Range::sides(&samples)
+        } else {
+            Range::default()
+        };
         let bg = *samples.select_nth_unstable(SAMPLES * 4 / 5).1;
+        if !BACKGROUND {
+            cell.bg = bg;
+            continue;
+        }
         // 白纸上容许少量笔画。缺少均匀底色、纹理密集时连续降权。
+        let range = if sides.high - sides.low >= 36 {
+            sides.union(Range::new(bg))
+        } else {
+            Range::new(bg)
+        };
         let flat: i32 = samples
             .iter()
-            .map(|v| (24 - (v - bg).abs()).clamp(0, 12))
+            .map(|v| {
+                let dist = (v - range.low).abs().min((v - range.high).abs());
+                (24 - dist).clamp(0, 12)
+            })
             .sum();
         let n = SAMPLES as i32;
         let confidence = (neutral * 256 / (n * 16))
             .min(flat * 256 / (n * 6))
             .min(352 - texture * 24 / n)
             .clamp(0, 256);
-        *cell = Cell { bg, confidence };
+        *cell = Cell {
+            bg,
+            confidence,
+            range,
+        };
     }
     white
 }
@@ -131,8 +214,14 @@ fn smooth(raw: &[Cell], cols: usize, x: usize, y: usize) -> Cell {
             area += k;
         }
     }
+    let bg = (sum + total / 2) / total;
     Cell {
-        bg: (sum + total / 2) / total,
+        bg,
+        range: if cell.range.low == cell.range.high {
+            Range::new(bg)
+        } else {
+            cell.range
+        },
         confidence: (2 * cell.confidence + (confidence + area / 2) / area + 1) / 3,
     }
 }
@@ -163,11 +252,10 @@ impl Grid {
         self.exposure = Some(avg);
         self.previous.clear();
         self.previous.extend(self.raw.iter().map(|v| v.bg));
-        if level > 64. {
-            (256. * avg / level).round().clamp(236., 276.) as i32
-        } else {
-            256
-        }
+        // 低照度下逐渐引入补偿，避免刚越过 64 级时整帧亮度反跳。
+        let weight = ((level - 48.) / 32.).clamp(0., 1.);
+        let delta = (256. * (avg - level) / level.max(1.)).clamp(-20., 20.);
+        (256. + weight * delta).round() as i32
     }
 
     pub fn measure(
@@ -188,7 +276,16 @@ impl Grid {
         let cols = w.div_ceil(TILE);
         self.cols = cols;
         self.raw.resize(cols * h.div_ceil(TILE), Cell::default());
-        let sample = |(y, row): (usize, &mut [Cell])| sample_row(row, pixels, w, y, opt.balance);
+        let sample = |(y, row): (usize, &mut [Cell])| {
+            // 白平衡只需累加颜色。抑闪需要亮度分位数，但不需要计算纹理与置信度。
+            if opt.needs_background() {
+                sample_row::<true, false>(row, pixels, w, y, opt.balance)
+            } else if opt.flicker {
+                sample_row::<false, true>(row, pixels, w, y, opt.balance)
+            } else {
+                sample_row::<false, false>(row, pixels, w, y, true)
+            }
+        };
         let white = if parallel {
             self.raw
                 .par_chunks_mut(cols)
@@ -209,8 +306,11 @@ impl Grid {
         }
         // 先把纸面和像素换算到同一曝光下，再查局部增益。历史只保存未校正的测量值。
         if light != 256 {
+            let adjust = |v: i32| ((v * light + 128) >> 8).min(255);
             for cell in &mut self.raw {
-                cell.bg = ((cell.bg * light + 128) >> 8).min(255);
+                cell.bg = adjust(cell.bg);
+                cell.range.low = adjust(cell.range.low);
+                cell.range.high = adjust(cell.range.high);
             }
         }
         self.cells.resize(self.raw.len(), Cell::default());

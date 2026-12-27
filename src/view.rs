@@ -25,12 +25,12 @@ use crate::session::{
 };
 use crate::state::Event;
 use crate::still::{self, Calibration, Correction};
-use crate::storage::{FocusChange, Pixels, Recovery, SavedPhoto, Settings, Store};
+use crate::storage::{FocusChange, PendingImport, Pixels, Recovery, SavedPhoto, Settings, Store};
 use crate::touch::{Device, Region, Role, Sample, Tool, Touches};
 use crate::ui::{Command, InfoDialog, Mode, Model};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -318,15 +318,20 @@ struct SavedSession {
     session: Session,
     photos: Vec<SavedPhoto>,
 }
+#[path = "view_photo.rs"]
+mod view_photo;
+use view_photo::PhotoRequest;
+
 enum Job {
     Save(u64, PhotoOrigin, Pixels, u8, bool),
     Still(u64, PhotoOrigin, Pixels, Correction, Pixels, u8, bool),
     Import(u64, Vec<PathBuf>),
-    Load(u64, SavedPhoto),
-    Thumbnail(u64, SavedPhoto),
+    Load(u64, PhotoRequest),
+    Thumbnail(u64, PhotoRequest),
     Delete(u64, u64),
-    Export(u64, PathBuf, PathBuf),
-    Send(u64, Vec<PathBuf>),
+    ForgetRemoved(u64, HashSet<u64>),
+    Export(u64, PhotoRequest, PathBuf),
+    Send(u64, PhotoRequest),
     SaveSettings(u64, SettingChange),
     SaveUploadCache(CachedUpload),
     LogPerformance(String),
@@ -355,7 +360,6 @@ fn flush_snapshot(tx: &Sender<RecoveryJob>, saved: SavedSession, wait: Duration)
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PhotoOrigin {
-    Import,
     Capture,
     Whiteboard,
     Scan(u64),
@@ -383,6 +387,7 @@ impl Job {
             Self::LogPerformance(_) => Some(WorkClass::Diagnostics),
             Self::SaveSettings(..)
             | Self::SaveUploadCache(_)
+            | Self::ForgetRemoved(..)
             | Self::MaintainRegistry
             | Self::Quit => None,
             _ => Some(WorkClass::User),
@@ -391,9 +396,11 @@ impl Job {
 }
 enum WorkResult {
     Photo(u64, PhotoOrigin, io::Result<SavedPhoto>),
+    Imported(u64, Vec<SavedPhoto>),
     Loaded(u64, u64, io::Result<Frame>),
     Thumbnail(u64, u64, io::Result<Frame>),
     Deleted(u64, u64, io::Result<bool>),
+    Forgotten(u64, HashSet<u64>, io::Result<usize>),
     Notice(u64, String),
     WhiteboardSent(u64, io::Result<()>),
     SettingsWritten(u64, io::Result<()>),
@@ -543,15 +550,19 @@ fn frame_of(p: Pixels) -> Frame {
 /// The length each video shows on its thumbnail. A video whose length is not
 /// known (a registry rebuilt from its folder keeps none) shows none, rather
 /// than a length of 0.
-fn video_lengths(photos: &[SavedPhoto]) -> BTreeMap<u64, Duration> {
-    photos
-        .iter()
-        .filter(|p| p.is_video())
-        .filter_map(|p| {
-            let ms = p.duration_ms.filter(|&ms| ms > 0)?;
-            Some((p.id, Duration::from_millis(ms)))
-        })
-        .collect()
+fn video_length(photo: &SavedPhoto) -> Option<(u64, Duration)> {
+    let ms = photo.duration_ms.filter(|&ms| ms > 0)?;
+    photo
+        .is_video()
+        .then(|| (photo.id, Duration::from_millis(ms)))
+}
+
+fn photo_row(photo: &SavedPhoto) -> (u64, String) {
+    if let Some(pdf) = &photo.pdf {
+        return (photo.id, pdf.name.clone());
+    }
+    let name = photo.path.file_name().unwrap_or_default().to_string_lossy();
+    (photo.id, name.into_owned())
 }
 
 /// Lang.FileExplorer.ImportVideoFailed: a video Windows cannot open.
@@ -564,10 +575,10 @@ fn video_failed(path: &std::path::Path) -> String {
 }
 
 /// 用缩略图尺寸验证视频可解码，再保存到相册。
-fn import_video(
+fn prepare_video(
     store: &Store,
     source: &std::path::Path,
-) -> std::result::Result<SavedPhoto, String> {
+) -> std::result::Result<PendingImport, String> {
     let (info, _) = crate::video::probe_thumbnail(source).map_err(|error| {
         crate::diagnostic!("video probe {}: {error}", source.display());
         if error.kind() == io::ErrorKind::Unsupported {
@@ -577,7 +588,7 @@ fn import_video(
         }
     })?;
     store
-        .import_video(source, info.width, info.height, info.duration)
+        .prepare_import_video(source, info.width, info.height, info.duration)
         .map_err(|e| {
             let name = source
                 .file_name()
@@ -585,6 +596,156 @@ fn import_video(
                 .to_string_lossy();
             format!("无法保存视频 {name}：{e}")
         })
+}
+
+/// 整个导入只占一个用户任务名额。首个成功项立即显示，之后逐批落盘、通知界面。
+struct ImportRun {
+    generation: u64,
+    paths: std::vec::IntoIter<PathBuf>,
+    imported: usize,
+    failed: Vec<(PathBuf, io::Error)>,
+    first: bool,
+}
+
+impl ImportRun {
+    fn new(generation: u64, paths: Vec<PathBuf>) -> Self {
+        Self {
+            generation,
+            paths: paths.into_iter(),
+            imported: 0,
+            failed: vec![],
+            first: true,
+        }
+    }
+
+    /// 返回本次导入是否已结束。每个小批次内绝不暴露尚未完成登记的副本。
+    fn advance(
+        &mut self,
+        store: &Store,
+        closing: &AtomicBool,
+        out: &Sender<WorkResult>,
+        view: ViewHandle,
+    ) -> bool {
+        const BATCH: usize = 16;
+        const SLICE: Duration = Duration::from_millis(120);
+        let started = Instant::now();
+        let mut pending = Vec::with_capacity(BATCH);
+        let mut sources = Vec::with_capacity(BATCH);
+        let mut media_error = None;
+        for _ in 0..BATCH {
+            if closing.load(Ordering::Relaxed) || started.elapsed() >= SLICE {
+                break;
+            }
+            let Some(path) = self.paths.next() else { break };
+            if crate::video::is_audio(&path) {
+                continue;
+            }
+            let pdf = crate::storage::is_pdf_path(&path);
+            let video = crate::video::is_video(&path);
+            if video || pdf {
+                let result = if pdf {
+                    store.prepare_import_pdf(&path).map_err(|error| {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        format!("无法导入 {name}：{error}")
+                    })
+                } else {
+                    prepare_video(store, &path)
+                };
+                match result {
+                    Ok(item) => pending.push(item),
+                    Err(text) => {
+                        media_error = Some(text);
+                        break;
+                    }
+                }
+            } else {
+                match store.prepare_import_photo(&path) {
+                    Ok(item) => pending.push(item),
+                    Err(error) => {
+                        self.failed.push((path, error));
+                        continue;
+                    }
+                }
+            }
+            sources.push(path);
+            // 文档单独交付，避免后面的解码操作拖延已就绪的封面。
+            if self.first
+                || pdf
+                || (!video
+                    && self.paths.as_slice().first().is_some_and(|p| {
+                        crate::video::is_video(p) || crate::storage::is_pdf_path(p)
+                    }))
+            {
+                break;
+            }
+        }
+
+        let generation = self.generation;
+        let mut changed = false;
+        if !pending.is_empty() {
+            match store.commit_imports(pending) {
+                Ok(photos) => {
+                    self.first = false;
+                    self.imported += photos
+                        .iter()
+                        .filter(|p| !p.is_video() && p.pdf.is_none())
+                        .count();
+                    let _ = out.send(WorkResult::Imported(generation, photos));
+                    changed = true;
+                }
+                Err(error) => {
+                    crate::diagnostic!("import registry: {error}");
+                    for source in sources {
+                        if crate::video::is_video(&source) || crate::storage::is_pdf_path(&source) {
+                            let kind = if crate::storage::is_pdf_path(&source) {
+                                "PDF"
+                            } else {
+                                "视频"
+                            };
+                            let name = source.file_name().unwrap_or_default().to_string_lossy();
+                            let _ = out.send(WorkResult::Notice(
+                                generation,
+                                format!("无法保存{kind} {name}：{error}"),
+                            ));
+                            changed = true;
+                        } else {
+                            self.failed
+                                .push((source, io::Error::new(error.kind(), error.to_string())));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(text) = media_error {
+            let _ = out.send(WorkResult::Notice(generation, text));
+            changed = true;
+        }
+        let done = self.paths.len() == 0 || closing.load(Ordering::Relaxed);
+        if done && let Some(text) = import_notice(self.imported, &self.failed) {
+            let _ = out.send(WorkResult::Notice(generation, text));
+            changed = true;
+        }
+        if changed {
+            view.post(WM_APP_WORK);
+        }
+        done
+    }
+}
+
+/// 每批之间处理一个交互任务。后续导入和设置按原顺序排队，拍照不能越过
+/// 尚未写盘的设置，否则可能把整批照片分散到不同目录，或把新照片写到旧目录。
+fn between_imports(queue: &mut VecDeque<Job>) -> Option<Job> {
+    let mut settings_pending = false;
+    let index = queue.iter().position(|job| match job {
+        Job::SaveSettings(..) => {
+            settings_pending = true;
+            false
+        }
+        Job::Save(..) | Job::Still(..) => !settings_pending,
+        Job::Load(..) | Job::Thumbnail(..) | Job::ForgetRemoved(..) => true,
+        _ => false,
+    })?;
+    queue.remove(index)
 }
 
 struct Worker {
@@ -656,8 +817,23 @@ impl Worker {
                 .ok();
             let mut maps = still::MapCache::default();
             let mut expires = None::<Instant>;
+            let mut importing: Option<ImportRun> = None;
+            let mut deferred = VecDeque::new();
             loop {
-                let job = if let Some(deadline) = expires {
+                let job = if let Some(run) = &mut importing {
+                    if run.advance(&store, &closing, &out, view) {
+                        importing = None;
+                        p[WorkClass::User as usize].fetch_sub(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    deferred.extend(rx.try_iter().take(16));
+                    let Some(job) = between_imports(&mut deferred) else {
+                        continue;
+                    };
+                    job
+                } else if let Some(job) = deferred.pop_front() {
+                    job
+                } else if let Some(deadline) = expires {
                     let now = Instant::now();
                     if now >= deadline {
                         maps = Default::default();
@@ -703,7 +879,9 @@ impl Worker {
                         if settings.auto_denoise {
                             crate::denoise::spatial(&mut photo);
                         }
-                        let options = settings.enhancement;
+                        // 独立单帧没有上一帧曝光，无需计算和保存抑闪历史。
+                        let mut options = settings.enhancement;
+                        options.flicker = false;
                         if options.enabled {
                             crate::enhance::Processor::default().apply(
                                 &mut photo.data,
@@ -720,85 +898,39 @@ impl Worker {
                         save(generation, origin, pixels, turns, mirror)
                     }
                     Job::Import(generation, paths) => {
-                        // Each picture or video joins the list as soon as it
-                        // is in, in the order chosen (ImportExplorer.InsertImages);
-                        // pictures that fail are summed up once all were tried.
-                        let mut imported = 0;
-                        let mut failed = vec![];
-                        for source in &paths {
-                            if closing.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            if crate::video::is_audio(source) {
-                                continue;
-                            }
-                            if crate::video::is_video(source) {
-                                match import_video(&store, source) {
-                                    Ok(video) => {
-                                        let _ = out.send(WorkResult::Photo(
-                                            generation,
-                                            PhotoOrigin::Import,
-                                            Ok(video),
-                                        ));
-                                    }
-                                    Err(text) => {
-                                        let _ = out.send(WorkResult::Notice(generation, text));
-                                    }
-                                }
-                                view.post(WM_APP_WORK);
-                                continue;
-                            }
-                            let result = store.import_photo(source);
-                            match result {
-                                Ok(photo) => {
-                                    imported += 1;
-                                    let _ = out.send(WorkResult::Photo(
-                                        generation,
-                                        PhotoOrigin::Import,
-                                        Ok(photo),
-                                    ));
-                                    view.post(WM_APP_WORK);
-                                }
-                                Err(e) => failed.push((source.to_path_buf(), e)),
-                            }
-                        }
-                        import_notice(imported, &failed).map(|s| WorkResult::Notice(generation, s))
+                        importing = Some(ImportRun::new(generation, paths));
+                        continue;
                     }
                     Job::Load(generation, photo) => Some(WorkResult::Loaded(
                         generation,
                         photo.id,
-                        if photo.is_video() {
-                            crate::video::probe(&photo.path).map(|(_, poster)| frame_of(poster))
-                        } else {
-                            Store::load_pixels(&photo.path).map(frame_of)
-                        },
+                        photo.load(false).map(frame_of),
                     )),
                     Job::Thumbnail(generation, photo) => Some(WorkResult::Thumbnail(
                         generation,
                         photo.id,
-                        if photo.is_video() {
-                            crate::video::probe_thumbnail(&photo.path).map(|(_, poster)| poster)
-                        } else {
-                            Store::load_thumbnail(&photo.path, 160, 160)
-                        }
-                        .map(frame_of),
+                        photo.load(true).map(frame_of),
                     )),
                     Job::Delete(generation, id) => {
                         Some(WorkResult::Deleted(generation, id, store.delete_photo(id)))
                     }
+                    Job::ForgetRemoved(generation, removed) => {
+                        let result = store.forget_removed_photos(&removed);
+                        if let Err(error) = &result {
+                            crate::diagnostic!("forget removed photos: {error}");
+                        }
+                        Some(WorkResult::Forgotten(generation, removed, result))
+                    }
                     Job::Export(generation, from, to) => Some(WorkResult::Notice(
                         generation,
-                        // A video is saved as its file, without the ink.
-                        match (std::fs::copy(&from, to), crate::video::is_video(&from)) {
-                            (Ok(_), false) => "照片已导出".into(),
-                            (Ok(_), true) => "视频已导出".into(),
-                            (Err(e), _) => format!("导出失败：{e}"),
+                        match from.export(&to) {
+                            Ok(text) => text.into(),
+                            Err(e) => format!("导出失败：{e}"),
                         },
                     )),
-                    Job::Send(generation, paths) => Some(WorkResult::WhiteboardSent(
-                        generation,
-                        crate::whiteboard::send_and_return(&paths),
-                    )),
+                    Job::Send(generation, photo) => {
+                        Some(WorkResult::WhiteboardSent(generation, photo.send()))
+                    }
                     Job::MaintainRegistry => {
                         if let Err(e) = store.maintain_registry() {
                             crate::diagnostic!("photo retention: {e}");
@@ -992,6 +1124,7 @@ struct Ui {
     loading: BTreeSet<u64>,
     loading_thumbnails: BTreeSet<u64>,
     failed_images: BTreeSet<u64>,
+    failed_thumbnails: BTreeSet<u64>,
     generation: u64,
     initial_recovery: Option<Recovery<SavedSession>>,
     /// Contacts on the pictures: writing, erasing and gestures.
@@ -1178,6 +1311,7 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
             loading: BTreeSet::new(),
             loading_thumbnails: BTreeSet::new(),
             failed_images: BTreeSet::new(),
+            failed_thumbnails: BTreeSet::new(),
             camera_session: 0,
             generation: 1,
             initial_recovery: recovery,
@@ -1985,13 +2119,13 @@ impl Ui {
                     if let Some(current) = registered.remove(&photo.id) {
                         self.photos.push(current);
                     } else {
-                        self.session.forget_photo(photo.id);
+                        self.session.forget_pages(photo.id, photo.page_count());
                         missing += 1;
                     }
                 }
                 self.sync_photo_rows();
                 if missing > 0 {
-                    self.toast(hwnd, format!("已跳过 {missing} 张被外部删除的照片"));
+                    self.toast(hwnd, format!("已跳过 {missing} 个被外部删除的文件"));
                 }
                 self.ensure_images();
             } else {
@@ -2067,6 +2201,7 @@ impl Ui {
         self.loading.clear();
         self.loading_thumbnails.clear();
         self.failed_images.clear();
+        self.failed_thumbnails.clear();
         self.player = None;
         self.posters.clear();
         self.fresh.clear();
@@ -2091,38 +2226,85 @@ impl Ui {
             let _ = KillTimer(Some(hwnd), PANEL_TIMER);
         }
     }
-    fn forget_photos(&mut self, ids: &[u64]) {
+    fn forget_missing_photos(&mut self, removed: &HashSet<PathBuf>) {
+        let mut ids = self.store.removed_photo_ids(removed);
+        ids.extend(
+            self.photos
+                .iter()
+                .filter(|p| removed.contains(&p.path))
+                .map(|p| p.id),
+        );
         if ids.is_empty() {
             return;
         }
-        self.photos.retain(|p| !ids.contains(&p.id));
-        self.sync_photo_rows();
-        for &id in ids {
-            self.images.remove(&id);
-            self.thumbnails.remove(&id);
-            self.failed_images.remove(&id);
-            self.session.forget_photo(id);
+        self.forget_photos(&ids);
+        // Shell 已经删除文件。即使正在关闭，也要在 Quit 前处理登记，不能再发 Delete。
+        if let Err(std::sync::mpsc::SendError(Job::ForgetRemoved(_, ids))) = self
+            .worker
+            .tx
+            .send(Job::ForgetRemoved(self.generation, ids))
+            && let Err(error) = self.store.forget_removed_photos(&ids)
+        {
+            crate::diagnostic!("forget removed photos after worker stopped: {error}");
         }
+    }
+
+    fn forget_photos(&mut self, ids: &HashSet<u64>) {
+        let mut removed = Vec::new();
+        self.photos.retain(|p| {
+            if ids.contains(&p.id) {
+                removed.push((p.id, p.page_count()));
+                return false;
+            }
+            true
+        });
+        if removed.is_empty() {
+            return;
+        }
+        self.sync_photo_rows();
+        // 清理已打开的页和在途请求，不为整份长文档创建逐页记录。
+        for &(id, count) in &removed {
+            self.session.forget_pages(id, count);
+        }
+        let keep = |id: &u64| {
+            !removed.iter().any(|&(base, count)| {
+                id.checked_sub(base)
+                    .is_some_and(|index| index < u64::from(count))
+            })
+        };
+        self.images.retain(|id, _| keep(id));
+        self.thumbnails.retain(|id, _| keep(id));
+        self.loading.retain(keep);
+        self.loading_thumbnails.retain(keep);
+        self.posters.retain(|id, _| keep(id));
+        self.fresh.retain(keep);
+        self.failed_images.retain(keep);
+        self.failed_thumbnails.retain(keep);
         self.sync_model();
         self.snapshot.changed();
     }
 
+    fn append_photo(&mut self, photo: SavedPhoto) {
+        if photo.pdf.is_some() {
+            self.model
+                .add_pdf(self.photos.len(), photo.id, photo.page_count());
+        }
+        self.model.photo_rows.push(photo_row(&photo));
+        if let Some((id, duration)) = video_length(&photo) {
+            self.model.video_durations.insert(id, duration);
+        }
+        self.photos.push(photo);
+    }
+
     fn sync_photo_rows(&mut self) {
-        self.model.photo_rows = self
-            .photos
-            .iter()
-            .map(|p| {
-                (
-                    p.id,
-                    p.path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
-                )
-            })
-            .collect();
-        self.model.video_durations = video_lengths(&self.photos);
+        self.model.photo_rows = self.photos.iter().map(photo_row).collect();
+        self.model.sync_pdfs(
+            self.photos
+                .iter()
+                .enumerate()
+                .filter_map(|(row, p)| p.pdf.as_ref().map(|_| (row, p.id, p.page_count()))),
+        );
+        self.model.video_durations = self.photos.iter().filter_map(video_length).collect();
     }
     fn sync_model(&mut self) {
         self.model.selected_photo = match self.session.current().source {
@@ -2721,6 +2903,29 @@ impl Ui {
             }
             received = true;
             match r {
+                WorkResult::Imported(generation, photos)
+                    if generation == self.generation && self.visible =>
+                {
+                    let pictures = photos.iter().any(|p| !p.is_video() && p.pdf.is_none());
+                    let pdf_pages = photos
+                        .iter()
+                        .find_map(|p| p.pdf.as_ref().map(|pdf| pdf.pages));
+                    for photo in photos {
+                        self.append_photo(photo);
+                    }
+                    self.sync_model();
+                    self.snapshot.changed();
+                    if let Some(pages) = pdf_pages {
+                        self.model.pdf_imported();
+                        self.animate(hwnd);
+                        self.toast(hwnd, format!("已导入 PDF，共 {pages} 页"));
+                    } else {
+                        self.model.scroll_to_end();
+                        if pictures {
+                            self.toast(hwnd, "照片已保存");
+                        }
+                    }
+                }
                 WorkResult::Photo(generation, origin, result)
                     if generation == self.generation && self.visible =>
                 {
@@ -2733,30 +2938,19 @@ impl Ui {
                     match result {
                         Ok(photo) => {
                             let id = photo.id;
-                            let video = photo.is_video();
-                            self.photos.push(photo);
-                            self.sync_photo_rows();
+                            self.append_photo(photo);
                             self.sync_model();
-                            match origin {
-                                PhotoOrigin::Import => self.model.scroll_to_end(),
-                                PhotoOrigin::Capture
-                                | PhotoOrigin::Whiteboard
-                                | PhotoOrigin::Scan(_) => {
-                                    self.model.photo_captured(id);
-                                }
-                            }
+                            self.model.photo_captured(id);
                             self.animate(hwnd);
-                            self.ensure_images();
                             self.snapshot.changed();
                             if origin == PhotoOrigin::Whiteboard {
                                 self.whiteboard_sent(hwnd);
-                            } else if !video {
+                            } else {
                                 self.toast(hwnd, "照片已保存");
                             }
                         }
                         Err(e) => {
                             let operation = match origin {
-                                PhotoOrigin::Import => "导入",
                                 PhotoOrigin::Capture => "拍照",
                                 PhotoOrigin::Whiteboard => "发送到希沃白板",
                                 PhotoOrigin::Scan(_) => "扫描结果保存",
@@ -2766,9 +2960,12 @@ impl Ui {
                     }
                 }
                 WorkResult::Loaded(generation, id, result) if generation == self.generation => {
+                    // 导入窗口可能在读图期间已经删除了这张照片。
+                    if !self.loading.remove(&id) {
+                        continue;
+                    }
                     match result {
                         Ok(frame) => {
-                            self.loading.remove(&id);
                             if self.minimized && self.player.as_ref().is_none_or(|(p, _)| *p != id)
                             {
                                 continue;
@@ -2786,9 +2983,11 @@ impl Ui {
                             }
                         }
                         Err(e) => {
-                            self.loading.remove(&id);
                             self.failed_images.insert(id);
-                            let text = match self.photos.iter().find(|p| p.id == id) {
+                            let text = match self.photos.iter().find(|p| p.contains_id(id)) {
+                                Some(p) if p.pdf.is_some() => {
+                                    format!("无法读取 PDF 第 {} 页：{e}", id - p.id + 1)
+                                }
                                 Some(p) if p.is_video() => format!("无法读取视频封面：{e}"),
                                 _ => format!("照片无法读取：{e}"),
                             };
@@ -2797,7 +2996,9 @@ impl Ui {
                     }
                 }
                 WorkResult::Thumbnail(generation, id, result) if generation == self.generation => {
-                    self.loading_thumbnails.remove(&id);
+                    if !self.loading_thumbnails.remove(&id) {
+                        continue;
+                    }
                     match result {
                         Ok(frame) => {
                             if !self.minimized {
@@ -2805,14 +3006,21 @@ impl Ui {
                             }
                         }
                         Err(_) => {
-                            self.failed_images.insert(id);
+                            self.failed_thumbnails.insert(id);
                         }
                     }
                 }
                 WorkResult::Deleted(generation, id, result) if generation == self.generation => {
                     match result {
-                        Ok(_) => self.forget_photos(&[id]),
+                        Ok(_) => self.forget_photos(&HashSet::from([id])),
                         Err(e) => self.toast(hwnd, format!("删除失败：{e}")),
+                    }
+                }
+                WorkResult::Forgotten(generation, ids, result) if generation == self.generation => {
+                    // 之前已经落盘的导入或拍照结果可能还在队列里，按发送顺序再核对一次。
+                    self.forget_photos(&ids);
+                    if result.is_err() {
+                        self.toast(hwnd, "文件已删除，相册登记更新失败");
                     }
                 }
                 WorkResult::Notice(generation, s) if generation == self.generation => {
@@ -2873,20 +3081,18 @@ impl Ui {
         ids.dedup();
         self.images.retain(|id, _| ids.contains(id));
         for id in ids {
-            let cached_static_photo = self
-                .photos
-                .iter()
-                .find(|photo| photo.id == id)
-                .is_some_and(|photo| {
-                    !photo.is_video()
-                        && matches!(&self.renderer, Renderer::D2d(renderer) if renderer.photos.get(&id).is_some_and(|(bitmap, _, _)| bitmap.is_some()))
-                });
+            let Some(p) = self.photos.iter().find(|p| p.contains_id(id)) else {
+                continue;
+            };
+            let cached_static_photo = !p.is_video()
+                && matches!(&self.renderer, Renderer::D2d(renderer) if renderer.photos.get(&id).is_some_and(|(bitmap, _, _)| bitmap.is_some()));
             if !self.images.contains_key(&id)
                 && !cached_static_photo
                 && !self.loading.contains(&id)
                 && !self.failed_images.contains(&id)
-                && let Some(p) = self.photos.iter().find(|p| p.id == id)
-                && self.worker.submit(Job::Load(self.generation, p.clone()))
+                && self
+                    .worker
+                    .submit(Job::Load(self.generation, PhotoRequest::new(p, id)))
             {
                 self.loading.insert(id);
             }
@@ -2901,11 +3107,11 @@ impl Ui {
         for id in visible {
             if !self.thumbnails.contains_key(&id)
                 && !self.loading_thumbnails.contains(&id)
-                && !self.failed_images.contains(&id)
-                && let Some(p) = self.photos.iter().find(|p| p.id == id)
+                && !self.failed_thumbnails.contains(&id)
+                && let Some(p) = self.photos.iter().find(|p| p.contains_id(id))
                 && self
                     .worker
-                    .submit(Job::Thumbnail(self.generation, p.clone()))
+                    .submit(Job::Thumbnail(self.generation, PhotoRequest::new(p, id)))
             {
                 self.loading_thumbnails.insert(id);
             }
@@ -3347,6 +3553,9 @@ impl Ui {
                 t.mirror = !t.mirror;
             }
             Photo(id) => {
+                // 短暂的文件占用或磁盘离线恢复后，重新选择可以重试。
+                self.failed_images.remove(&id);
+                self.failed_thumbnails.remove(&id);
                 if self.session.comparison_active {
                     if let Err(e) = self.session.add_comparison(Source::Photo(id)) {
                         self.toast(hwnd, format!("无法添加：{e:?}"));
@@ -3374,14 +3583,26 @@ impl Ui {
                 self.session.exit_fullscreen();
             }
             Import => {
-                if let Err(e) = import_window::show(hwnd, self.effective_settings().photo_dir) {
+                if let Err(e) = import_window::show(
+                    hwnd,
+                    self.effective_settings().photo_dir,
+                    self.store.clone(),
+                ) {
                     crate::diagnostic!("打开导入窗口失败：{e}");
                     self.toast(hwnd, "无法打开导入窗口，请稍后重试");
                 }
             }
             DeletePhoto(id) => {
-                let video = self.photos.iter().any(|p| p.id == id && p.is_video());
-                let (text, title) = if video {
+                let Some(photo) = self.photos.iter().find(|p| p.contains_id(id)) else {
+                    return;
+                };
+                let id = photo.id;
+                let (text, title) = if photo.pdf.is_some() {
+                    (
+                        w!("删除相册中的整份 PDF 及其所有页面？原文件将保留。"),
+                        w!("删除 PDF"),
+                    )
+                } else if photo.is_video() {
                     (w!("删除这个视频文件？"), w!("删除视频"))
                 } else {
                     (w!("删除这张照片文件？"), w!("删除照片"))
@@ -3400,13 +3621,15 @@ impl Ui {
             }
             ExportPhoto => {
                 if let Some(id) = self.model.selected_photo
-                    && let Some(p) = self.photos.iter().find(|p| p.id == id)
+                    && let Some(p) = self.photos.iter().find(|p| p.contains_id(id))
                 {
-                    match self.native_dialog(|| crate::dialogs::save_copy(hwnd, &p.path)) {
+                    let request = PhotoRequest::new(p, id);
+                    let name = request.export_name(p);
+                    match self.native_dialog(|| crate::dialogs::save_copy(hwnd, &name)) {
                         Ok(Some(to)) => {
                             if !self
                                 .worker
-                                .submit(Job::Export(self.generation, p.path.clone(), to))
+                                .submit(Job::Export(self.generation, request, to))
                             {
                                 self.toast(hwnd, "暂时无法导出，请稍后重试");
                             }
@@ -3454,10 +3677,10 @@ impl Ui {
                 if self.whiteboard_busy {
                     self.toast(hwnd, "正在发送到希沃白板");
                 } else if let Some(id) = self.model.selected_photo {
-                    if let Some(photo) = self.photos.iter().find(|p| p.id == id) {
+                    if let Some(photo) = self.photos.iter().find(|p| p.contains_id(id)) {
                         if self
                             .worker
-                            .submit(Job::Send(self.generation, vec![photo.path.clone()]))
+                            .submit(Job::Send(self.generation, PhotoRequest::new(photo, id)))
                         {
                             self.whiteboard_busy = true;
                         } else {
@@ -3646,6 +3869,12 @@ impl Ui {
         let size = match source {
             Source::Live => self.live_frame().map(frame_size),
             Source::Photo(id) => self.images.get(&id).map(frame_size).or_else(|| {
+                if let Renderer::D2d(renderer) = &self.renderer
+                    && let Some((Some(_), width, height)) = renderer.photos.get(&id)
+                {
+                    return Some((*width, *height));
+                }
+                // PDF 的不同页面可能横竖混排，仅首页能预用文档登记尺寸。
                 self.photos.iter().find(|p| p.id == id).map(|p| {
                     if p.is_video() {
                         // 视频海报和播放帧采用固定画布，登记尺寸来自源视频。
@@ -4003,6 +4232,7 @@ impl Ui {
                     outline: outline.as_deref(),
                     inkless,
                     images: &self.images,
+                    failed_images: &self.failed_images,
                     fresh: &self.fresh,
                     thumbnails: &self.thumbnails,
                     session: &self.session,
@@ -4144,6 +4374,7 @@ impl Ui {
                     rect,
                     &self.model,
                     false,
+                    false,
                 );
             }
             draw_countdown(&mut GdiCanvas(hdc), rect, countdown);
@@ -4151,12 +4382,33 @@ impl Ui {
         }
         let inkless = self.inkless();
         for (i, r) in self.regions() {
-            let frame = match i.source {
-                Source::Live => self.live_frame(),
-                Source::Photo(id) => self.images.get(&id),
+            let (frame, preview, failed) = match i.source {
+                Source::Live => (self.live_frame(), false, false),
+                Source::Photo(id) => {
+                    let failed = self.failed_images.contains(&id);
+                    let full = self.images.get(&id);
+                    let preview = full.is_none() && !failed && self.model.is_pdf_page(id);
+                    (
+                        if preview {
+                            self.thumbnails.get(&id)
+                        } else {
+                            full
+                        },
+                        preview,
+                        failed,
+                    )
+                }
             };
             unsafe {
-                gdi_region(hdc, frame, i, r, &self.model, inkless != Some(i.id));
+                gdi_region(
+                    hdc,
+                    frame,
+                    i,
+                    r,
+                    &self.model,
+                    !preview && inkless != Some(i.id),
+                    failed,
+                );
             }
         }
         let mut c = GdiCanvas(hdc);
@@ -4684,6 +4936,7 @@ impl D2d {
             outline,
             inkless,
             images,
+            failed_images,
             fresh,
             thumbnails,
             session,
@@ -4819,12 +5072,26 @@ impl D2d {
                     if i.source == Source::Live {
                         model.draw_live_placeholder(&mut c, r);
                     } else if let Source::Photo(id) = i.source {
-                        let label = if self.photos.contains_key(&id) {
-                            "无法显示照片"
+                        let failed = self.photos.contains_key(&id) || failed_images.contains(&id);
+                        // 高清页就绪前先用已上传的同页缩略图，不按缩略图尺寸绘制批注。
+                        if !failed
+                            && model.is_pdf_page(id)
+                            && let Some((Some(bitmap), w, h)) = self.thumbnails.get(&id)
+                        {
+                            self.ctx
+                                .SetTransform(&transform_matrix(i, r, *w as f32, *h as f32));
+                            self.ctx.DrawBitmap(
+                                bitmap,
+                                None,
+                                1.,
+                                D2D1_INTERPOLATION_MODE_LINEAR,
+                                None,
+                                None,
+                            );
+                            self.ctx.SetTransform(&identity());
                         } else {
-                            "正在读取照片…"
-                        };
-                        c.text(label, r, 20.0, Color(0xFFAAAAAA));
+                            c.text(model.image_status(id, failed), r, 20.0, Color(0xFFAAAAAA));
+                        }
                     }
                 }
                 self.ctx.PopAxisAlignedClip();
@@ -5574,6 +5841,7 @@ struct Shown<'a> {
     /// The picture whose ink a scan hides.
     inkless: Option<u64>,
     images: &'a BTreeMap<u64, Frame>,
+    failed_images: &'a BTreeSet<u64>,
     /// Pictures whose pixels changed since the last render (video frames).
     fresh: &'a BTreeSet<u64>,
     thumbnails: &'a BTreeMap<u64, Frame>,
@@ -6132,6 +6400,7 @@ unsafe fn gdi_region(
     r: Rect,
     model: &Model,
     ink: bool,
+    failed: bool,
 ) {
     unsafe {
         let save = SaveDC(hdc);
@@ -6197,8 +6466,8 @@ unsafe fn gdi_region(
             }
         } else if i.source == Source::Live {
             model.draw_live_placeholder(&mut GdiCanvas(hdc), r);
-        } else {
-            GdiCanvas(hdc).text("正在读取照片…", r, 20.0, Color(0xFFAAAAAA));
+        } else if let Source::Photo(id) = i.source {
+            GdiCanvas(hdc).text(model.image_status(id, failed), r, 20.0, Color(0xFFAAAAAA));
         }
         let _ = RestoreDC(hdc, save);
     }
@@ -6539,6 +6808,7 @@ mod import_tests {
             height: 720,
             created: at.clone(),
             duration_ms,
+            pdf: None,
         };
         let photos = [
             photo(1, "a.jpg", None),
@@ -6546,7 +6816,7 @@ mod import_tests {
             photo(3, "c.avi", None),
             photo(4, "d.avi", Some(0)),
         ];
-        let lengths = video_lengths(&photos);
+        let lengths: BTreeMap<_, _> = photos.iter().filter_map(video_length).collect();
         assert_eq!(lengths.keys().copied().collect::<Vec<_>>(), [2]);
         assert_eq!(lengths[&2], Duration::from_secs(83));
     }
@@ -6578,9 +6848,10 @@ mod import_tests {
         // Posting to no window lands in the worker's own queue.
         let worker = Worker::spawn(store.clone(), ViewHandle(0));
         assert!(worker.submit(Job::Import(1, vec![video, broken, sound, picture])));
-        let WorkResult::Photo(1, PhotoOrigin::Import, Ok(saved)) = worker.next_result() else {
+        let WorkResult::Imported(1, videos) = worker.next_result() else {
             panic!("the video first");
         };
+        let [saved]: [SavedPhoto; 1] = videos.try_into().unwrap();
         assert!(saved.is_video());
         assert_eq!((saved.width, saved.height), (64, 48));
         let length = saved.duration_ms.unwrap();
@@ -6589,14 +6860,15 @@ mod import_tests {
             panic!("then the broken one");
         };
         assert_eq!(text, "文件 坏.mp4 已损坏，导入失败");
-        let WorkResult::Photo(1, PhotoOrigin::Import, Ok(photo)) = worker.next_result() else {
+        let WorkResult::Imported(1, photos) = worker.next_result() else {
             panic!("then the picture");
         };
+        let [photo]: [SavedPhoto; 1] = photos.try_into().unwrap();
         assert!(!photo.is_video());
         assert_eq!((photo.width, photo.height), (4, 2));
         assert_eq!(store.list_photos(), [saved.clone(), photo]);
 
-        assert!(worker.submit(Job::Thumbnail(1, saved.clone())));
+        assert!(worker.submit(Job::Thumbnail(1, PhotoRequest::new(&saved, saved.id))));
         let WorkResult::Thumbnail(1, id, Ok(thumbnail)) = worker.next_result() else {
             panic!("a thumbnail of the video");
         };
@@ -6605,17 +6877,109 @@ mod import_tests {
             (thumbnail.width, thumbnail.height),
             crate::video::THUMBNAIL_PAGE
         );
-        assert!(worker.submit(Job::Load(1, saved.clone())));
+        assert!(worker.submit(Job::Load(1, PhotoRequest::new(&saved, saved.id))));
         let result = worker.rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        assert!(!worker.submit(Job::Load(1, saved.clone())));
+        assert!(!worker.submit(Job::Load(1, PhotoRequest::new(&saved, saved.id))));
         let WorkResult::Loaded(1, id, Ok(page)) = worker.receive(result) else {
             panic!("the video's page");
         };
         assert_eq!(id, saved.id);
         assert_eq!((page.width, page.height), crate::video::PAGE);
-        assert!(worker.submit(Job::Load(1, saved)));
+        assert!(worker.submit(Job::Load(1, PhotoRequest::new(&saved, saved.id))));
         drop(worker);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(not(target_vendor = "win7"))]
+    #[test]
+    fn pdf_import_keeps_one_copy_renders_each_page_and_continues_after_an_error() {
+        let root = std::env::temp_dir().join(format!(
+            "easicam-pdf-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let settings = Settings {
+            photo_dir: root.join("photos"),
+            ..Default::default()
+        };
+        let store = Store::at(root.join("config"), settings.clone()).unwrap();
+        let source = root.join("课件.PDF");
+        let broken = root.join("坏文件.pdf");
+        let picture = root.join("练习.png");
+        crate::pdf::fixture(&source);
+        std::fs::write(&broken, b"broken").unwrap();
+        image::RgbaImage::new(8, 2).save(&picture).unwrap();
+        let worker = Worker::spawn(store.clone(), ViewHandle(0));
+        assert!(worker.submit(Job::Import(8, vec![broken, source.clone(), picture])));
+        let WorkResult::Notice(8, message) = worker.next_result() else {
+            panic!("应提示文件损坏")
+        };
+        assert!(message.contains("坏文件.pdf"), "{message}");
+        let WorkResult::Imported(8, docs) = worker.next_result() else {
+            panic!("应导入文档")
+        };
+        let [doc]: [SavedPhoto; 1] = docs.try_into().unwrap();
+        assert_eq!(doc.page_count(), 2);
+        assert_eq!(photo_row(&doc).1, "课件.PDF");
+        assert_ne!(source, doc.path);
+        assert_eq!(
+            std::fs::read(&doc.path).unwrap(),
+            std::fs::read(&source).unwrap()
+        );
+        let WorkResult::Imported(8, photos) = worker.next_result() else {
+            panic!("应继续导入图片")
+        };
+        assert_eq!(photos.len(), 1);
+        assert!(photos[0].id > doc.id + 1);
+        let reopened = Store::at(root.join("config"), settings).unwrap();
+        let listed = reopened.list_photos();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0], doc);
+        assert_eq!(
+            std::fs::read_dir(doc.path.parent().unwrap())
+                .unwrap()
+                .count(),
+            2
+        );
+        let second = || PhotoRequest::new(&doc, doc.id + 1);
+        assert!(worker.submit(Job::Thumbnail(8, second())));
+        let WorkResult::Thumbnail(8, id, Ok(thumb)) = worker.next_result() else {
+            panic!("应加载缩略图")
+        };
+        assert_eq!(id, doc.id + 1);
+        assert_eq!(thumb.width, thumb.height * 2);
+        assert!(worker.submit(Job::Load(8, second())));
+        let WorkResult::Loaded(8, id, Ok(page)) = worker.next_result() else {
+            panic!("应加载清晰页面")
+        };
+        assert_eq!(id, doc.id + 1);
+        assert_eq!(
+            (page.width, page.height),
+            (crate::pdf::PAGE_SIDE, crate::pdf::PAGE_SIDE / 2)
+        );
+        let exported = root.join(second().export_name(&doc));
+        assert!(exported.ends_with("课件-第2页.png"));
+        assert!(worker.submit(Job::Export(8, second(), exported.clone())));
+        let WorkResult::Notice(8, message) = worker.next_result() else {
+            panic!("应导出当前页")
+        };
+        assert_eq!(message, "当前页已导出");
+        assert_eq!(
+            image::image_dimensions(exported).unwrap(),
+            (page.width, page.height)
+        );
+        assert!(worker.submit(Job::Delete(8, doc.id)));
+        assert!(matches!(
+            worker.next_result(),
+            WorkResult::Deleted(8, _, Ok(true))
+        ));
+        assert!(source.exists() && !doc.path.exists());
+        assert_eq!(store.list_photos(), photos);
+        drop(worker);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -6624,6 +6988,72 @@ mod import_tests {
             video_failed(std::path::Path::new(r"D:\课件\第一课.MP4")),
             "文件 第一课.MP4 已损坏，导入失败"
         );
+    }
+
+    #[test]
+    fn import_reports_the_first_photo_then_committed_batches_in_order() {
+        let root = std::env::temp_dir().join(format!(
+            "easicam-batches-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Store::at(
+            root.join("config"),
+            Settings {
+                photo_dir: root.join("photos"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut sources = Vec::new();
+        for width in 1..=35 {
+            let path = root.join(format!("{width}.png"));
+            image::RgbaImage::new(width, 2).save(&path).unwrap();
+            sources.push(path);
+        }
+        sources.insert(6, root.join("不存在.png"));
+        let worker = Worker::spawn(store.clone(), ViewHandle(0));
+        assert!(worker.submit(Job::Import(8, sources)));
+        let mut widths = vec![];
+        loop {
+            match worker.next_result() {
+                WorkResult::Imported(8, batch) => {
+                    if widths.is_empty() {
+                        assert_eq!(batch.len(), 1);
+                    }
+                    assert!((1..=16).contains(&batch.len()));
+                    widths.extend(batch.into_iter().map(|photo| photo.width));
+                }
+                WorkResult::Notice(8, notice) => {
+                    assert!(
+                        notice.starts_with("已导入 35 张，不存在.png 未能导入"),
+                        "{notice}"
+                    );
+                    break;
+                }
+                _ => panic!("意外的导入结果"),
+            }
+        }
+        assert!(widths.into_iter().eq(1..=35));
+        let photos = store.list_photos();
+        assert_eq!(photos.len(), 35);
+        let deleted = &photos[0];
+        std::fs::remove_file(&deleted.path).unwrap();
+        let removed = Store::confirmed_removals(vec![deleted.path.clone(), photos[1].path.clone()]);
+        let ids = store.removed_photo_ids(&removed);
+        std::fs::write(&deleted.path, b"other").unwrap();
+        assert!(worker.submit(Job::ForgetRemoved(8, ids)));
+        let WorkResult::Forgotten(8, ids, Ok(1)) = worker.next_result() else {
+            panic!("未收到解除登记的结果");
+        };
+        assert_eq!(ids, HashSet::from([deleted.id]));
+        assert_eq!(std::fs::read(&deleted.path).unwrap(), b"other");
+        assert_eq!(store.list_photos(), &photos[1..]);
+        drop(worker);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -6654,6 +7084,7 @@ mod snapshot_tests {
                 height: 1,
                 created: jiff::ZonedDateTime::now(),
                 duration_ms: None,
+                pdf: None,
             }],
         }
     }
@@ -6837,6 +7268,42 @@ mod worker_queue_tests {
     use super::*;
 
     #[test]
+    fn interactive_work_can_interrupt_imports_and_saves_respect_queued_settings() {
+        let capture = |generation| {
+            Job::Save(
+                generation,
+                PhotoOrigin::Capture,
+                Pixels {
+                    data: vec![255; 4],
+                    width: 1,
+                    height: 1,
+                },
+                0,
+                false,
+            )
+        };
+        let mut queue = VecDeque::from([
+            Job::Import(1, vec![]),
+            capture(2),
+            Job::SaveSettings(3, SettingChange::PhotoFolder("相册".into())),
+            capture(4),
+            Job::ForgetRemoved(5, HashSet::new()),
+        ]);
+        assert!(matches!(
+            between_imports(&mut queue),
+            Some(Job::Save(2, ..))
+        ));
+        assert!(matches!(
+            between_imports(&mut queue),
+            Some(Job::ForgetRemoved(5, ..))
+        ));
+        assert!(between_imports(&mut queue).is_none());
+        assert!(matches!(queue.pop_front(), Some(Job::Import(1, ..))));
+        assert!(matches!(queue.pop_front(), Some(Job::SaveSettings(3, ..))));
+        assert!(matches!(queue.pop_front(), Some(Job::Save(4, ..))));
+    }
+
+    #[test]
     fn thumbnail_and_foreground_backlogs_leave_room_for_a_scan_save() {
         // 不启动消费者，确保提交时已经入队的任务都还占着各自的名额。
         let (tx, queued) = channel();
@@ -6859,6 +7326,7 @@ mod worker_queue_tests {
             height: 1,
             created: jiff::ZonedDateTime::now(),
             duration_ms: None,
+            pdf: None,
         };
         let save = |origin| {
             Job::Save(
@@ -6874,15 +7342,16 @@ mod worker_queue_tests {
             )
         };
 
-        assert!(worker.submit(Job::Thumbnail(1, photo.clone())));
-        assert!(!worker.submit(Job::Load(1, photo)));
+        assert!(worker.submit(Job::Thumbnail(1, PhotoRequest::new(&photo, photo.id))));
+        assert!(!worker.submit(Job::Load(1, PhotoRequest::new(&photo, photo.id))));
         for _ in 0..3 {
             assert!(worker.submit(save(PhotoOrigin::Capture)));
         }
         assert!(!worker.submit(save(PhotoOrigin::Capture)));
         assert!(worker.submit(save(PhotoOrigin::Scan(9))));
         assert!(!worker.submit(save(PhotoOrigin::Scan(10))));
-        assert_eq!(queued.try_iter().count(), 5);
+        assert!(worker.submit(Job::ForgetRemoved(1, HashSet::new())));
+        assert_eq!(queued.try_iter().count(), 6);
     }
 }
 
@@ -7190,6 +7659,7 @@ mod d2d_tests {
                         outline: None,
                         inkless: None,
                         images,
+                        failed_images: &BTreeSet::new(),
                         fresh: &BTreeSet::new(),
                         thumbnails: &BTreeMap::new(),
                         session,
@@ -8289,7 +8759,6 @@ mod d2d_tests {
         pictures: &HashMap<u64, ID2D1Bitmap1>,
         size: (u32, u32),
     ) -> Vec<u8> {
-        let (dw, dh) = (DOC.0 as f32, DOC.1 as f32);
         let picture = |source: Source| match source {
             Source::Live => &pictures[&0],
             Source::Photo(id) => &pictures[&id],
@@ -8309,9 +8778,12 @@ mod d2d_tests {
                     &crate::render_canvas::rect(r),
                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                 );
+                let bitmap = picture(i.source);
+                let pixels = bitmap.GetPixelSize();
+                let (dw, dh) = (pixels.width as f32, pixels.height as f32);
                 o.ctx.SetTransform(&transform_matrix(i, r, dw, dh));
                 o.ctx.DrawBitmap(
-                    picture(i.source),
+                    bitmap,
                     None,
                     1.0,
                     D2D1_INTERPOLATION_MODE_LINEAR,
@@ -8337,7 +8809,8 @@ mod d2d_tests {
             model.draw_base(&mut c);
             for (id, r) in model.thumbnail_rects() {
                 if let Some(bmp) = pictures.get(&id) {
-                    let dest = fit_rect(DOC.0, DOC.1, r);
+                    let pixels = bmp.GetPixelSize();
+                    let dest = fit_rect(pixels.width, pixels.height, r);
                     o.ctx.DrawBitmap(
                         bmp,
                         Some(&crate::render_canvas::rect(dest)),
@@ -8365,6 +8838,94 @@ mod d2d_tests {
             .collect();
         image::save_buffer(path, &rgba, w, h, image::ExtendedColorType::Rgba8).unwrap();
         println!("wrote {}", path.display());
+    }
+
+    #[cfg(not(target_vendor = "win7"))]
+    #[test]
+    #[ignore = "需要 EASICAM_VIDEO_SAMPLE 和 EASICAM_SHOTS"]
+    fn video_menu_screenshots() {
+        let _mf = crate::mf::MfThread::init().unwrap();
+        let path = PathBuf::from(std::env::var_os("EASICAM_VIDEO_SAMPLE").unwrap());
+        let dir = PathBuf::from(std::env::var_os("EASICAM_SHOTS").unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        let size = (1280, 720);
+        let mut o = unsafe { offscreen(D3D_DRIVER_TYPE_WARP, size.0, size.1) };
+        let mut m = Model::new(Metrics::for_window(96, size.0));
+        m.resize(size.0 as f32, size.1 as f32);
+        m.has_frame = true;
+        let mut session = Session::new();
+        let (info, poster) = crate::video::probe(&path).unwrap();
+        let mut pictures = HashMap::new();
+        pictures.insert(1, D2d::bitmap_for(&o.ctx, &frame_of(poster)).unwrap());
+        session.set_source(Source::Photo(1));
+        m.is_live = false;
+        m.media = Some(crate::ui::MediaBar::new(info.duration.as_secs_f64(), 0.5));
+        let shot = unsafe { frame(&mut o, &m, &session, &pictures, size) };
+        save_png(&dir.join("video-open.png"), &shot, size);
+        let (x, y) = m.item_center("menu").unwrap();
+        m.pointer_down(x, y);
+        m.pointer_up(x, y);
+        m.settle();
+        let shot = unsafe { frame(&mut o, &m, &session, &pictures, size) };
+        save_png(&dir.join("video-menu.png"), &shot, size);
+    }
+
+    /// 用实际课件绘制右侧栏。设置 EASICAM_PDF_SAMPLE 和 EASICAM_SHOTS 后手动运行。
+    #[cfg(not(target_vendor = "win7"))]
+    #[test]
+    #[ignore]
+    fn pdf_sidebar_screenshots() {
+        let path = PathBuf::from(std::env::var_os("EASICAM_PDF_SAMPLE").unwrap());
+        let dir = PathBuf::from(std::env::var_os("EASICAM_SHOTS").unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pages, _, _) = crate::pdf::inspect(&path).unwrap();
+        for size in [(1600u32, 900u32), (1024, 768)] {
+            let mut o = unsafe { offscreen(D3D_DRIVER_TYPE_WARP, size.0, size.1) };
+            let mut pictures = HashMap::new();
+            pictures.insert(0, unsafe { document(&mut o, 0) });
+            pictures.insert(1, unsafe { document(&mut o, 1) });
+            let mut m = Model::new(Metrics::for_window(96, size.0));
+            m.resize(size.0 as f32, size.1 as f32);
+            m.has_frame = true;
+            m.photo_rows = vec![
+                (1, "课堂作业.jpg".into()),
+                (2, path.file_name().unwrap().to_string_lossy().into_owned()),
+            ];
+            m.add_pdf(1, 2, pages);
+            m.pdf_imported();
+            m.settle();
+            let mut session = Session::new();
+            for state in ["collapsed", "expanded", "selected"] {
+                for (id, _) in m.thumbnail_rects() {
+                    if id >= 2 && !pictures.contains_key(&id) {
+                        let thumb = crate::pdf::render(&path, (id - 2) as u32, 384, 240).unwrap();
+                        pictures.insert(id, D2d::bitmap_for(&o.ctx, &frame_of(thumb)).unwrap());
+                    }
+                }
+                let shot = unsafe { frame(&mut o, &m, &session, &pictures, size) };
+                save_png(
+                    &dir.join(format!("pdf-{state}-{}.png", size.0)),
+                    &shot,
+                    size,
+                );
+                let target = if state == "collapsed" { 2 } else { 3 };
+                let Some((_, r)) = m
+                    .thumbnail_rects()
+                    .into_iter()
+                    .find(|(id, _)| *id == target)
+                else {
+                    break;
+                };
+                let (x, y) = (r.x + r.w / 2., r.y + r.h / 2.);
+                m.pointer_down(x, y);
+                if let Some(Command::Photo(id)) = m.pointer_up(x, y) {
+                    session.set_source(Source::Photo(id));
+                    m.is_live = false;
+                    let page = crate::pdf::render(&path, (id - 2) as u32, 2560, 2560).unwrap();
+                    pictures.insert(id, D2d::bitmap_for(&o.ctx, &frame_of(page)).unwrap());
+                }
+            }
+        }
     }
 
     /// The README's pictures, of a made-up worksheet (no camera is opened):

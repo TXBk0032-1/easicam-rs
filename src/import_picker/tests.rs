@@ -1,5 +1,4 @@
 use super::*;
-use std::time::{Duration, Instant};
 
 #[test]
 fn import_filters_keep_folders_and_skip_unsupported_files() {
@@ -13,13 +12,16 @@ fn import_filters_keep_folders_and_skip_unsupported_files() {
         path: name.into(),
         name: name.into(),
         kind,
-        modified: 0,
+        time: jiff::Timestamp::UNIX_EPOCH,
+        video_cover: None,
+        pdf_cover: None,
     });
     let mut b = Browser::default();
     b.set(Listing {
-        path: PathBuf::new(),
+        location: Location::default(),
         entries: entries.into(),
         target: None,
+        batch_members: vec![],
     });
     b.toggle(3, false);
     b.toggle(1, true);
@@ -29,11 +31,11 @@ fn import_filters_keep_folders_and_skip_unsupported_files() {
     assert_eq!(b.paths(), ["2.bmp", "10.png"].map(PathBuf::from));
     b.filter(Filter::Videos);
     assert_eq!(b.visible, [0, 1]);
-    assert!(b.paths().is_empty());
-    b.all();
     assert_eq!(b.paths(), [PathBuf::from("01.MP4")]);
     b.all();
     assert!(b.paths().is_empty());
+    b.filter(Filter::All);
+    assert_eq!(b.paths(), ["2.bmp", "10.png"].map(PathBuf::from));
 }
 
 #[test]
@@ -54,6 +56,7 @@ fn grid_and_fixed_controls_fit_at_multiple_dpi() {
             if width == 905 {
                 assert_eq!(l.cols, 6);
             }
+            assert_eq!(l.height - l.view.bottom() as i32, l.px(FOOTER));
             let area = l.area(517, i32::MAX);
             let last = l.item(516, area.offset);
             assert!(last.bottom() <= l.view.bottom() && last.y >= l.view.y);
@@ -91,16 +94,10 @@ fn wait_for(hwnd: HWND, ready: impl Fn(&Window) -> bool) {
     loop {
         unsafe {
             let mut msg = MSG::default();
-            while PeekMessageW(
-                &mut msg,
-                Some(hwnd),
-                loader::READY,
-                loader::READY,
-                PM_REMOVE,
-            )
-            .as_bool()
-            {
-                DispatchMessageW(&msg);
+            for id in [loader::READY, WM_TIMER] {
+                while PeekMessageW(&mut msg, Some(hwnd), id, id, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
             }
         }
         if with_window(|w| ready(w)).unwrap() {
@@ -116,6 +113,7 @@ fn at(hwnd: HWND, hit: Hit, click: bool) -> LPARAM {
         let r = match hit {
             Hit::Item(i) => w.layout.item(i, w.offset),
             Hit::Place(i) => w.place_rect(i),
+            Hit::Crumb(i) => w.crumbs[i].rect,
             Hit::CancelDelete => w.layout.confirmation().1,
             Hit::Option(i) => {
                 let r = w.layout.menu(w.menu.unwrap());
@@ -145,8 +143,15 @@ fn snapshot(hwnd: HWND, name: &str) {
     }
 }
 
-#[test]
-fn hidden_picker_loads_previews_navigates_and_returns_only_confirmed_files() -> Result<()> {
+fn double_click(hwnd: HWND, pos: usize) {
+    let p = at(hwnd, Hit::Item(pos), true);
+    unsafe {
+        SendMessageW(hwnd, WM_LBUTTONDBLCLK, None, Some(p));
+        SendMessageW(hwnd, WM_LBUTTONUP, None, Some(p));
+    }
+}
+
+fn test_owner() -> Result<TestOwner> {
     let root = std::env::temp_dir().join(format!(
         "easicam-import-{}-{}",
         std::process::id(),
@@ -171,7 +176,70 @@ fn hidden_picker_loads_previews_navigates_and_returns_only_confirmed_files() -> 
             None,
         )?
     };
-    let _test = TestOwner(owner, root.clone());
+    Ok(TestOwner(owner, root))
+}
+
+#[cfg(not(target_vendor = "win7"))]
+#[test]
+fn pdf_picker_filters_enlarges_and_returns_the_original_path() -> Result<()> {
+    let test = test_owner()?;
+    let (owner, root) = (test.0, &test.1);
+    let folder = root.join("课堂");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("第一课.PDF");
+    crate::pdf::fixture(&path);
+    image::RgbaImage::new(16, 16)
+        .save(folder.join("照片.png"))
+        .unwrap();
+    let store = Store::at(
+        root.join("config"),
+        crate::storage::Settings {
+            photo_dir: folder.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hwnd = create(owner, folder.clone(), store)?;
+    with_window(|w| w.navigate(folder, false));
+    wait_for(hwnd, |w| !w.loading && w.cache.len() == 2);
+    at(hwnd, Hit::Menu(Menu::Types), true);
+    at(hwnd, Hit::Option(3), true);
+    with_window(|w| {
+        assert_eq!(w.browser.visible.len(), 1);
+        let index = w.browser.visible[0];
+        assert_eq!(w.browser.entries[index].kind, Kind::Pdf);
+        assert!(w.cache[&index].is_some());
+    });
+    let p = at(hwnd, Hit::Item(0), false);
+    unsafe {
+        SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(p));
+    }
+    wait_for(hwnd, |w| {
+        w.preview.as_ref().is_some_and(|preview| !preview.loading)
+    });
+    with_window(|w| {
+        let preview = w.preview.as_ref().unwrap().frame.as_ref().unwrap();
+        assert!(preview.height.abs_diff(preview.width * 2) <= 1);
+        assert!(preview.height > 160);
+    });
+    unsafe {
+        SendMessageW(hwnd, WM_LBUTTONUP, None, Some(p));
+    }
+    with_window(|w| assert!(w.browser.paths().is_empty()));
+    double_click(hwnd, 0);
+    unsafe {
+        let mut close = MSG::default();
+        assert!(PeekMessageW(&mut close, Some(hwnd), WM_CLOSE, WM_CLOSE, PM_REMOVE).as_bool());
+        DispatchMessageW(&close);
+    }
+    assert_eq!(take_selection().unwrap(), [path]);
+    Ok(())
+}
+
+#[test]
+fn hidden_picker_loads_previews_navigates_and_returns_only_confirmed_files() -> Result<()> {
+    let test = test_owner()?;
+    let (owner, root) = (test.0, &test.1);
     let photos = root.join("课堂素材");
     std::fs::create_dir_all(photos.join("第一单元")).unwrap();
     std::fs::create_dir_all(photos.join("练习册")).unwrap();
@@ -195,7 +263,15 @@ fn hidden_picker_loads_previews_navigates_and_returns_only_confirmed_files() -> 
     }
     std::fs::write(photos.join("不导入.mp3"), []).unwrap();
     std::fs::write(photos.join("不导入.txt"), []).unwrap();
-    let hwnd = create(owner, root.join("相册"))?;
+    let store = Store::at(
+        root.join("config"),
+        crate::storage::Settings {
+            photo_dir: photos.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hwnd = create(owner, root.join("相册"), store.clone())?;
     unsafe {
         let _ = EnableWindow(owner, false);
     }
@@ -211,12 +287,41 @@ fn hidden_picker_loads_previews_navigates_and_returns_only_confirmed_files() -> 
         assert_eq!(w.browser.entries[3].name, "课堂2.PNG");
         assert_eq!(w.browser.entries[6].name, "课堂10.png");
     });
-    snapshot(hwnd, "import-start.png");
-    at(hwnd, Hit::Item(0), true);
-    let folder = at(hwnd, Hit::Item(0), false);
+    // 每次改变客户区尺寸后立即检查，不依赖后续鼠标消息修正布局。
+    let original = client_rect(hwnd);
     unsafe {
-        SendMessageW(hwnd, WM_LBUTTONDBLCLK, None, Some(folder));
+        SendMessageW(hwnd, WM_ENTERSIZEMOVE, None, None);
+        for delta in [1, 47, 118, 39, 0] {
+            let (width, height) = (original.right + delta, original.bottom + delta);
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                width,
+                height,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
+            with_window(|w| {
+                let l = &w.layout;
+                assert!(w.sizing);
+                assert_eq!((l.width, l.height), (width, height));
+                assert_eq!(height - l.view.bottom() as i32, l.px(FOOTER));
+                let accept = l
+                    .controls
+                    .iter()
+                    .find(|(hit, _)| *hit == Hit::Accept)
+                    .unwrap()
+                    .1;
+                assert_eq!(accept.y as i32, height - l.px(FOOTER) + l.px(15));
+            })
+            .unwrap();
+        }
+        SendMessageW(hwnd, WM_EXITSIZEMOVE, None, None);
     }
+    assert_eq!(with_window(|w| w.sizing), Some(false));
+    snapshot(hwnd, "import-start.png");
+    double_click(hwnd, 0);
     wait_for(hwnd, |w| !w.loading && w.browser.entries.is_empty());
     with_window(|w| assert!(w.cache.is_empty() && w.error.is_none()));
     at(hwnd, Hit::Back, true);
@@ -248,7 +353,7 @@ fn hidden_picker_loads_previews_navigates_and_returns_only_confirmed_files() -> 
     assert!(handle().is_none());
     assert_eq!(take_selection().unwrap(), paths);
     std::fs::copy(&paths[0], photos.join("第一单元/作业_ABCDEF123456.png")).unwrap();
-    let hwnd = create(owner, photos.clone())?;
+    let hwnd = create(owner, photos.clone(), store.clone())?;
     with_window(|w| {
         unsafe {
             SetWindowTextW(w.address, &HSTRING::from(paths[0].as_os_str())).unwrap();
@@ -283,9 +388,10 @@ fn hidden_picker_loads_previews_navigates_and_returns_only_confirmed_files() -> 
     with_window(|w| {
         w.scroll(0);
         let (x, y) = (w.layout.view.x as i32 + 20, w.layout.view.y as i32 + 80);
-        w.press(x, y);
-        w.pointer(x, y - 72);
-        w.release(x, y - 72);
+        w.press(x, y, false);
+        w.pointer(x + 10, y + 1);
+        w.pointer(x + 10, y - 72);
+        w.release(x + 10, y - 72);
         assert!(w.offset > 0);
         assert_eq!(w.browser.selected.len(), 1);
     });
@@ -321,13 +427,271 @@ fn hidden_picker_loads_previews_navigates_and_returns_only_confirmed_files() -> 
         DispatchMessageW(&msg);
     }
     assert!(handle().is_none() && take_selection().is_none());
-    let hwnd = create(owner, photos)?;
+    let hwnd = create(owner, photos, store)?;
     with_window(|w| w.navigate(videos, false));
     wait_for(hwnd, |w| !w.loading && w.browser.file_count == 1);
-    let item = at(hwnd, Hit::Item(0), true);
-    unsafe {
-        SendMessageW(hwnd, WM_LBUTTONDBLCLK, None, Some(item));
-    }
+    double_click(hwnd, 0);
     assert_eq!(take_selection().unwrap(), [movie]);
+    Ok(())
+}
+
+#[test]
+fn album_batches_and_hold_preview_keep_files_and_selection_intact() -> Result<()> {
+    let test = test_owner()?;
+    let album = test.1.join("相册");
+    let day = album.join("2026-12-26");
+    std::fs::create_dir_all(&day).unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/images");
+    let zone = jiff::tz::TimeZone::system();
+    let time = |h, m| {
+        jiff::civil::date(2026, 12, 26)
+            .at(h, m, 0, 0)
+            .to_zoned_datetime(zone.clone())
+            .unwrap()
+            .timestamp()
+    };
+    assert_eq!(loader::time_label(time(0, 5), &zone), "上午 12:05");
+    assert_eq!(loader::time_label(time(12, 0), &zone), "下午 12:00");
+    for (i, (hour, minute, source)) in [
+        (9, 15, "photos.png"),
+        (9, 21, "adjust.png"),
+        (9, 30, "live.png"),
+        (9, 40, "compare.png"),
+        (11, 59, "pen.png"),
+        (12, 1, "photos.png"),
+        (14, 30, "live.png"),
+        (14, 33, "pen.png"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = day.join(format!("课堂练习{}.png", i + 1));
+        std::fs::copy(fixtures.join(source), &path).unwrap();
+        let modified =
+            std::time::UNIX_EPOCH + Duration::from_secs(time(hour, minute).as_second() as u64);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+    let store = Store::at(
+        test.1.join("config"),
+        crate::storage::Settings {
+            photo_dir: album.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hwnd = create(test.0, album, store.clone())?;
+    at(hwnd, Hit::Place(0), true);
+    wait_for(hwnd, |w| !w.loading && w.browser.visible.len() == 1);
+    double_click(hwnd, 0);
+    wait_for(hwnd, |w| !w.loading && w.cache.len() == 4);
+    with_window(|w| {
+        let names: Vec<_> = w.browser.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["下午 2:30", "上午 11:59", "上午 9:40", "上午 9:15"]);
+        assert_eq!(
+            w.browser.entries[3].kind,
+            Kind::Batch {
+                images: 3,
+                videos: 0,
+                pdfs: 0
+            }
+        );
+        assert_eq!(w.browser.file_count, 0);
+        w.browser.all();
+        assert!(w.browser.paths().is_empty());
+    });
+    snapshot(hwnd, "album-times.png");
+    double_click(hwnd, 0);
+    wait_for(hwnd, |w| !w.loading && w.cache.len() == 2);
+    with_window(|w| {
+        assert_eq!(w.browser.location.path, day);
+        assert_eq!(w.browser.location.batch, Some(time(14, 30)));
+        assert_eq!(
+            w.crumbs.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["展台相册", "2026-12-26", "下午 2:30"]
+        );
+    });
+    at(hwnd, Hit::Item(1), true);
+    let p = at(hwnd, Hit::Item(0), false);
+    unsafe {
+        SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(p));
+    }
+    wait_for(hwnd, |w| w.preview.as_ref().is_some_and(|v| !v.loading));
+    with_window(|w| {
+        let preview = w.preview.as_ref().unwrap();
+        assert!(
+            preview.frame.as_ref().unwrap().width > w.cache[&preview.index].as_ref().unwrap().width
+        );
+    });
+    snapshot(hwnd, "album-preview.png");
+    unsafe {
+        SendMessageW(hwnd, WM_LBUTTONUP, None, Some(p));
+    }
+    with_window(|w| {
+        assert!(w.preview.is_none());
+        let (x, y) = style::point(p);
+        w.press(x, y, false);
+        let old = w.hold_timer;
+        w.pointer(x, y - 20);
+        w.long_press(old);
+        assert!(w.preview.is_none());
+        w.release(x, y);
+        w.press(x, y, false);
+        w.long_press(old);
+        assert!(w.preview.is_none());
+        w.long_press(w.hold_timer);
+        assert!(w.preview.is_some());
+        assert!(w.key(VK_ESCAPE, false));
+        assert!(w.preview.is_none());
+        assert_eq!(w.browser.paths(), [day.join("课堂练习7.png")]);
+    });
+    snapshot(hwnd, "album-files.png");
+    let selected = at(hwnd, Hit::Item(1), false);
+    with_window(|w| {
+        // 即使松手比低优先级的 WM_TIMER 先到，长按也不会切换勾选或变成双击。
+        for (param, double) in [(p, false), (selected, true)] {
+            let (x, y) = style::point(param);
+            w.press(x, y, double);
+            let Some(Drag::Press { since, .. }) = &mut w.drag else {
+                panic!("没有记录按下事件");
+            };
+            *since = u32::MAX - 200;
+            w.release_at(x, y, 249);
+            assert!(w.preview.is_none());
+            assert_eq!(w.browser.paths(), [day.join("课堂练习7.png")]);
+            assert!(take_selection().is_none());
+        }
+    });
+    unsafe {
+        SendMessageW(hwnd, WM_LBUTTONDBLCLK, None, Some(selected));
+    }
+    with_window(|w| {
+        w.long_press(w.hold_timer);
+        assert!(w.preview.is_some());
+    });
+    unsafe {
+        SendMessageW(hwnd, WM_LBUTTONUP, None, Some(selected));
+    }
+    assert!(take_selection().is_none());
+    at(hwnd, Hit::Crumb(1), true);
+    wait_for(hwnd, |w| !w.loading && w.cache.len() == 4);
+    with_window(|w| {
+        assert_eq!(w.browser.selection_count(), 1);
+        assert!(w.browser.selected.is_empty());
+        assert_eq!(w.browser.batch_selected(time(14, 30)), 1);
+    });
+    at(hwnd, Hit::Delete, true);
+    with_window(|w| assert!(!w.confirming));
+    double_click(hwnd, 3);
+    wait_for(hwnd, |w| !w.loading && w.cache.len() == 3);
+    at(hwnd, Hit::Item(0), true);
+    with_window(|w| {
+        assert_eq!(w.browser.current_paths(), [day.join("课堂练习3.png")]);
+        assert_eq!(w.browser.paths().len(), 2);
+    });
+    at(hwnd, Hit::Delete, true);
+    with_window(|w| assert!(w.confirming));
+    at(hwnd, Hit::CancelDelete, true);
+    with_window(|w| {
+        w.activate(Hit::EmptyGrid, false);
+        assert_eq!(w.browser.paths(), [day.join("课堂练习7.png")]);
+    });
+    at(hwnd, Hit::Item(0), true);
+    at(hwnd, Hit::Crumb(1), true);
+    wait_for(hwnd, |w| !w.loading && w.browser.visible.len() == 4);
+    at(hwnd, Hit::Menu(Menu::Sort), true);
+    at(hwnd, Hit::Option(1), true);
+    wait_for(hwnd, |w| !w.loading && w.browser.visible.len() == 8);
+    with_window(|w| {
+        assert_eq!(w.browser.selected.len(), 2);
+        assert!(w.browser.other_pages.is_empty());
+    });
+    at(hwnd, Hit::Menu(Menu::Sort), true);
+    at(hwnd, Hit::Option(0), true);
+    wait_for(hwnd, |w| !w.loading && w.cache.len() == 4);
+    with_window(|w| {
+        assert_eq!(w.browser.selection_count(), 2);
+        assert_eq!(w.browser.batch_selected(time(14, 30)), 1);
+        assert_eq!(w.browser.batch_selected(time(9, 15)), 1);
+    });
+    snapshot(hwnd, "album-selected.png");
+    double_click(hwnd, 3);
+    wait_for(hwnd, |w| !w.loading && w.browser.file_count == 3);
+    let moved = day.join("课堂练习3.png");
+    let aside = test.1.join("移动的照片.png");
+    std::fs::rename(&moved, &aside).unwrap();
+    with_window(|w| assert!(w.key(VK_F5, false)));
+    wait_for(hwnd, |w| !w.loading && w.browser.file_count == 2);
+    with_window(|w| assert_eq!(w.browser.paths(), [day.join("课堂练习7.png")]));
+    std::fs::rename(aside, moved).unwrap();
+    with_window(|w| w.navigate(day.join("课堂练习2.png"), true));
+    wait_for(hwnd, |w| !w.loading);
+    with_window(|w| {
+        assert_eq!(w.browser.location.batch, Some(time(9, 15)));
+        assert_eq!(w.browser.paths(), [day.join("课堂练习2.png")]);
+        let now = Instant::now();
+        assert!(w.accept_back(now));
+        assert!(!w.accept_back(now + Duration::from_millis(99)));
+        assert!(w.accept_back(now + Duration::from_millis(100)));
+        w.last_back = None;
+    });
+    let back = at(hwnd, Hit::Back, true);
+    wait_for(hwnd, |w| !w.loading && w.browser.visible.len() == 4);
+    with_window(|w| w.last_back = Some(Instant::now() - BACK_DEBOUNCE));
+    unsafe {
+        SendMessageW(hwnd, WM_LBUTTONDBLCLK, None, Some(back));
+        SendMessageW(hwnd, WM_LBUTTONUP, None, Some(back));
+    }
+    wait_for(hwnd, |w| !w.loading && w.browser.visible.len() == 1);
+    with_window(|w| {
+        assert_eq!(w.browser.folder_selected(&day), 1);
+        assert_eq!(w.browser.paths(), [day.join("课堂练习2.png")]);
+    });
+    assert_eq!(std::fs::read_dir(&day).unwrap().count(), 8);
+    // 已登记的实拍图片不因后续编辑而移到另一组。
+    let saved = store
+        .save_photo(
+            crate::storage::Pixels {
+                width: 8,
+                height: 8,
+                data: vec![255; 8 * 8 * 4],
+            },
+            0,
+            false,
+        )
+        .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&saved.path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    with_window(|w| w.navigate(saved.path.clone(), true));
+    wait_for(hwnd, |w| !w.loading);
+    with_window(|w| {
+        let selected = *w.browser.selected.first().unwrap();
+        assert_eq!(w.browser.entries[selected].time, saved.created.timestamp());
+        assert_eq!(w.browser.paths(), [saved.path]);
+    });
+    let outside = test.1.join("其他目录");
+    std::fs::create_dir_all(&outside).unwrap();
+    let external = outside.join("单独导入.png");
+    std::fs::copy(day.join("课堂练习1.png"), &external).unwrap();
+    with_window(|w| {
+        unsafe { SetWindowTextW(w.address, w!("..\\..\\其他目录")).unwrap() };
+        assert!(w.key(VK_RETURN, true));
+    });
+    wait_for(hwnd, |w| !w.loading && w.browser.file_count == 1);
+    with_window(|w| {
+        assert_eq!(w.browser.location.path, outside);
+        assert_eq!(w.browser.selection_count(), 0);
+    });
+    at(hwnd, Hit::Item(0), true);
+    at(hwnd, Hit::Accept, true);
+    assert_eq!(take_selection().unwrap(), [external]);
     Ok(())
 }

@@ -2,12 +2,14 @@
 use super::window_style::{self as style, Scroll, client_rect, repaint};
 use super::{Frame, frame_of};
 use crate::canvas::Rect;
+use crate::storage::Store;
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::mem::size_of;
 use std::ops::Range;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -22,7 +24,7 @@ mod loader;
 mod paint;
 #[path = "import_picker/places.rs"]
 mod places;
-use loader::{Entry, Filter, Kind, Listing, Loader, Reply, Task};
+use loader::{Entry, Filter, Kind, Listing, Loader, Location, Reply, Task};
 
 pub(super) const MESSAGE: u32 = WM_APP + 14;
 const CLASS: PCWSTR = w!("EasiCamImport");
@@ -35,6 +37,10 @@ const CARD: i32 = 145;
 const MIN_WIDTH: i32 = 780;
 const MIN_HEIGHT: i32 = 420;
 const DELETE_FILES: u32 = WM_APP + 15;
+const HOLD_MS: u32 = 450;
+const BACK_DEBOUNCE: Duration = Duration::from_millis(100);
+const SCROLL_TIMER: usize = usize::MAX - 1;
+const SCROLL_PAUSE_MS: u32 = 110;
 
 thread_local! {
     static WINDOW: RefCell<Option<Window>> = const {RefCell::new(None)};
@@ -50,7 +56,8 @@ enum Menu {
 impl Menu {
     fn options(self) -> &'static [&'static str] {
         match self {
-            Self::Types => &["图片", "视频", "全部"],
+            Self::Types if cfg!(target_vendor = "win7") => &["图片", "视频", "全部"],
+            Self::Types => &["图片", "视频", "全部", "PDF"],
             Self::Sort => &["时间", "来源"],
         }
     }
@@ -240,8 +247,8 @@ impl Layout {
 
 #[derive(Default)]
 struct Browser {
-    path: PathBuf,
-    history: Vec<PathBuf>,
+    location: Location,
+    history: Vec<Location>,
     entries: Vec<Entry>,
     filter: Filter,
     by_source: bool,
@@ -249,12 +256,19 @@ struct Browser {
     // visible 和 selected 都指向排好序的 entries。focus、anchor 使用筛选后的序号。
     visible: Vec<usize>,
     selected: BTreeSet<usize>,
+    // 当前相册内的勾选按真实路径保留。类型筛选暂时隐藏的勾选不参与导入。
+    other_pages: BTreeSet<PathBuf>,
+    filtered_out: BTreeSet<PathBuf>,
+    batch_members: Vec<(PathBuf, jiff::Timestamp)>,
+    batch_counts: HashMap<jiff::Timestamp, usize>,
+    folder_counts: HashMap<PathBuf, usize>,
     focus: Option<usize>,
     anchor: Option<usize>,
 }
 
 impl Browser {
     fn filter(&mut self, filter: Filter) {
+        let keep = self.take_paths();
         self.filter = filter;
         self.visible.clear();
         self.visible.extend(
@@ -266,18 +280,18 @@ impl Browser {
         self.file_count = self
             .visible
             .iter()
-            .filter(|&&i| self.entries[i].kind != Kind::Folder)
+            .filter(|&&i| !self.entries[i].kind.is_folder())
             .count();
-        self.selected
-            .retain(|&i| filter.allows(self.entries[i].kind));
+        self.restore(keep);
         self.focus = None;
         self.anchor = None;
     }
 
     fn set(&mut self, folder: Listing) {
-        self.path = folder.path;
+        self.location = folder.location;
         self.entries = folder.entries;
-        self.selected.clear();
+        self.batch_members = folder.batch_members;
+        self.clear_selection();
         self.filter(if folder.target.is_some() {
             Filter::All
         } else {
@@ -292,13 +306,13 @@ impl Browser {
         let Some(&index) = self.visible.get(pos) else {
             return;
         };
-        if self.entries[index].kind == Kind::Folder {
+        if self.entries[index].kind.is_folder() {
             return;
         }
         self.focus = Some(pos);
         if range && let Some(anchor) = self.anchor {
             for &id in &self.visible[anchor.min(pos)..=anchor.max(pos)] {
-                if self.entries[id].kind != Kind::Folder {
+                if !self.entries[id].kind.is_folder() {
                     self.selected.insert(id);
                 }
             }
@@ -318,25 +332,133 @@ impl Browser {
                 self.visible
                     .iter()
                     .copied()
-                    .filter(|&i| self.entries[i].kind != Kind::Folder),
+                    .filter(|&i| !self.entries[i].kind.is_folder()),
             );
         }
         self.anchor = None;
     }
 
-    fn paths(&self) -> Vec<PathBuf> {
+    fn current_paths(&self) -> Vec<PathBuf> {
         self.selected
             .iter()
             .map(|&id| self.entries[id].path.clone())
             .collect()
+    }
+
+    fn selection_count(&self) -> usize {
+        self.selected.len() + self.other_pages.len()
+    }
+
+    fn paths(&self) -> Vec<PathBuf> {
+        let mut paths = self.current_paths();
+        paths.extend(self.other_pages.iter().cloned());
+        paths
+    }
+
+    fn take_paths(&mut self) -> BTreeSet<PathBuf> {
+        let mut paths = std::mem::take(&mut self.other_pages);
+        paths.append(&mut self.filtered_out);
+        paths.extend(self.current_paths());
+        self.clear_selection();
+        paths
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.other_pages.clear();
+        self.filtered_out.clear();
+        self.batch_counts.clear();
+        self.folder_counts.clear();
+    }
+
+    fn restore(&mut self, mut paths: BTreeSet<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        for (id, entry) in self.entries.iter().enumerate() {
+            if !entry.kind.is_folder()
+                && let Some(path) = paths.take(&entry.path)
+            {
+                if self.filter.allows(entry.kind) {
+                    self.selected.insert(id);
+                } else {
+                    self.filtered_out.insert(path);
+                }
+                if paths.is_empty() {
+                    return;
+                }
+            }
+        }
+        // 日期下的组封面也指向图片，但不能当作普通文件直接勾选或删除。
+        for (path, start) in &self.batch_members {
+            if let Some(path) = paths.take(path) {
+                if self.filter.allows(media_kind(&path)) {
+                    *self.batch_counts.entry(*start).or_default() += 1;
+                    self.other_pages.insert(path);
+                } else {
+                    self.filtered_out.insert(path);
+                }
+                if paths.is_empty() {
+                    return;
+                }
+            }
+        }
+        for path in paths {
+            if path.parent() == Some(self.location.path.as_path()) {
+                // 当前目录刚刷新，已不存在的文件不能继续计入勾选。
+                continue;
+            }
+            if !self.filter.allows(media_kind(&path)) {
+                self.filtered_out.insert(path);
+                continue;
+            }
+            if let Some(parent) = path.parent() {
+                *self.folder_counts.entry(parent.to_owned()).or_default() += 1;
+            }
+            self.other_pages.insert(path);
+        }
+    }
+
+    fn batch_selected(&self, start: jiff::Timestamp) -> usize {
+        self.batch_counts.get(&start).copied().unwrap_or(0)
+    }
+
+    fn folder_selected(&self, path: &Path) -> usize {
+        self.folder_counts.get(path).copied().unwrap_or(0)
+    }
+}
+
+fn media_kind(path: &Path) -> Kind {
+    if crate::storage::is_pdf_path(path) {
+        Kind::Pdf
+    } else if crate::storage::is_video_path(path) {
+        Kind::Video
+    } else {
+        Kind::Image
     }
 }
 
 #[derive(Clone, Copy)]
 enum Drag {
     Thumb(i32),
-    Press { hit: Hit, y: i32, offset: i32 },
-    Pan { y: i32, offset: i32 },
+    Press {
+        hit: Hit,
+        double: bool,
+        since: u32,
+        x: i32,
+        y: i32,
+        offset: i32,
+    },
+    Pan {
+        y: i32,
+        offset: i32,
+    },
+}
+
+struct Preview {
+    index: usize,
+    frame: Option<Frame>,
+    loading: bool,
 }
 
 struct Window {
@@ -352,8 +474,8 @@ struct Window {
     pending_delete: Option<Vec<PathBuf>>,
     layout: Layout,
     browser: Browser,
-    positions: HashMap<PathBuf, i32>,
-    restore_selection: HashSet<PathBuf>,
+    positions: HashMap<Location, i32>,
+    restore_selection: BTreeSet<PathBuf>,
     loader: Loader,
     loading: bool,
     error: Option<String>,
@@ -362,6 +484,12 @@ struct Window {
     offset: i32,
     hover: Hit,
     drag: Option<Drag>,
+    hold_timer: usize,
+    preview: Option<Preview>,
+    last_back: Option<Instant>,
+    buffer: paint::Buffer,
+    scrolling: bool,
+    sizing: bool,
 }
 
 impl Window {
@@ -371,14 +499,26 @@ impl Window {
             return;
         }
         let old_dpi = self.layout.dpi;
-        self.layout = Layout::new(
+        let mut next = Layout::new(
             r.right,
             r.bottom,
             crate::win_compat::window_dpi(self.hwnd) as i32,
         );
-        let refresh = self.font.is_invalid() || old_dpi != self.layout.dpi;
-        self.regroup();
-        self.update_path();
+        let refresh = self.font.is_invalid() || old_dpi != next.dpi;
+        let regroup = refresh || self.layout.cols != next.cols;
+        let width_changed = refresh || self.layout.width != next.width;
+        if !regroup {
+            next.groups = std::mem::take(&mut self.layout.groups);
+        }
+        self.layout = next;
+        if regroup {
+            self.regroup();
+        }
+        if width_changed {
+            self.update_path();
+        } else {
+            self.place_offset = self.place_offset.min(self.place_limit());
+        }
         let l = &self.layout;
         unsafe {
             if refresh {
@@ -411,26 +551,29 @@ impl Window {
                     self.font = font;
                 }
             }
-            let rect = l.address;
-            let _ = MoveWindow(
-                self.address,
-                rect.x as i32 + l.px(10),
-                rect.y as i32 + l.px(8),
-                (rect.w as i32 - l.px(20)).max(1),
-                l.px(23),
-                true,
-            );
+            if width_changed {
+                let rect = l.address;
+                let _ = MoveWindow(
+                    self.address,
+                    rect.x as i32 + l.px(10),
+                    rect.y as i32 + l.px(8),
+                    (rect.w as i32 - l.px(20)).max(1),
+                    l.px(23),
+                    false,
+                );
+                let _ = InvalidateRect(Some(self.address), None, true);
+            }
         }
         self.scroll(self.offset);
     }
 
     fn update_path(&mut self) {
-        self.crumbs = places::crumbs(&self.places, &self.browser.path, &self.layout);
+        self.crumbs = places::crumbs(&self.places, &self.browser.location, &self.layout);
         self.place_offset = self.place_offset.min(self.place_limit());
     }
 
     fn album(&self) -> bool {
-        self.browser.path.starts_with(&self.places[0].path)
+        self.browser.location.path.starts_with(&self.places[0].path)
     }
 
     fn regroup(&mut self) {
@@ -472,15 +615,15 @@ impl Window {
     }
 
     fn can_back(&self) -> bool {
-        let path = &self.browser.path;
+        let path = &self.browser.location.path;
         path != &self.places[1].path && path.parent().is_some()
     }
 
     fn set_address(&self) {
-        let text = if self.browser.path.as_os_str().is_empty() {
+        let text = if self.browser.location.path.as_os_str().is_empty() {
             HSTRING::from("此电脑")
         } else {
-            HSTRING::from(self.browser.path.as_os_str())
+            HSTRING::from(self.browser.location.path.as_os_str())
         };
         unsafe {
             let _ = SetWindowTextW(self.address, &text);
@@ -494,27 +637,54 @@ impl Window {
         }
     }
 
-    fn navigate(&mut self, path: PathBuf, remember: bool) {
+    fn navigate(&mut self, location: impl Into<Location>, remember: bool) {
+        let mut location = location.into();
+        // 地址栏可以输入 ..\..\其他目录。先整理路径，再判断能否沿用相册勾选和来源视图。
+        if !location.path.as_os_str().is_empty()
+            && let Ok(path) = std::path::absolute(&location.path)
+        {
+            location.path = path;
+        }
+        if self.browser.location.batch.is_some()
+            && location.batch.is_none()
+            && self.browser.location.path == location.path
+        {
+            // 从一组照片返回日期时，面包屑、返回按钮和历史都回到时间文件夹。
+            self.browser.by_source = false;
+        }
+        self.end_press();
+        self.preview = None;
         if !self.loading && !self.browser.entries.is_empty() {
             if self.offset > 0 {
                 self.positions
-                    .insert(self.browser.path.clone(), self.offset);
+                    .insert(self.browser.location.clone(), self.offset);
             } else {
-                self.positions.remove(&self.browser.path);
+                self.positions.remove(&self.browser.location);
             }
         }
-        if self.browser.path != path {
-            self.restore_selection.clear();
-        } else if !self.loading {
-            self.restore_selection = self.browser.paths().into_iter().collect();
+        let mut anchors = Vec::new();
+        if self.browser.location == location && location.batch.is_some() {
+            let b = &self.browser;
+            if let Some(focus) = b.focus {
+                anchors.push(b.entries[b.visible[focus]].path.clone());
+            }
+            anchors.extend(b.current_paths());
+            anchors.extend(b.entries.iter().map(|e| e.path.clone()));
         }
-        if remember && self.browser.path != path {
-            self.browser.history.push(self.browser.path.clone());
+        let same_album = self.album() && location.path.starts_with(&self.places[0].path);
+        if self.browser.location != location && !same_album {
+            self.restore_selection.clear();
+        } else if !self.loading && self.error.is_none() {
+            self.restore_selection = self.browser.take_paths();
+        }
+        if remember && self.browser.location != location {
+            self.browser.history.push(self.browser.location.clone());
         }
         self.browser.set(Listing {
-            path,
+            location,
             entries: vec![],
             target: None,
+            batch_members: vec![],
         });
         self.cache.clear();
         self.layout.groups.clear();
@@ -526,8 +696,9 @@ impl Window {
         self.error = None;
         self.set_address();
         self.loading = self.loader.request(Task::Read {
-            path: self.browser.path.clone(),
+            location: self.browser.location.clone(),
             by_source: self.browser.by_source && self.album(),
+            anchors,
         });
         if !self.loading {
             self.error = Some("无法启动文件读取任务".into());
@@ -545,7 +716,7 @@ impl Window {
         let path = if value.is_empty() || value == "此电脑" {
             PathBuf::new()
         } else {
-            self.browser.path.join(value)
+            self.browser.location.path.join(value)
         };
         self.navigate(path, true);
         unsafe {
@@ -554,35 +725,43 @@ impl Window {
     }
 
     fn results(&mut self) {
+        let mut dirty = false;
         while let Some(reply) = self.loader.take() {
             match reply {
                 Reply::Drives(drives) => {
+                    dirty = true;
                     self.places.truncate(2);
                     self.places.extend(drives);
                     self.update_path();
                 }
                 Reply::Folder(result) => {
+                    dirty = true;
                     self.loading = false;
                     match result {
                         Ok(listing) => {
+                            if self.browser.location.batch.is_some()
+                                && listing.location.batch.is_none()
+                                && !listing.batch_members.is_empty()
+                            {
+                                self.browser.by_source = false;
+                            }
+                            if listing.target.is_some() {
+                                self.restore_selection.clear();
+                            }
                             self.browser.set(listing);
                             self.set_address();
                             self.update_path();
-                            if !self.restore_selection.is_empty() {
-                                let b = &mut self.browser;
-                                b.selected.extend(b.visible.iter().copied().filter(|&id| {
-                                    let e = &b.entries[id];
-                                    e.kind != Kind::Folder
-                                        && self.restore_selection.contains(&e.path)
-                                }));
-                                self.restore_selection.clear();
-                            }
+                            self.browser
+                                .restore(std::mem::take(&mut self.restore_selection));
                             self.regroup();
                             if self.browser.focus.is_some() {
                                 self.reveal();
                             } else {
                                 self.scroll(
-                                    self.positions.get(&self.browser.path).copied().unwrap_or(0),
+                                    self.positions
+                                        .get(&self.browser.location)
+                                        .copied()
+                                        .unwrap_or(0),
                                 );
                             }
                         }
@@ -590,11 +769,36 @@ impl Window {
                     }
                 }
                 Reply::Preview(i, pixels) => {
+                    let Ok(pos) = self.browser.visible.binary_search(&i) else {
+                        continue;
+                    };
+                    let Some(range) = &self.preview_range else {
+                        continue;
+                    };
+                    if pos < range.start.saturating_sub(self.layout.cols)
+                        || pos >= range.end + self.layout.cols
+                    {
+                        continue;
+                    }
+                    dirty |= range.contains(&pos)
+                        && self
+                            .preview
+                            .as_ref()
+                            .is_none_or(|v| v.index == i && v.frame.is_none());
                     self.cache.insert(i, pixels.map(frame_of));
+                }
+                Reply::Enlarged(pixels) => {
+                    if let Some(preview) = &mut self.preview {
+                        preview.frame = pixels.map(frame_of);
+                        preview.loading = false;
+                        dirty = true;
+                    }
                 }
             }
         }
-        repaint(self.hwnd);
+        if dirty {
+            repaint(self.hwnd);
+        }
     }
 
     fn area(&self) -> Scroll {
@@ -607,27 +811,42 @@ impl Window {
         repaint(self.hwnd);
     }
 
+    fn scroll_input(&mut self, to: i32) {
+        let next = to.clamp(0, self.area().limit());
+        if next == self.offset {
+            return;
+        }
+        self.scrolling =
+            unsafe { SetTimer(Some(self.hwnd), SCROLL_TIMER, SCROLL_PAUSE_MS, None) != 0 };
+        self.scroll(next);
+    }
+
     fn previews(&mut self) {
-        if self.loading || self.error.is_some() {
+        if self.loading || self.error.is_some() || self.preview.is_some() {
             return;
         }
         let b = &self.browser;
-        let mut range = self.layout.visible(b.visible.len(), self.offset);
+        let range = self.layout.visible(b.visible.len(), self.offset);
         if self.preview_range.as_ref() == Some(&range) {
             return;
         }
         self.preview_range = Some(range.clone());
         // 视口上下各保留一行，已失败的缩略图也缓存，避免反复读取损坏文件。
-        range.start = range.start.saturating_sub(self.layout.cols);
-        range.end = (range.end + self.layout.cols).min(b.visible.len());
-        let ids = &b.visible[range];
+        let start = range.start.saturating_sub(self.layout.cols);
+        let end = (range.end + self.layout.cols).min(b.visible.len());
+        let ids = &b.visible[start..end];
         self.cache.retain(|id, _| ids.binary_search(id).is_ok());
-        let items = ids
-            .iter()
-            .copied()
-            .filter_map(|i| {
+        let items = range
+            .clone()
+            .chain(range.end..end)
+            .chain(start..range.start)
+            .filter_map(|pos| {
+                let i = b.visible[pos];
                 let entry = &b.entries[i];
-                (!self.cache.contains_key(&i)).then(|| (i, entry.path.clone(), entry.kind))
+                (!self.cache.contains_key(&i)).then(|| {
+                    let (path, kind) = entry.preview(b.filter);
+                    (i, path, kind)
+                })
             })
             .collect();
         self.loader.request(Task::Previews(items));
@@ -697,6 +916,17 @@ impl Window {
             .map_or(Hit::Blank, |(h, _)| *h)
     }
 
+    fn accept_back(&mut self, now: Instant) -> bool {
+        if self
+            .last_back
+            .is_some_and(|previous| now.saturating_duration_since(previous) < BACK_DEBOUNCE)
+        {
+            return false;
+        }
+        self.last_back = Some(now);
+        true
+    }
+
     fn activate(&mut self, hit: Hit, shift: bool) {
         match hit {
             Hit::Place(i) => {
@@ -706,7 +936,7 @@ impl Window {
             }
             Hit::Crumb(i) => {
                 if let Some(c) = self.crumbs.get(i) {
-                    if c.path != self.browser.path {
+                    if c.path != self.browser.location.path || i + 1 < self.crumbs.len() {
                         self.navigate(c.path.clone(), true);
                     } else {
                         self.focus_address();
@@ -720,13 +950,19 @@ impl Window {
                 match self.menu.take() {
                     Some(Menu::Types) => {
                         if let Some(&(filter, _)) = Filter::CHOICES.get(i) {
+                            if self.browser.filter != filter {
+                                self.cache.retain(|&id, _| {
+                                    let entry = &self.browser.entries[id];
+                                    entry.video_cover.is_none() && entry.pdf_cover.is_none()
+                                });
+                            }
                             self.browser.filter(filter);
                         }
                     }
                     Some(Menu::Sort) => {
                         if self.browser.by_source != (i == 1) {
                             self.browser.by_source = i == 1;
-                            self.navigate(self.browser.path.clone(), false);
+                            self.navigate(self.browser.location.clone(), false);
                         }
                         repaint(self.hwnd);
                         return;
@@ -737,8 +973,10 @@ impl Window {
                 self.preview_range = None;
                 self.scroll(0);
             }
-            Hit::Back if self.can_back() => {
-                if let Some(parent) = self.browser.path.parent() {
+            Hit::Back if self.can_back() && self.accept_back(Instant::now()) => {
+                if self.browser.location.batch.is_some() {
+                    self.navigate(self.browser.location.path.clone(), true);
+                } else if let Some(parent) = self.browser.location.path.parent() {
                     self.navigate(parent.to_owned(), true);
                 }
             }
@@ -749,7 +987,7 @@ impl Window {
                 self.pending_delete = None;
             }
             Hit::ConfirmDelete if self.confirming && self.pending_delete.is_none() => unsafe {
-                self.pending_delete = Some(self.browser.paths());
+                self.pending_delete = Some(self.browser.current_paths());
                 let _ = PostMessageW(Some(self.hwnd), DELETE_FILES, WPARAM(0), LPARAM(0));
             },
             Hit::EmptyGrid => {
@@ -760,7 +998,7 @@ impl Window {
             Hit::Item(pos) => {
                 if let Some(&id) = self.browser.visible.get(pos) {
                     let entry = &self.browser.entries[id];
-                    if entry.kind == Kind::Folder {
+                    if entry.kind.is_folder() {
                         self.browser.focus = Some(pos);
                         self.browser.anchor = None;
                     } else {
@@ -772,7 +1010,7 @@ impl Window {
             Hit::Close => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
-            Hit::Accept if !self.browser.selected.is_empty() => {
+            Hit::Accept if self.browser.selection_count() != 0 => {
                 ACCEPTED.with(|slot| *slot.borrow_mut() = Some(self.browser.paths()));
                 unsafe {
                     let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -789,10 +1027,18 @@ impl Window {
             return;
         };
         let entry = &self.browser.entries[id];
-        if entry.kind == Kind::Folder {
+        if matches!(entry.kind, Kind::Batch { .. }) {
+            self.navigate(
+                Location {
+                    path: self.browser.location.path.clone(),
+                    batch: Some(entry.time),
+                },
+                true,
+            );
+        } else if entry.kind == Kind::Folder {
             self.navigate(entry.path.clone(), true);
         } else {
-            self.browser.selected.clear();
+            self.browser.clear_selection();
             self.browser.selected.insert(id);
             self.activate(Hit::Accept, false);
         }
@@ -800,8 +1046,76 @@ impl Window {
 }
 
 impl Window {
-    fn press(&mut self, x: i32, y: i32) {
+    fn end_press(&mut self) -> Option<Drag> {
+        let drag = self.drag.take();
+        if matches!(
+            drag,
+            Some(Drag::Press {
+                hit: Hit::Item(_),
+                ..
+            })
+        ) && self.hold_timer != 0
+        {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), self.hold_timer);
+            }
+        }
+        drag
+    }
+
+    fn cancel_press(&mut self) -> Option<Drag> {
+        let drag = self.end_press();
+        if self.preview.take().is_some() {
+            self.loader.cancel_enlarge();
+            self.previews();
+            repaint(self.hwnd);
+        } else if drag.is_some() {
+            repaint(self.hwnd);
+        }
+        drag
+    }
+
+    fn long_press(&mut self, timer: usize) {
+        if timer == 0 || timer != self.hold_timer {
+            return;
+        }
+        let Some(Drag::Press {
+            hit: Hit::Item(pos),
+            ..
+        }) = self.drag
+        else {
+            return;
+        };
+        let Some(&index) = self.browser.visible.get(pos) else {
+            return;
+        };
+        if !self.browser.entries[index].kind.can_enlarge() {
+            return;
+        }
+        self.end_press();
+        // 先显示已有缩略图，后台按窗口大小重新解码，避免在界面线程读取原图。
+        let loading = self.loader.request(Task::Enlarge {
+            path: self.browser.entries[index].path.clone(),
+            width: self.layout.width.clamp(1, 2560) as u32,
+            height: self.layout.height.clamp(1, 2560) as u32,
+        });
+        self.preview = Some(Preview {
+            index,
+            frame: None,
+            loading,
+        });
+        repaint(self.hwnd);
+    }
+
+    fn press(&mut self, x: i32, y: i32, double: bool) {
+        self.cancel_press();
         let hit = self.hit(x, y);
+        if double
+            && hit != Hit::Back
+            && !matches!(hit, Hit::Item(pos) if self.browser.focus == Some(pos))
+        {
+            return;
+        }
         self.hover = hit;
         if hit == Hit::Track {
             let area = self.area();
@@ -810,11 +1124,26 @@ impl Window {
             if (top..top + size).contains(&y) {
                 self.drag = Some(Drag::Thumb(y - top));
             } else {
-                self.scroll(self.offset + if y < top { -area.view } else { area.view });
+                self.scroll_input(self.offset + if y < top { -area.view } else { area.view });
             }
         } else {
+            if let Hit::Item(pos) = hit
+                && self.browser.entries[self.browser.visible[pos]]
+                    .kind
+                    .can_enlarge()
+            {
+                // 每次使用不同的 ID，队列中残留的 WM_TIMER 不会提前触发下一次长按。
+                self.hold_timer = (self.hold_timer + 1) % SCROLL_TIMER;
+                self.hold_timer = self.hold_timer.max(1);
+                unsafe {
+                    SetTimer(Some(self.hwnd), self.hold_timer, HOLD_MS, None);
+                }
+            }
             self.drag = Some(Drag::Press {
                 hit,
+                double,
+                since: unsafe { GetMessageTime() as u32 },
+                x,
                 y,
                 offset: self.offset,
             });
@@ -823,6 +1152,9 @@ impl Window {
     }
 
     fn pointer(&mut self, x: i32, y: i32) {
+        if self.preview.is_some() {
+            return;
+        }
         let hit = self.hit(x, y);
         if self.hover != hit {
             self.hover = hit;
@@ -830,33 +1162,70 @@ impl Window {
         }
         match self.drag {
             Some(Drag::Thumb(grab)) => {
-                self.scroll(self.area().offset_at(y - self.layout.view.y as i32 - grab));
+                self.scroll_input(self.area().offset_at(y - self.layout.view.y as i32 - grab));
             }
             Some(Drag::Press {
                 hit: Hit::Item(_) | Hit::EmptyGrid,
                 y: start,
                 offset,
-            }) if self.layout.view.contains(x as f32, start as f32)
-                && y.abs_diff(start) > self.layout.px(6) as u32 =>
-            {
+                ..
+            }) if y.abs_diff(start) > self.layout.px(6) as u32 => {
+                self.end_press();
                 self.drag = Some(Drag::Pan { y: start, offset });
-                self.scroll(offset + start - y);
+                self.scroll_input(offset + start - y);
             }
-            Some(Drag::Pan { y: start, offset }) => self.scroll(offset + start - y),
+            Some(Drag::Press {
+                hit: Hit::Item(pos),
+                x: start,
+                y: top,
+                offset,
+                ..
+            }) if hit != Hit::Item(pos) || x.abs_diff(start) > self.layout.px(8) as u32 => {
+                self.end_press();
+                self.drag = Some(Drag::Pan { y: top, offset });
+            }
+            Some(Drag::Pan { y: start, offset }) => self.scroll_input(offset + start - y),
             _ => {}
         }
     }
 
     fn release(&mut self, x: i32, y: i32) {
-        if let Some(Drag::Press { hit, .. }) = self.drag.take()
+        let released = unsafe { GetMessageTime() as u32 };
+        self.release_at(x, y, released);
+    }
+
+    fn release_at(&mut self, x: i32, y: i32, released: u32) {
+        if let Some(Drag::Press {
+            hit, double, since, ..
+        }) = self.cancel_press()
             && self.hit(x, y) == hit
         {
-            self.activate(hit, pressed(VK_SHIFT));
+            // WM_TIMER 的优先级低，松手消息可能先到。按事件本身的时间防止长按被当成双击导入。
+            if let Hit::Item(pos) = hit
+                && self.browser.entries[self.browser.visible[pos]]
+                    .kind
+                    .can_enlarge()
+                && released.wrapping_sub(since) >= HOLD_MS
+            {
+                return;
+            }
+            // 第二次按下也可能是长按，等松手再决定是否双击导入。
+            if double && let Hit::Item(pos) = hit {
+                self.open_item(pos);
+            } else {
+                self.activate(hit, pressed(VK_SHIFT));
+            }
         }
-        repaint(self.hwnd);
     }
 
     fn key(&mut self, key: VIRTUAL_KEY, edit: bool) -> bool {
+        if self.preview.is_some() {
+            if key == VK_ESCAPE {
+                self.cancel_press();
+            }
+            return true;
+        }
+        self.end_press();
         if self.confirming {
             if key == VK_ESCAPE || key == VK_RETURN {
                 self.activate(Hit::CancelDelete, false);
@@ -900,7 +1269,14 @@ impl Window {
             VK_DELETE => self.activate(Hit::Delete, false),
             VK_F5 => {
                 self.loader.refresh_drives();
-                self.navigate(self.browser.path.clone(), false);
+                self.navigate(self.browser.location.clone(), false);
+            }
+            VK_A if ctrl && shift => {
+                self.restore_selection.clear();
+                self.browser.clear_selection();
+                self.browser.anchor = None;
+                self.browser.focus = None;
+                repaint(self.hwnd);
             }
             VK_A if ctrl => {
                 self.browser.selected.clear();
@@ -908,10 +1284,12 @@ impl Window {
             }
             VK_RETURN => {
                 if let Some(pos) = self.browser.focus
-                    && self.browser.entries[self.browser.visible[pos]].kind == Kind::Folder
+                    && self.browser.entries[self.browser.visible[pos]]
+                        .kind
+                        .is_folder()
                 {
                     self.open_item(pos);
-                } else if !self.browser.selected.is_empty() {
+                } else if self.browser.selection_count() != 0 {
                     self.activate(Hit::Accept, false);
                 } else if let Some(pos) = self.browser.focus {
                     self.open_item(pos);
@@ -924,7 +1302,7 @@ impl Window {
             }
             VK_PRIOR | VK_NEXT => {
                 let step = self.area().view;
-                self.scroll(self.offset + if key == VK_NEXT { step } else { -step });
+                self.scroll_input(self.offset + if key == VK_NEXT { step } else { -step });
             }
             VK_HOME | VK_END | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
                 let len = self.browser.visible.len();
@@ -1030,24 +1408,20 @@ fn confirm_delete(hwnd: HWND) {
             );
         }
     }
-    let removed: HashSet<_> = files
-        .into_iter()
-        .filter(|p| matches!(p.try_exists(), Ok(false)))
-        .collect();
+    let removed = Store::confirmed_removals(files);
     if !removed.is_empty() {
-        super::with_ui(|ui| {
-            let ids: Vec<_> = ui
-                .photos
-                .iter()
-                .filter(|p| removed.contains(&p.path))
-                .map(|p| p.id)
-                .collect();
-            ui.forget_photos(&ids);
+        with_window(|w| {
+            if w.hwnd == hwnd {
+                w.browser
+                    .selected
+                    .retain(|&i| !removed.contains(&w.browser.entries[i].path));
+            }
         });
+        super::with_ui(|ui| ui.forget_missing_photos(&removed));
     }
     with_window(|w| {
         if w.hwnd == hwnd {
-            w.navigate(w.browser.path.clone(), false);
+            w.navigate(w.browser.location.clone(), false);
         }
     });
 }
@@ -1084,7 +1458,10 @@ pub(super) fn translate(msg: &MSG) -> bool {
         let key = VIRTUAL_KEY(msg.wParam.0 as u16);
         if msg.message == WM_SYSKEYDOWN {
             if key == VK_LEFT && !w.confirming && w.menu.is_none() {
-                if let Some(path) = w.browser.history.pop() {
+                if !w.browser.history.is_empty()
+                    && w.accept_back(Instant::now())
+                    && let Some(path) = w.browser.history.pop()
+                {
                     w.navigate(path, false);
                 }
                 return true;
@@ -1096,11 +1473,11 @@ pub(super) fn translate(msg: &MSG) -> bool {
     .unwrap_or(false)
 }
 
-pub(super) fn show(owner: HWND, album: PathBuf) -> Result<()> {
+pub(super) fn show(owner: HWND, album: PathBuf, store: Store) -> Result<()> {
     let hwnd = if let Some(hwnd) = handle() {
         hwnd
     } else {
-        let hwnd = create(owner, album)?;
+        let hwnd = create(owner, album, store)?;
         with_window(|w| w.navigate(w.places[1].path.clone(), false));
         unsafe {
             let _ = EnableWindow(owner, false);
@@ -1115,7 +1492,7 @@ pub(super) fn show(owner: HWND, album: PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn create(owner: HWND, album: PathBuf) -> Result<HWND> {
+fn create(owner: HWND, album: PathBuf, store: Store) -> Result<HWND> {
     let instance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
     let dpi = crate::win_compat::window_dpi(owner) as i32;
     let mut r = RECT::default();
@@ -1171,7 +1548,8 @@ fn create(owner: HWND, album: PathBuf) -> Result<HWND> {
                 Some(instance),
                 None,
             )?;
-            let loader = Loader::new(hwnd).map_err(|_| windows::core::Error::from_thread())?;
+            let loader = Loader::new(hwnd, album.clone(), store)
+                .map_err(|_| windows::core::Error::from_thread())?;
             loader.refresh_drives();
             Ok(Window {
                 hwnd,
@@ -1188,7 +1566,7 @@ fn create(owner: HWND, album: PathBuf) -> Result<HWND> {
                 layout: Layout::new(width, height, dpi),
                 browser: Browser::default(),
                 positions: HashMap::new(),
-                restore_selection: HashSet::new(),
+                restore_selection: BTreeSet::new(),
                 loading: false,
                 error: None,
                 preview_range: None,
@@ -1196,6 +1574,12 @@ fn create(owner: HWND, album: PathBuf) -> Result<HWND> {
                 offset: 0,
                 hover: Hit::Blank,
                 drag: None,
+                hold_timer: 0,
+                preview: None,
+                last_back: None,
+                buffer: paint::Buffer::default(),
+                scrolling: false,
+                sizing: false,
             })
         };
         let mut window = match init() {
@@ -1214,7 +1598,7 @@ fn create(owner: HWND, album: PathBuf) -> Result<HWND> {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
-            WM_NCCALCSIZE => return LRESULT(0),
+            WM_NCCALCSIZE => return LRESULT(if wp.0 != 0 { WVR_REDRAW as isize } else { 0 }),
             WM_NCHITTEST => {
                 let dpi = with_window(|w| w.layout.dpi).unwrap_or(96);
                 return style::hit_test(hwnd, lp, HEADER, 54, dpi);
@@ -1255,8 +1639,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 repaint(hwnd);
             }
+            WM_ENTERSIZEMOVE => {
+                with_window(|w| w.sizing = true);
+            }
             WM_SIZE => {
                 with_window(Window::layout);
+                // 同步提交新尺寸，避免系统先显示截断的旧底栏。WM_PAINT 会再次借用窗口。
+                let _ = UpdateWindow(hwnd);
+            }
+            WM_EXITSIZEMOVE => {
+                with_window(|w| {
+                    w.sizing = false;
+                    w.previews();
+                    repaint(hwnd);
+                });
             }
             WM_DPICHANGED if lp.0 != 0 => {
                 let r = &*(lp.0 as *const RECT);
@@ -1278,22 +1674,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             loader::READY => {
                 with_window(Window::results);
             }
-            WM_LBUTTONDOWN => {
+            WM_TIMER if wp.0 == SCROLL_TIMER => {
+                let _ = KillTimer(Some(hwnd), SCROLL_TIMER);
+                with_window(|w| {
+                    w.scrolling = false;
+                    repaint(hwnd);
+                });
+            }
+            WM_TIMER => {
+                with_window(|w| w.long_press(wp.0));
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let _ = SetFocus(Some(hwnd));
                 let (x, y) = style::point(lp);
                 SetCapture(hwnd);
-                with_window(|w| w.press(x, y));
-            }
-            WM_LBUTTONDBLCLK => {
-                let (x, y) = style::point(lp);
-                with_window(|w| {
-                    let hit = w.hit(x, y);
-                    if let Hit::Item(pos) = hit
-                        && w.browser.focus == Some(pos)
-                    {
-                        w.open_item(pos);
-                    }
-                });
+                with_window(|w| w.press(x, y, msg == WM_LBUTTONDBLCLK));
             }
             WM_LBUTTONUP => {
                 let (x, y) = style::point(lp);
@@ -1302,8 +1697,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = ReleaseCapture();
                 }
             }
-            WM_CAPTURECHANGED => {
-                with_window(|w| w.drag = None);
+            WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS => {
+                with_window(Window::cancel_press);
+                return DefWindowProcW(hwnd, msg, wp, lp);
             }
             WM_MOUSEMOVE => {
                 let mut track = TRACKMOUSEEVENT {
@@ -1326,15 +1722,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let mut point = windows::Win32::Foundation::POINT { x, y };
                 let _ = ScreenToClient(hwnd, &mut point);
                 with_window(|w| {
-                    if w.confirming || w.menu.is_some() {
+                    if w.confirming || w.menu.is_some() || w.preview.is_some() {
                         return;
                     }
+                    w.end_press();
                     if point.x < w.layout.px(RAIL) && w.place_limit() > 0 {
                         w.place_offset = (w.place_offset - delta * w.layout.px(48) / 120)
                             .clamp(0, w.place_limit());
                         repaint(hwnd);
                     } else {
-                        w.scroll(w.offset - delta * w.layout.px(90) / 120);
+                        w.scroll_input(w.offset - delta * w.layout.px(90) / 120);
                     }
                 });
             }

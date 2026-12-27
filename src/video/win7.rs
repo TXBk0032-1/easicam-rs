@@ -1,9 +1,10 @@
 //! Win7 用 Source Reader 取帧，以单调时钟驱动播放。
 
+#[cfg(test)]
+use super::reader_poster as probe;
 use super::win7_audio::Audio;
 use super::win7_frames::VideoReader;
-use super::{Control, Info, POLL, Slots, failed, poster_time, seek_target};
-use crate::storage::Pixels;
+use super::{Control, POLL, Slots, failed, seek_target};
 use std::io;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -13,18 +14,6 @@ const TICKS_PER_SECOND: f64 = 10_000_000.0;
 
 fn ticks(seconds: f64) -> i64 {
     (seconds * TICKS_PER_SECOND).round() as i64
-}
-
-pub(super) fn probe(path: &Path, page: (u32, u32)) -> io::Result<(Info, Pixels)> {
-    let mut reader = VideoReader::open(path, page)?;
-    let info = reader.info();
-    let seconds = info.duration.as_secs_f64();
-    if seconds > 0.0 {
-        let before_end = seconds - (seconds * 0.10).min(0.05);
-        reader.seek(ticks(poster_time(seconds).min(before_end)))?;
-    }
-    let (_, frame) = reader.next_frame()?.ok_or_else(|| failed("没有视频画面"))?;
-    Ok((info, frame))
 }
 
 #[derive(Default)]

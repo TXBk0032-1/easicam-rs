@@ -63,7 +63,7 @@ mod grid;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
-use grid::{Cell, Grid, TILE};
+use grid::{Cell, Grid, Range, TILE};
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
@@ -79,23 +79,66 @@ fn grey([b, g, r, _]: [u8; 4]) -> i32 {
     (i32::from(b) + 2 * i32::from(g) + i32::from(r)) >> 2
 }
 
+fn worker_limit(available: usize, restricted: Option<usize>) -> usize {
+    // 显式限制到少数处理器时以可用掩码为准，不在双核环境再退到单线程。
+    if let Some(limit) = restricted {
+        return available.min(limit).min(6);
+    }
+    available.saturating_sub(1).min(6)
+}
+
+fn restricted_affinity() -> Option<usize> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+        // Windows 上 available_parallelism 可能仍为整机核数。跨处理器组时掩码可能为零。
+        let (mut process, mut system) = (0, 0);
+        if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } != 0
+            && process != 0
+            && process != system
+        {
+            return Some(process);
+        }
+    }
+    None
+}
+
+// 仅在外部明确限制到每个工作线程恰好一个逻辑核时分配，正常启动交给系统调度。
+#[cfg(any(windows, test))]
+fn worker_affinity(mask: Option<usize>, workers: usize, index: usize) -> Option<usize> {
+    let allowed = mask.filter(|m| m.count_ones() as usize == workers)?;
+    (0..usize::BITS)
+        .map(|bit| 1usize << bit)
+        .filter(|bit| allowed & bit != 0)
+        .nth(index)
+}
+
 // 高清拍照与直播共用有界线程池，不让两路各自占满所有核心。
 fn workers() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let n = std::thread::available_parallelism()
-            .ok()?
-            .get()
-            .saturating_sub(1)
-            .min(6);
+        let mask = restricted_affinity();
+        let n = worker_limit(
+            std::thread::available_parallelism().ok()?.get(),
+            mask.map(|m| m.count_ones() as usize),
+        );
         if n < 2 {
             return None;
         }
-        rayon::ThreadPoolBuilder::new()
+        let builder = rayon::ThreadPoolBuilder::new()
             .num_threads(n)
-            .thread_name(|i| format!("enhance-{i}"))
-            .build()
-            .ok()
+            .thread_name(|i| format!("enhance-{i}"));
+        #[cfg(windows)]
+        let builder = builder.start_handler(move |i| {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+            if let Some(bit) = worker_affinity(mask, n, i) {
+                // 只约束当前工作线程。若进程掩码已改变而调用失败，保留系统安排。
+                unsafe {
+                    SetThreadAffinityMask(GetCurrentThread(), bit);
+                }
+            }
+        });
+        builder.build().ok()
     })
     .as_ref()
 }
@@ -146,7 +189,16 @@ impl Processor {
         if opt.sharpen {
             self.luma.resize(pixels.len(), 0);
             let fill = |(dst, src): (&mut [u8], &[[u8; 4]])| {
-                for (v, p) in dst.iter_mut().zip(src) {
+                #[cfg(target_arch = "x86_64")]
+                let used = if matches!(kernel, Kernel::Avx2) {
+                    // 安全性：内核已检测 AVX2，只处理完整的 32 像素块。
+                    unsafe { x86::luma(dst, src) }
+                } else {
+                    0
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let used = 0;
+                for (v, p) in dst[used..].iter_mut().zip(&src[used..]) {
                     *v = grey(*p) as u8;
                 }
             };
@@ -276,12 +328,59 @@ impl Ramp {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct Surface {
+    bg: Ramp,
+    confidence: Ramp,
+    range: Range,
+}
+
+impl Surface {
+    // 平缓区域仍做双线性插值。在大亮差处只校正接近两种底色的像素，
+    // 使分界跟随原图，远离两端亮度的笔迹沿用原来的背景估计。
+    fn background(self, i: usize, norm: i32) -> i32 {
+        let bg = self.bg.at(i);
+        let Range { low, high } = self.range;
+        let delta = high - low;
+        if delta <= 20 {
+            return bg;
+        }
+        let anchor = if norm * 2 < low + high { low } else { high };
+        let radius = (delta / 2).min(24);
+        let weight = (radius - (anchor - norm).abs()).clamp(0, 16) * (delta - 20).min(16);
+        bg + (((anchor - bg) * weight + 128) >> 8)
+    }
+}
+
 impl Pass<'_> {
     fn row(&self, y: usize, row: &mut [[u8; 4]]) {
+        #[cfg(target_arch = "x86_64")]
+        if matches!(self.kernel, Kernel::Avx2) {
+            // 在行首选择 AVX2，让每行的多个分段共用向量常量与寄存器。
+            unsafe {
+                self.row_avx2(y, row);
+            }
+            return;
+        }
+        self.row_impl::<false, false>(y, row);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn row_avx2(&self, y: usize, row: &mut [[u8; 4]]) {
+        if self.neutral && self.protect && self.light == 256 && self.luma.is_empty() {
+            self.row_impl::<true, true>(y, row);
+        } else {
+            self.row_impl::<true, false>(y, row);
+        }
+    }
+
+    #[inline(always)]
+    fn row_impl<const SIMD: bool, const PAPER: bool>(&self, y: usize, row: &mut [[u8; 4]]) {
         let w = row.len();
         // 只有全局增益或锐化时整行处理，跳过背景插值和查表。
         if self.tone.is_empty() {
-            self.span::<false>(row, y * w, w, Ramp::default(), Ramp::default());
+            self.span::<false, SIMD, false>(row, y * w, w, Surface::default());
             return;
         }
         let v = y.saturating_sub(TILE / 2);
@@ -296,6 +395,7 @@ impl Pass<'_> {
             Cell {
                 bg: mix(a.bg, b.bg),
                 confidence: mix(a.confidence, b.confidence),
+                range: a.range.union(b.range),
             }
         };
         let mut left = vertical(0);
@@ -303,9 +403,12 @@ impl Pass<'_> {
         for col in 0..=cols {
             let end = (TILE / 2 + col * TILE).min(w);
             let right = vertical(col.min(cols - 1));
-            let bg = Ramp::new(left.bg, right.bg);
-            let confidence = Ramp::new(left.confidence, right.confidence);
-            self.span::<true>(&mut row[x..end], y * w + x, w, bg, confidence);
+            let surface = Surface {
+                bg: Ramp::new(left.bg, right.bg),
+                confidence: Ramp::new(left.confidence, right.confidence),
+                range: left.range.union(right.range),
+            };
+            self.span::<true, SIMD, PAPER>(&mut row[x..end], y * w + x, w, surface);
             if end == w {
                 break;
             }
@@ -314,25 +417,31 @@ impl Pass<'_> {
         }
     }
 
-    #[inline]
-    fn span<const LOCAL: bool>(
+    #[inline(always)]
+    fn span<const LOCAL: bool, const SIMD: bool, const PAPER: bool>(
         &self,
         span: &mut [[u8; 4]],
         start: usize,
         w: usize,
-        bg: Ramp,
-        confidence: Ramp,
+        surface: Surface,
     ) {
-        let used = match self.kernel {
-            Kernel::Scalar => 0,
-            #[cfg(target_arch = "x86_64")]
-            Kernel::Avx2 => {
-                // 安全性：Kernel::detect 检查过 AVX2，span 为本行内的完整像素。
-                unsafe { self.avx2::<LOCAL>(span, start, w, bg, confidence) }
+        #[cfg(target_arch = "x86_64")]
+        let used = if SIMD {
+            // 安全性：仅 row_avx2 会实例化 SIMD 路径，span 为本行内的完整像素。
+            unsafe {
+                if surface.range.high - surface.range.low <= 20 {
+                    self.avx2::<LOCAL, PAPER, false>(span, start, w, surface)
+                } else {
+                    self.avx2::<LOCAL, PAPER, true>(span, start, w, surface)
+                }
             }
+        } else {
+            0
         };
+        #[cfg(not(target_arch = "x86_64"))]
+        let used = 0;
         for (i, p) in span.iter_mut().enumerate().skip(used) {
-            self.pixel::<LOCAL>(p, start + i, w, bg.at(i), confidence.at(i));
+            self.pixel::<LOCAL>(p, start + i, w, surface, i);
         }
     }
 
@@ -341,8 +450,8 @@ impl Pass<'_> {
         pixel: &mut [u8; 4],
         i: usize,
         w: usize,
-        bg: i32,
-        confidence: i32,
+        surface: Surface,
+        offset: usize,
     ) {
         let [b, g, r, a] = *pixel;
         let chroma = if self.protect {
@@ -356,6 +465,8 @@ impl Pass<'_> {
         let l = grey(*pixel);
         let mut d = if LOCAL {
             let norm = ((l * self.light + 128) >> 8).min(255);
+            let bg = surface.background(offset, norm);
+            let confidence = surface.confidence.at(offset);
             (i32::from(self.tone[(bg * 256 + norm) as usize]) * confidence + 128) >> 8
         } else {
             0
@@ -543,6 +654,82 @@ mod tests {
     }
 
     #[test]
+    fn flicker_compensation_does_not_reverse_brightness_near_64() {
+        let options = Options {
+            enabled: true,
+            balance: false,
+            paper: false,
+            flicker: true,
+            ..Default::default()
+        };
+        for levels in [[50, 64, 65], [63, 64, 65], [75, 65, 64]] {
+            let mut proc = Processor::default();
+            let output = levels.map(|v| {
+                let mut pixels = [v, v, v, 255].repeat(64 * 32);
+                proc.apply(&mut pixels, 64, options);
+                pixels[0]
+            });
+            assert!(
+                output[1].abs_diff(output[2]) <= 1,
+                "{levels:?} -> {output:?}"
+            );
+            if levels[1] < levels[2] {
+                assert!(output[1] <= output[2], "{levels:?} -> {output:?}");
+            } else {
+                assert!(output[1] >= output[2], "{levels:?} -> {output:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn paper_lift_has_no_halo_at_horizontal_or_vertical_light_steps() {
+        let options = Options {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut proc = Processor::default();
+        for (w, h) in [(96, 64), (64, 96)] {
+            for split in [1, 17, 31, 32, 38, 63, 64, 79, 95] {
+                for reverse in [false, true] {
+                    let dark = |i: usize| ((if w > h { i % w } else { i / w }) < split) ^ reverse;
+                    let mut pixels: Vec<_> = (0..w * h)
+                        .map(|i| {
+                            let v = if dark(i) { 120 } else { 230 };
+                            [v, v, v, 123]
+                        })
+                        .collect();
+                    proc.process(&mut pixels, w, options, false, Kernel::detect());
+                    for (i, pixel) in pixels.iter().enumerate() {
+                        let v = if dark(i) { 150 } else { 238 };
+                        assert_eq!(
+                            *pixel,
+                            [v, v, v, 123],
+                            "w={w} split={split} i={i} reverse={reverse}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn worker_count_respects_restricted_process_affinity() {
+        assert_eq!(worker_limit(32, Some(1)), 1);
+        assert_eq!(worker_limit(32, Some(2)), 2);
+        assert_eq!(worker_limit(32, Some(4)), 4);
+        assert_eq!(worker_limit(2, Some(4)), 2);
+        assert_eq!(worker_limit(32, Some(12)), 6);
+        assert_eq!(worker_limit(4, None), 3);
+        let mask = Some(0b1010010);
+        assert_eq!(worker_affinity(mask, 3, 0), Some(0b10));
+        assert_eq!(worker_affinity(mask, 3, 1), Some(0b10000));
+        assert_eq!(worker_affinity(mask, 3, 2), Some(0b1000000));
+        assert_eq!(worker_affinity(mask, 3, 3), None);
+        assert_eq!(worker_affinity(mask, 2, 0), None);
+        assert_eq!(worker_affinity(None, 6, 0), None);
+    }
+
+    #[test]
     fn combined_tone_is_monotone_and_exposure_is_applied_once() {
         let mut proc = Processor::default();
         for shadow in [false, true] {
@@ -640,7 +827,9 @@ mod tests {
                 })
                 .collect();
             src[..8].fill([255; 4]);
-            for flags in [0, 1, 2, 3, 4, 7, 8, 9, 15, 31, 40, 47, 63, 64, 100, 127] {
+            for flags in [
+                0, 1, 2, 3, 4, 7, 8, 9, 15, 31, 37, 40, 47, 63, 64, 100, 101, 127,
+            ] {
                 let o = Options {
                     enabled: true,
                     paper: flags & 1 != 0,
@@ -661,6 +850,9 @@ mod tests {
                     let mut b = a.clone();
                     scalar.process(&mut a, w, o, false, Kernel::Scalar);
                     pool.install(|| fast.process(&mut b, w, o, true, Kernel::detect()));
+                    if o.sharpen {
+                        assert_eq!(scalar.luma, fast.luma, "w={w} flags={flags}");
+                    }
                     for (i, (pa, pb)) in a.iter().zip(&b).enumerate() {
                         assert_eq!(pa, pb, "w={w} i={i} flags={flags}");
                         assert_eq!(pa[3], src[i][3]);

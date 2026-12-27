@@ -156,7 +156,7 @@ pub(super) fn smooth(target: HDC, rect: RECT, draw: impl Fn(HDC)) {
     }
 }
 
-fn shrink(dc: HDC, target: HDC, w: i32, h: i32) -> bool {
+pub(super) fn shrink(dc: HDC, target: HDC, w: i32, h: i32) -> bool {
     unsafe {
         let saved = SaveDC(target);
         if saved == 0 {

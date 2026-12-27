@@ -47,9 +47,7 @@ use windows::core::{BSTR, HRESULT, Interface, implement};
 mod win7;
 #[cfg(any(target_vendor = "win7", test))]
 mod win7_audio;
-#[cfg(any(target_vendor = "win7", test))]
 mod win7_frames;
-#[cfg(any(target_vendor = "win7", test))]
 mod win7_reader;
 
 pub use crate::storage::{
@@ -308,7 +306,7 @@ impl Engine {
         if let Some(seconds) = seconds {
             unsafe { self.engine.SetCurrentTime(seconds).map_err(failed)? };
         }
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + Duration::from_millis(800);
         let mut seeked = seconds.is_none();
         while Instant::now() < deadline {
             while let Ok(e) = self.events.try_recv() {
@@ -321,12 +319,15 @@ impl Engine {
             // In frame-server mode a seek only completes while its frames
             // are asked for.
             let shown = self.tick();
-            if seeked && shown.is_some() {
+            // 解码帧可能早于 SEEKED 到达，目标时间戳已经足以确认定位。
+            if let Some(pts) = shown
+                && (seeked || seconds.is_some_and(|s| pts == (s * 10_000_000.).round() as i64))
+            {
                 return self.frame();
             }
             thread::sleep(Duration::from_millis(5));
         }
-        Err(failed("读取画面超时"))
+        Err(io::Error::new(io::ErrorKind::TimedOut, "读取画面超时"))
     }
 }
 
@@ -394,8 +395,15 @@ fn probe_page(path: &Path, page: (u32, u32)) -> io::Result<(Info, Pixels)> {
         let before_end = engine.duration - (engine.duration * 0.10).min(0.05);
         poster_time(engine.duration).min(before_end)
     });
-    let poster = engine.frame_at(seconds)?;
-    Ok((engine.info(), poster))
+    match engine.frame_at(seconds) {
+        Ok(poster) => Ok((engine.info(), poster)),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+            // 暂停状态下部分解码器不再报告新帧，改用独立的同步视频流读取器。
+            drop(engine);
+            reader_poster(path, page)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(target_vendor = "win7")]
@@ -410,7 +418,20 @@ pub fn probe_thumbnail(path: &Path) -> io::Result<(Info, Pixels)> {
 
 #[cfg(target_vendor = "win7")]
 fn probe_page(path: &Path, page: (u32, u32)) -> io::Result<(Info, Pixels)> {
-    win7::probe(path, page)
+    reader_poster(path, page)
+}
+
+fn reader_poster(path: &Path, page: (u32, u32)) -> io::Result<(Info, Pixels)> {
+    let mut reader = win7_frames::VideoReader::open(path, page)?;
+    let info = reader.info();
+    let seconds = info.duration.as_secs_f64();
+    if seconds > 0.0 {
+        let before_end = seconds - (seconds * 0.10).min(0.05);
+        let target = poster_time(seconds).min(before_end);
+        reader.seek((target * 10_000_000.).round() as i64)?;
+    }
+    let (_, frame) = reader.next_frame()?.ok_or_else(|| failed("没有视频画面"))?;
+    Ok((info, frame))
 }
 
 /// What a player has reached, for the window to show.
@@ -782,6 +803,32 @@ mod tests {
         assert_eq!((r.left, r.top, r.right, r.bottom), (0, 0, 1280, 720));
         let r = fit(100, 400, 1280, 720);
         assert_eq!((r.left, r.right, r.top, r.bottom), (550, 730, 0, 720));
+    }
+
+    #[cfg(not(target_vendor = "win7"))]
+    #[test]
+    #[ignore = "需要 EASICAM_VIDEO_SAMPLE 指向可播放的 MP4"]
+    fn local_mp4_poster() {
+        let path = std::env::var_os("EASICAM_VIDEO_SAMPLE").unwrap();
+        let _mf = MfThread::init().unwrap();
+        for size in [THUMBNAIL_PAGE, PAGE] {
+            let start = Instant::now();
+            let (_, pixels) = probe_page(Path::new(&path), size).unwrap();
+            eprintln!("{size:?} {:?}", start.elapsed());
+            assert_eq!((pixels.width, pixels.height), size);
+            let (_, fallback) = reader_poster(Path::new(&path), size).unwrap();
+            assert_eq!((fallback.width, fallback.height), size);
+            assert_eq!(fallback.data.len(), pixels.data.len());
+        }
+        let (tx, woken) = channel();
+        let player = Player::open(path.into(), 0., move || {
+            let _ = tx.send(());
+        });
+        player.play();
+        wait(&player, &woken, |p| {
+            p.status().position > 0.3 && p.take_frame().is_some()
+        });
+        assert_eq!(player.status().failed, None);
     }
 
     #[test]

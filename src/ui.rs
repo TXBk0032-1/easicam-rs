@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 #[path = "ui_form.rs"]
 mod form;
+#[path = "ui_pdf.rs"]
+mod pdf;
 pub use form::ComboId;
 use form::Form;
 #[path = "ui_palette.rs"]
@@ -278,6 +280,7 @@ pub fn default_items() -> Vec<Item> {
 /// Entries of the main menu (button "菜单").
 ///
 /// 「设置」原版菜单里没有，这里多放一个，教师在左下角也能打开设置。
+const MAIN_MENU_SCALE: f32 = 1.25;
 const MENU: [(Command, &str, Icon); 4] = [
     (Command::AppSettings, "设置", Icon::Settings),
     (Command::Help, "帮助", Icon::Help),
@@ -294,6 +297,8 @@ enum Hit {
     Import,
     Popup(Command),
     Photo(u64),
+    PdfCover(u64),
+    CollapsePdf(u64),
     SidebarList,
     /// 色板 title row (drag to move) and its close button.
     PaletteTitle,
@@ -395,6 +400,7 @@ pub struct Model {
     pub gallery: Gallery,
     /// Display rows supplied by storage/session. This keeps the UI independent of image bytes.
     pub photo_rows: Vec<(u64, String)>,
+    pdf_stacks: Vec<pdf::Stack>,
     /// The length of each video in the list, shown over its thumbnail.
     pub video_durations: BTreeMap<u64, Duration>,
     /// The controls of the video page shown, if it is one.
@@ -491,6 +497,7 @@ impl Model {
             current_camera: None,
             gallery: Gallery::new(),
             photo_rows: Vec::new(),
+            pdf_stacks: Vec::new(),
             video_durations: BTreeMap::new(),
             media: None,
             selected_photo: None,
@@ -576,9 +583,16 @@ impl Model {
 
     /// Area of the live or photo surface: the whole window, under the toolbar.
     pub fn video_rect(&self) -> Rect {
-        // 4419's board fills the whole window: the toolbar floats over its bottom
-        // edge and the sidebar over its right edge, so nothing is cut off.
-        let (w, h) = self.size;
+        let (mut w, mut h) = self.size;
+        // 课件两边可能写满文字。单页展示时让出悬浮控件的空间，绘制与触控共用该区域。
+        if !self.compare
+            && self
+                .selected_photo
+                .is_some_and(|id| self.pdf_for(id).is_some())
+        {
+            w -= self.sidebar_metrics().width * self.panel_progress;
+            h -= self.metrics.bottom_margin + self.metrics.item_h;
+        }
         Rect::new(0.0, 0.0, w.max(1.0), h.max(1.0))
     }
 
@@ -858,7 +872,7 @@ impl Model {
             if self.photo_rows.is_empty() {
                 self.gallery.all().iter().position(|p| p.id == id)
             } else {
-                self.photo_rows.iter().position(|(p, _)| *p == id)
+                self.photo_position(id)
             }
         }) {
             self.scroll_into_view(index);
@@ -916,6 +930,20 @@ impl Model {
     ) {
         let sm = self.sidebar_metrics();
         for (id, thumb) in thumbnails {
+            if let Some(stack) = self.pdf_for(id) {
+                if !stack.expanded {
+                    pdf::draw_badge(c, thumb, &sm);
+                } else if self.selected_photo == Some(id)
+                    && !self.compare
+                    && self.hover == Some(Hit::Photo(id))
+                {
+                    let h = sm.font * 1.6;
+                    let strip = Rect::new(thumb.x, thumb.bottom() - h, thumb.w, h);
+                    c.fill_round_rect(strip, 0., theme::THUMB_MASK);
+                    c.text("再次点击，返回直播", strip, sm.font, theme::CHECKED);
+                }
+                continue;
+            }
             if let Some(&length) = self.video_durations.get(&id) {
                 draw_video_length(c, thumb, &sm, length);
             }
@@ -1061,7 +1089,13 @@ impl Model {
             .iter()
             .flat_map(|side| &side.rows)
             .filter_map(|(hit, row)| match hit {
-                Hit::Photo(id) => Some((*id, self.photo_thumbnail_rect(*row))),
+                Hit::Photo(id) | Hit::PdfCover(id) => Some((
+                    *id,
+                    self.pdf_for(*id).map_or_else(
+                        || self.photo_thumbnail_rect(*row),
+                        |stack| self.pdf_layout(*row, stack).thumb,
+                    ),
+                )),
                 _ => None,
             })
     }
@@ -1101,7 +1135,7 @@ impl Model {
         if self.photo_rows.is_empty() {
             self.gallery.count()
         } else {
-            self.photo_rows.len()
+            self.photo_rows.len() + self.pdf_stacks.iter().map(|s| s.extra()).sum::<usize>()
         }
     }
 
@@ -1109,7 +1143,7 @@ impl Model {
         if self.photo_rows.is_empty() {
             self.gallery.get_by_index(index).map(|p| p.id)
         } else {
-            self.photo_rows.get(index).map(|(id, _)| *id)
+            self.visible_photo(index)
         }
     }
 
@@ -1227,7 +1261,16 @@ impl Model {
 
     fn touch_list_at(&self, y: f32, hit: Option<Hit>) -> Option<ListTouch> {
         let tab = self.panel?;
-        if !matches!(hit, Some(Hit::Photo(_) | Hit::Camera(_) | Hit::SidebarList)) {
+        if !matches!(
+            hit,
+            Some(
+                Hit::Photo(_)
+                    | Hit::PdfCover(_)
+                    | Hit::CollapsePdf(_)
+                    | Hit::Camera(_)
+                    | Hit::SidebarList
+            )
+        ) {
             return None;
         }
         let sm = self.sidebar_metrics();
@@ -1381,6 +1424,10 @@ impl Model {
                 None
             }
             Hit::PaletteTitle => None,
+            Hit::PdfCover(id) | Hit::CollapsePdf(id) => {
+                self.toggle_pdf(id, matches!(pressed, Hit::PdfCover(_)));
+                None
+            }
             // 4419 NormalSlideMode: clicking the shown photo again deselects it and
             // goes back to the slide it was opened from, which is the live view.
             Hit::Photo(id) if !self.compare && self.selected_photo == Some(id) => {
@@ -1492,6 +1539,12 @@ impl Model {
             }
             Command::Photo(id) => {
                 self.selected_photo = Some(id);
+                // 首次选中后底部增加操作栏，可见行数可能减少。
+                if self.pdf_for(id).is_some()
+                    && let Some(index) = self.photo_position(id)
+                {
+                    self.scroll_into_view(index);
+                }
                 self.popup = None;
                 return Some(cmd);
             }
@@ -1881,15 +1934,21 @@ impl Model {
                             break;
                         };
                         // Stacked from the bottom: the first photo sits lowest.
-                        rows.push((
-                            Hit::Photo(id),
-                            Rect::new(
-                                rect.x,
-                                content_bottom - (n + 1) as f32 * row_h,
-                                sm.index_w + sm.thumb_w + 6.0 * sm.scale,
-                                row_h,
-                            ),
-                        ));
+                        let row = Rect::new(
+                            rect.x,
+                            content_bottom - (n + 1) as f32 * row_h,
+                            sm.index_w + sm.thumb_w + 6.0 * sm.scale,
+                            row_h,
+                        );
+                        if let Some(stack) = self.pdf_for(id) {
+                            if !stack.expanded {
+                                rows.push((Hit::PdfCover(id), row));
+                                continue;
+                            }
+                            // 子按钮先命中，点击收起不能同时打开或取消选中该页。
+                            rows.push((Hit::CollapsePdf(id), self.pdf_layout(row, stack).action));
+                        }
+                        rows.push((Hit::Photo(id), row));
                     }
                 }
                 Tab::Cameras => {
@@ -1926,11 +1985,12 @@ impl Model {
         if self.menu_open
             && let Some(anchor) = menu_item
         {
+            let popup_item_h = popup_item_h * MAIN_MENU_SCALE;
             let mh = MENU.len() as f32 * popup_item_h + 2.0 * m.panel_pad;
             let rect = Rect::new(
                 anchor.x - m.panel_pad,
                 top - m.bottom_margin - mh,
-                m.popup_w,
+                m.popup_w * MAIN_MENU_SCALE,
                 mh,
             );
             let entries = MENU
@@ -2125,7 +2185,7 @@ impl Model {
                     theme::SIDEBAR_HINT,
                 );
                 c.text(
-                    "2、或从本地导入图片",
+                    "2、或从本地导入文件",
                     Rect::new(x, text_y + line_h + 16.0 * sm.scale, font * 11.2, line_h),
                     font,
                     theme::SIDEBAR_HINT,
@@ -2147,6 +2207,12 @@ impl Model {
                 c.text("没有已连接的展台", side.body, sm.font, theme::SIDEBAR_HINT);
             }
             let mut photo_number = side.photo_offset + 1;
+            for stack in &self.pdf_stacks {
+                if stack.row + 1 >= photo_number {
+                    break;
+                }
+                photo_number -= stack.extra().min(photo_number - stack.row - 1);
+            }
             for &(hit, r) in &side.rows {
                 match hit {
                     Hit::Item(_) => self.button(c, hit, r, Icon::Collapse, "收起", false, true),
@@ -2173,7 +2239,13 @@ impl Model {
                             m.stroke,
                         );
                     }
-                    Hit::Photo(id) => {
+                    Hit::Photo(id) | Hit::PdfCover(id) => {
+                        if let Some(stack) = self.pdf_for(id) {
+                            self.draw_pdf(c, r, id, stack);
+                            // 相册编号按实体文件计算，展开不改变后续照片的编号。
+                            photo_number = stack.row + 2;
+                            continue;
+                        }
                         self.photo_row(
                             c,
                             id,
@@ -2484,18 +2556,23 @@ impl Model {
         let m = &self.metrics;
         self.highlight(c, hit, r, active);
         let color = if active { theme::CHECKED } else { theme::ICON };
-        let s = m.icon * 0.85;
+        let scale = if matches!(hit, Hit::Entry(_)) {
+            MAIN_MENU_SCALE
+        } else {
+            1.
+        };
+        let s = m.icon * 0.85 * scale;
         let ir = Rect::new(r.x + m.panel_pad * 3.0, r.y + (r.h - s) / 2.0, s, s);
         icon.draw(c, ir, color, theme::PANEL.over(Color(0xFFFFFFFF)), m.stroke);
         // Text box starts after the icon; the canvas centres text, so give it a box
         // whose centre sits where a left-aligned label would.
         let tx = ir.right() + m.panel_pad * 2.0;
-        let tw = (label.chars().count() as f32 * m.label_size * 1.2)
+        let tw = (label.chars().count() as f32 * m.label_size * 1.2 * scale)
             .min((r.right() - tx - m.panel_pad).max(0.0));
         c.text(
             label,
             Rect::new(tx, r.y, tw, r.h),
-            m.label_size * 1.15,
+            m.label_size * 1.15 * scale,
             color,
         );
     }
@@ -2937,7 +3014,9 @@ mod tests {
         let mut m = model();
         click_item(&mut m, "menu");
         assert!(m.menu_open);
-        let (_, entries) = m.layout().menu.unwrap();
+        let (panel, entries) = m.layout().menu.unwrap();
+        assert!(panel.w > m.metrics.popup_w);
+        assert!(entries.iter().all(|e| e.3.h > m.metrics.popup_item_h));
         let exit = entries.iter().find(|e| e.0 == Command::Exit).unwrap().3;
         assert_eq!(
             click(&mut m, (exit.x + 5.0, exit.y + 5.0)),
@@ -3564,6 +3643,108 @@ mod tests {
 
     fn many_photos(m: &mut Model, n: u64) {
         m.photo_rows = (1..=n).map(|i| (i, format!("{i}.jpg"))).collect();
+    }
+
+    fn side_target(m: &Model, hit: Hit) -> (f32, f32) {
+        let rows = m.layout().side.unwrap().rows;
+        let r = rows
+            .iter()
+            .find(|(h, _)| *h == hit)
+            .unwrap_or_else(|| panic!("找不到 {hit:?}，当前行 {rows:?}"))
+            .1;
+        let point = (r.x + r.w / 2., r.y + r.h / 2.);
+        assert_eq!(m.hit_test(point.0, point.1), Some(hit));
+        point
+    }
+
+    fn click_side(m: &mut Model, hit: Hit) -> Option<Command> {
+        let point = side_target(m, hit);
+        click(m, point)
+    }
+
+    #[test]
+    fn pdf_cover_expands_in_reading_order_and_every_page_can_collapse() {
+        for (w, h) in [(1024., 768.), (1280., 760.), (1920., 1080.), (3840., 2160.)] {
+            let mut m = model();
+            m.resize(w, h);
+            m.photo_rows = vec![(10, "随堂练习.pdf".into())];
+            m.add_pdf(0, 10, 3);
+            m.pdf_imported();
+            finish_panel(&mut m);
+            assert_eq!(m.photo_count(), 1);
+            assert_eq!(m.thumbnail_rects().len(), 1);
+            for page in 10..13 {
+                assert_eq!(click_side(&mut m, Hit::PdfCover(10)), None);
+                assert_eq!(m.photo_count(), 3);
+                let mut shown = m.thumbnail_rects();
+                shown.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+                assert_eq!(
+                    shown.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                    [10, 11, 12]
+                );
+                assert_eq!(
+                    click_side(&mut m, Hit::Photo(page)),
+                    Some(Command::Photo(page))
+                );
+                let area = m.video_rect();
+                assert!(area.right() <= m.layout().side.unwrap().rect.x);
+                assert!(area.bottom() <= m.toolbar_top());
+                assert_eq!(click_side(&mut m, Hit::CollapsePdf(page)), None);
+                assert_eq!(m.video_rect(), area);
+                assert_eq!(m.selected_photo, Some(page));
+                assert_eq!(m.photo_count(), 1);
+                let mut rec = Recorder::default();
+                m.draw_thumbnail_overlays(&mut rec);
+                assert!(rec.ops.iter().any(|s| s.starts_with("text PDF")));
+                assert!(!rec.ops.iter().any(|s| s.contains("返回直播")));
+            }
+        }
+    }
+
+    #[test]
+    fn pdf_long_document_only_requests_visible_pages_and_keeps_other_groups() {
+        let mut m = model();
+        m.photo_rows = vec![
+            (1, "原图".into()),
+            (10, "课件.pdf".into()),
+            (50, "照片".into()),
+            (60, "长文档.pdf".into()),
+        ];
+        m.add_pdf(1, 10, 2);
+        m.add_pdf(3, 60, 10000);
+        m.pdf_imported();
+        finish_panel(&mut m);
+        click_side(&mut m, Hit::PdfCover(10));
+        m.scroll_to_end();
+        click_side(&mut m, Hit::PdfCover(60));
+        assert_eq!(m.photo_count(), 10004);
+        assert!(photo_row(&m, 60).is_some());
+        assert_eq!(m.thumbnail_rects().len(), m.photo_capacity());
+        let (x, y) = side_target(&m, Hit::CollapsePdf(60));
+        let h = photo_row(&m, 60).unwrap().h;
+        assert!(m.touch_down(x, y));
+        assert!(m.move_captured_pointer(x, y - h));
+        assert_eq!(m.pointer_up(x, y - h), None);
+        assert_eq!(m.photo_count(), 10004);
+        assert!(m.selected_photo.is_none());
+        m.scroll_into_view(m.photo_position(5420).unwrap());
+        assert_eq!(
+            click_side(&mut m, Hit::Photo(5420)),
+            Some(Command::Photo(5420))
+        );
+        click_side(&mut m, Hit::CollapsePdf(5420));
+        assert_eq!(m.photo_count(), 5);
+        assert_eq!(m.photo_id(0), Some(1));
+        assert_eq!(m.photo_id(1), Some(11));
+        assert_eq!(m.photo_id(2), Some(10));
+        assert_eq!(m.photo_id(3), Some(50));
+        assert_eq!(m.photo_id(4), Some(60));
+        click_side(&mut m, Hit::PdfCover(60));
+        assert!(photo_row(&m, 5420).is_some());
+        m.photo_rows.remove(1);
+        m.sync_pdfs(std::iter::once((2, 60, 10000)));
+        assert_eq!(m.photo_count(), 10002);
+        assert_eq!(m.photo_id(m.photo_position(5420).unwrap()), Some(5420));
     }
 
     #[test]

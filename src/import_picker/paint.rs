@@ -1,14 +1,16 @@
 //! 固定导航、文件网格和确认栏。绘制与命中测试使用同一个布局。
-use super::super::{
-    gdi_thumbnail,
-    window_style::{client_rect, smooth},
-};
-use super::{Drag, FOOTER, Filter, HEADER, Hit, Kind, Menu, RAIL, Window};
+use super::super::gdi_thumbnail;
+use super::{Drag, Filter, HEADER, Hit, Kind, Menu, RAIL, Window};
 use crate::canvas::{Align, Canvas, Color, Rect};
 use crate::icons::Icon;
 use crate::render_canvas::GdiCanvas;
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+
+#[path = "buffer.rs"]
+mod buffer;
+pub(super) use buffer::Buffer;
 
 const LINE: Color = Color(0xFFEEEEEE);
 const WHITE: Color = Color(0xFFFFFFFF);
@@ -18,42 +20,28 @@ const ICON: Color = Color(0xFF9FA1AA);
 const SELECTED: Color = Color(0xFFCCE9FB);
 const HIGHLIGHT: Color = Color(0xFFD4EEFF);
 const ACCENT: Color = Color(0xFF33A9F3);
+const CHECKED_TEXT: Color = Color(0xFF247FB6);
 const HOVER: Color = Color(0xFFF0F0F0);
 
-pub(super) fn buffered(w: &Window, target: HDC) {
+pub(super) fn buffered(w: &mut Window, target: HDC) {
     let (width, height) = (w.layout.width, w.layout.height);
-    if w.layout.dpi <= 120
-        && width <= 1600
-        && height <= 1000
-        && !matches!(w.drag, Some(Drag::Pan { .. } | Drag::Thumb(_)))
-    {
-        smooth(target, client_rect(w.hwnd), |dc| draw(w, dc));
-        return;
-    }
     if width <= 0 || height <= 0 {
         return;
     }
-    unsafe {
-        let dc = CreateCompatibleDC(Some(target));
-        if dc.is_invalid() {
-            draw(w, target);
-            return;
-        }
-        let bitmap = CreateCompatibleBitmap(target, width, height);
-        let mut copied = false;
-        if !bitmap.is_invalid() {
-            let old = SelectObject(dc, bitmap.into());
-            if !old.is_invalid() {
-                draw(w, dc);
-                copied = BitBlt(target, 0, 0, width, height, Some(dc), 0, 0, SRCCOPY).is_ok();
-                SelectObject(dc, old);
-            }
-            let _ = DeleteObject(bitmap.into());
-        }
-        let _ = DeleteDC(dc);
-        if !copied {
-            draw(w, target);
-        }
+    let smooth = w.preview.is_none()
+        && !w.scrolling
+        && !w.sizing
+        && w.layout.dpi <= 120
+        && width <= 1600
+        && height <= 1000
+        && !matches!(w.drag, Some(Drag::Pan { .. } | Drag::Thumb(_)));
+    let mut buffer = std::mem::take(&mut w.buffer);
+    if buffer.render(target, width, height, smooth, |dc| draw(w, dc)) {
+        w.buffer = buffer;
+    } else {
+        // 资源不足或目标设备不兼容时直接绘制，下一帧重新建缓冲。
+        drop(buffer);
+        draw(w, target);
     }
 }
 
@@ -141,7 +129,7 @@ fn rail(w: &Window, c: &mut GdiCanvas, s: f32) {
     } else {
         w.places
             .iter()
-            .position(|p| w.browser.path.starts_with(&p.path))
+            .position(|p| w.browser.location.path.starts_with(&p.path))
     };
     let state = unsafe { SaveDC(c.0) };
     unsafe {
@@ -254,8 +242,10 @@ pub(super) fn active_option(w: &Window, menu: Menu) -> usize {
 
 fn footer(w: &Window, c: &mut GdiCanvas, s: f32) {
     let l = &w.layout;
-    let count = w.browser.selected.len();
-    let y = l.height as f32 - FOOTER as f32 * s;
+    let count = w.browser.selection_count();
+    let visible_count = w.browser.selected.len();
+    let y = l.view.bottom();
+    let mut menu_end = 0.;
     c.polyline(&[(RAIL as f32 * s, y), (l.width as f32, y)], LINE, 1.);
     for &(hit, r) in &l.controls {
         let hot = w.hover == hit;
@@ -263,7 +253,7 @@ fn footer(w: &Window, c: &mut GdiCanvas, s: f32) {
         match hit {
             Hit::All => {
                 let check = Rect::new(r.x + 6. * s, mid - 7. * s, 14. * s, 14. * s);
-                if count > 0 && count == w.browser.file_count {
+                if visible_count > 0 && visible_count == w.browser.file_count {
                     c.fill_round_rect(check, s, ACCENT);
                     let x = check.x;
                     c.polyline(
@@ -290,6 +280,7 @@ fn footer(w: &Window, c: &mut GdiCanvas, s: f32) {
                 if menu == Menu::Sort && !w.album() {
                     continue;
                 }
+                menu_end = r.right();
                 let label = if menu == Menu::Sort {
                     "排序"
                 } else {
@@ -315,13 +306,23 @@ fn footer(w: &Window, c: &mut GdiCanvas, s: f32) {
                 );
             }
             Hit::Delete => {
-                if count > 0 && hot {
+                let hidden = count.saturating_sub(visible_count);
+                let room = r.x - menu_end - 12. * s;
+                if hidden > 0 && room >= (58. + hidden.ilog10() as f32 * 8.) * s {
+                    c.text(
+                        &format!("另选 {hidden} 项"),
+                        Rect::new(menu_end + 6. * s, r.y, room, r.h),
+                        13. * s,
+                        CHECKED_TEXT,
+                    );
+                }
+                if visible_count > 0 && hot {
                     c.fill_round_rect(r, 3. * s, HOVER);
                 }
                 c.stroke_round_rect(
                     r,
                     3. * s,
-                    if count > 0 {
+                    if visible_count > 0 {
                         Color(0xFFDDDDDD)
                     } else {
                         Color(0xFFF8F8F8)
@@ -332,7 +333,11 @@ fn footer(w: &Window, c: &mut GdiCanvas, s: f32) {
                     "删除",
                     r,
                     16. * s,
-                    if count > 0 { TEXT } else { Color(0xFFDDDDDD) },
+                    if visible_count > 0 {
+                        TEXT
+                    } else {
+                        Color(0xFFDDDDDD)
+                    },
                 );
             }
             Hit::Accept => {
@@ -393,7 +398,12 @@ fn draw(w: &Window, dc: HDC) {
     unsafe {
         FillRect(
             dc,
-            &client_rect(w.hwnd),
+            &RECT {
+                left: 0,
+                top: 0,
+                right: l.width,
+                bottom: l.height,
+            },
             HBRUSH(GetStockObject(WHITE_BRUSH).0),
         );
     }
@@ -448,7 +458,7 @@ fn draw(w: &Window, dc: HDC) {
                 l.view.right() as i32,
                 l.view.bottom() as i32,
             );
-            SetStretchBltMode(dc, HALFTONE);
+            SetStretchBltMode(dc, if w.sizing { COLORONCOLOR } else { HALFTONE });
             let _ = SetBrushOrgEx(dc, 0, 0, None);
             let first = l.groups.partition_point(|g| g.top + l.px(36) <= w.offset);
             for g in &l.groups[first..] {
@@ -484,16 +494,63 @@ fn draw(w: &Window, dc: HDC) {
             let _ = RestoreDC(dc, state);
         }
     }
-    footer(w, &mut c, s);
-    if w.confirming {
-        confirm(w, &mut c, s);
+    if let Some(preview) = &w.preview {
+        enlarged(w, preview, &mut c, s);
+    } else {
+        footer(w, &mut c, s);
+        if w.confirming {
+            confirm(w, &mut c, s);
+        }
     }
 }
 
-fn confirm(w: &Window, c: &mut GdiCanvas, s: f32) {
-    let (panel, cancel, delete) = w.layout.confirmation();
+fn enlarged(w: &Window, preview: &super::Preview, c: &mut GdiCanvas, s: f32) {
+    dim_background(w, c, 197);
+    let width = w.layout.width as f32;
+    let height = w.layout.height as f32;
+    let bounds = Rect::new(24. * s, 20. * s, width - 48. * s, height - 76. * s);
+    if let Some(frame) = preview
+        .frame
+        .as_ref()
+        .or_else(|| w.cache.get(&preview.index)?.as_ref())
+    {
+        let rect = super::super::fit_rect(frame.width, frame.height, bounds);
+        c.fill_round_rect(rect.inflate(2. * s), 2. * s, WHITE);
+        unsafe {
+            SetStretchBltMode(c.0, HALFTONE);
+            let _ = SetBrushOrgEx(c.0, 0, 0, None);
+            gdi_thumbnail(c.0, frame, bounds);
+        }
+    } else {
+        c.text(
+            if preview.loading {
+                "正在加载预览…"
+            } else {
+                "无法预览"
+            },
+            bounds,
+            18. * s,
+            WHITE,
+        );
+    }
+    let name = w.browser.entries[preview.index].name.replace('&', "&&");
+    c.text(
+        &name,
+        Rect::new(20. * s, bounds.bottom() + 4. * s, width - 40. * s, 26. * s),
+        15. * s,
+        WHITE,
+    );
+    c.text(
+        "松开结束预览",
+        Rect::new(0., height - 28. * s, width, 20. * s),
+        12. * s,
+        Color(0xFFDDDDDD),
+    );
+}
+
+fn dim_background(w: &Window, c: &mut GdiCanvas, opacity: u8) {
     unsafe {
-        // 黑色的兼容位图拉伸到客户区，只在确认时叠加。
+        // 黑色的兼容位图拉伸到客户区，作为弹层遮罩。
         let dim = CreateCompatibleDC(Some(c.0));
         if !dim.is_invalid() {
             let bitmap = CreateCompatibleBitmap(c.0, 1, 1);
@@ -503,7 +560,7 @@ fn confirm(w: &Window, c: &mut GdiCanvas, s: f32) {
                     let _ = PatBlt(dim, 0, 0, 1, 1, BLACKNESS);
                     let blend = BLENDFUNCTION {
                         BlendOp: AC_SRC_OVER as u8,
-                        SourceConstantAlpha: 75,
+                        SourceConstantAlpha: opacity,
                         ..Default::default()
                     };
                     let _ = AlphaBlend(
@@ -526,6 +583,11 @@ fn confirm(w: &Window, c: &mut GdiCanvas, s: f32) {
             let _ = DeleteDC(dim);
         }
     }
+}
+
+fn confirm(w: &Window, c: &mut GdiCanvas, s: f32) {
+    let (panel, cancel, delete) = w.layout.confirmation();
+    dim_background(w, c, 75);
     c.fill_round_rect(panel, 4. * s, LINE);
     c.fill_round_rect(
         Rect::new(panel.x, panel.y + 48. * s, panel.w, panel.h - 48. * s),
@@ -551,7 +613,7 @@ fn confirm(w: &Window, c: &mut GdiCanvas, s: f32) {
         );
     }
     let msg = format!(
-        "确定从磁盘删除选中的 {} 个文件吗？",
+        "确定从磁盘删除本页选中的 {} 个文件吗？",
         w.browser.selected.len()
     );
     c.text(
@@ -586,10 +648,54 @@ fn tile(w: &Window, c: &mut GdiCanvas, pos: usize, s: f32) {
     let photo = Rect::new(cx - 48. * s, r.y + 4. * s, 96. * s, 96. * s);
     let selected = b.selected.contains(&index);
     let hot = w.hover == Hit::Item(pos);
-    if selected || (entry.kind == Kind::Folder && b.focus == Some(pos)) {
+    if selected || (entry.kind.is_folder() && b.focus == Some(pos)) {
         c.fill_round_rect(r, 0., SELECTED);
     } else if hot || b.focus == Some(pos) {
         c.stroke_round_rect(r, 0., HIGHLIGHT, 2. * s);
+    }
+    let label = Rect::new(cx - 48. * s, photo.bottom() + 6. * s, 96. * s, 16. * s);
+    if let Kind::Batch {
+        images,
+        videos,
+        pdfs,
+    } = entry.kind
+    {
+        folder(
+            c,
+            Rect::new(cx - 42. * s, photo.y + 5. * s, 84. * s, 82. * s),
+            Color(0xFFF9BA22),
+        );
+        if let Some(Some(frame)) = w.cache.get(&index) {
+            let bounds = Rect::new(cx - 29. * s, photo.bottom() - 51. * s, 65. * s, 45. * s);
+            let image = super::super::fit_rect(frame.width, frame.height, bounds);
+            c.fill_round_rect(image.inflate(3. * s), 2. * s, WHITE);
+            c.stroke_round_rect(image.inflate(3. * s), 2. * s, Color(0xFFE4E4E4), s);
+            unsafe {
+                gdi_thumbnail(c.0, frame, bounds);
+            }
+        }
+        c.text(&entry.name, label, 13. * s, TEXT);
+        let count = b.filter.count(images, videos, pdfs);
+        let unit = if (videos == 0 && pdfs == 0) || b.filter == Filter::Images {
+            "张"
+        } else {
+            "项"
+        };
+        let checked = b.batch_selected(entry.time);
+        let caption = if checked == 0 {
+            format!("{count} {unit}")
+        } else if count >= 100 || checked >= 100 {
+            format!("已选 {checked}/{count}")
+        } else {
+            format!("{count} {unit} · 已选 {checked}")
+        };
+        c.text(
+            &caption,
+            Rect::new(label.x, label.bottom(), label.w, label.h),
+            12. * s,
+            if checked == 0 { DIM } else { CHECKED_TEXT },
+        );
+        return;
     }
     let mut preview = photo;
     if let Some(Some(frame)) = w.cache.get(&index) {
@@ -618,6 +724,16 @@ fn tile(w: &Window, c: &mut GdiCanvas, pos: usize, s: f32) {
             "…"
         };
         c.text(text, photo, 13. * s, DIM);
+    }
+    if entry.kind == Kind::Pdf {
+        let tag = Rect::new(
+            photo.right() - 33. * s,
+            photo.bottom() - 18. * s,
+            33. * s,
+            18. * s,
+        );
+        c.fill_round_rect(tag, 3. * s, Color(0xFFCD4043));
+        c.text("PDF", tag, 12. * s, WHITE);
     }
     if entry.kind == Kind::Video {
         let cy = preview.y + preview.h / 2.;
@@ -650,7 +766,18 @@ fn tile(w: &Window, c: &mut GdiCanvas, pos: usize, s: f32) {
                 2. * s,
             );
         }
+    } else {
+        let checked = b.folder_selected(&entry.path);
+        if checked > 0 {
+            c.text(&entry.name.replace('&', "&&"), label, 12. * s, TEXT);
+            c.text(
+                &format!("已选 {checked} 项"),
+                Rect::new(label.x, label.bottom(), label.w, label.h),
+                12. * s,
+                CHECKED_TEXT,
+            );
+            return;
+        }
     }
-    let label = Rect::new(cx - 48. * s, photo.bottom() + 6. * s, 96. * s, 16. * s);
     c.two_line_label(&entry.name, label, 12. * s, TEXT);
 }

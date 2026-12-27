@@ -148,6 +148,12 @@ pub struct Pixels {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PdfInfo {
+    pub name: String,
+    pub pages: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedPhoto {
     pub id: u64,
     pub path: PathBuf,
@@ -158,6 +164,9 @@ pub struct SavedPhoto {
     /// A video's length in milliseconds, for the sidebar; none for a picture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// 文档只有一份磁盘副本，所有页沿用它的登记信息。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf: Option<PdfInfo>,
 }
 
 /// 4419's `FileFilterExtension.VideoFilter` / `FileUtil.VideoType`: what
@@ -174,11 +183,44 @@ pub fn is_video_path(path: &Path) -> bool {
         .is_some_and(|e| VIDEO_EXTENSIONS.iter().any(|v| v.eq_ignore_ascii_case(e)))
 }
 
+pub fn is_pdf_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
 impl SavedPhoto {
+    pub fn page_count(&self) -> u32 {
+        self.pdf.as_ref().map_or(1, |pdf| pdf.pages.max(1))
+    }
+
+    pub fn contains_id(&self, id: u64) -> bool {
+        id.checked_sub(self.id)
+            .is_some_and(|i| i < u64::from(self.page_count()))
+    }
+
     /// An imported video rather than a picture: its copy kept the video's
     /// extension.
     pub fn is_video(&self) -> bool {
         is_video_path(&self.path)
+    }
+}
+
+/// 仅持有本次新建的副本，绝不把用户选择的源文件放入回滚列表。
+pub(crate) struct PendingImport {
+    photo_root: PathBuf,
+    photo: SavedPhoto,
+    rollback: ImportRollback,
+}
+
+struct ImportRollback(Option<PathBuf>);
+
+impl Drop for ImportRollback {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0
+            && let Err(error) = remove_if_present(path)
+        {
+            crate::diagnostic!("清理未完成的导入副本 {} 失败：{error}", path.display());
+        }
     }
 }
 
@@ -207,6 +249,8 @@ struct ManagedPhoto {
     height: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pdf: Option<PdfInfo>,
     // 扫描只按目录和文件名推断归属，自动清理须跳过这类条目。
     #[serde(default)]
     inferred: bool,
@@ -216,6 +260,27 @@ struct ManagedPhoto {
 }
 
 impl ManagedPhoto {
+    fn from_saved(photo_root: &Path, photo: &SavedPhoto) -> io::Result<Self> {
+        let relative_path = photo.path.strip_prefix(photo_root).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "photo escaped storage directory",
+            )
+        })?;
+        Ok(Self {
+            id: photo.id,
+            photo_root: photo_root.to_owned(),
+            relative_path: relative_path.to_owned(),
+            created: photo.created.clone(),
+            width: photo.width,
+            height: photo.height,
+            duration_ms: photo.duration_ms,
+            pdf: photo.pdf.clone(),
+            inferred: false,
+            retention_start: None,
+        })
+    }
+
     fn retention_start(&self) -> Date {
         self.retention_start
             .as_deref()
@@ -478,7 +543,7 @@ impl Store {
         let (image, preview) = prepare_photo(pixels, quarter_turns, mirror, retain_preview)?;
         let (width, height) = image.dimensions();
         let dyn_image = DynamicImage::ImageRgb8(image);
-        let (id, photo_root, path, created) = self.new_photo_path("jpg")?;
+        let (id, photo_root, path, created) = self.new_photo_path("jpg", 1)?;
         let temp = temp_path(&path);
         let result = (|| {
             let file = OpenOptions::new()
@@ -517,6 +582,7 @@ impl Store {
                 height,
                 created,
                 duration_ms: None,
+                pdf: None,
             };
             self.register(&photo_root, &photo)?;
             Ok(photo)
@@ -530,6 +596,11 @@ impl Store {
     /// Copies a supported image into the managed photo tree after validating
     /// that it can be decoded. The user's source file is never registered.
     pub fn import_photo(&self, source: &Path) -> io::Result<SavedPhoto> {
+        let item = self.prepare_import_photo(source)?;
+        Ok(self.commit_imports(vec![item])?.remove(0))
+    }
+
+    pub(crate) fn prepare_import_photo(&self, source: &Path) -> io::Result<PendingImport> {
         let (decoded, format) = decode_image_as(source)?;
         let dimensions = (decoded.width(), decoded.height());
         drop(decoded);
@@ -540,7 +611,39 @@ impl Store {
             ImageFormat::Bmp => "bmp",
             _ => "jpg",
         };
-        self.copy_managed(source, extension, dimensions, None)
+        self.stage_import(source, extension, dimensions, None, None)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn prepare_import_pdf(&self, source: &Path) -> io::Result<PendingImport> {
+        let (pages, width, height) = crate::pdf::inspect(source)?;
+        // 通过展台相册再次导入时沿用原始文档名。
+        let name = self
+            .state
+            .lock()
+            .map_err(lock_error)?
+            .registry
+            .photos
+            .iter()
+            .filter_map(|photo| Some((photo, photo.pdf.as_ref()?)))
+            .find(|(photo, _)| {
+                source.strip_prefix(&photo.photo_root).ok() == Some(&photo.relative_path)
+            })
+            .map(|(_, pdf)| pdf.name.clone())
+            .unwrap_or_else(|| {
+                source
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        self.stage_import(
+            source,
+            "pdf",
+            (width, height),
+            None,
+            Some(PdfInfo { name, pages }),
+        )
     }
 
     /// Copies a video into the managed photo tree: the same dated folders,
@@ -555,6 +658,17 @@ impl Store {
         height: u32,
         duration: std::time::Duration,
     ) -> io::Result<SavedPhoto> {
+        let item = self.prepare_import_video(source, width, height, duration)?;
+        Ok(self.commit_imports(vec![item])?.remove(0))
+    }
+
+    pub(crate) fn prepare_import_video(
+        &self,
+        source: &Path,
+        width: u32,
+        height: u32,
+        duration: Duration,
+    ) -> io::Result<PendingImport> {
         let extension = source
             .extension()
             .and_then(|e| e.to_str())
@@ -564,50 +678,74 @@ impl Store {
                 io::Error::new(io::ErrorKind::InvalidInput, "video has no usable extension")
             })?;
         let duration_ms = duration.as_millis().min(u64::MAX as u128) as u64;
-        self.copy_managed(
+        self.stage_import(
             source,
             &extension,
             (width, height),
             (duration_ms > 0).then_some(duration_ms),
+            None,
         )
     }
 
-    /// Copy `source` byte for byte to a new managed `extension` file and
-    /// register it; nothing is left behind when either step fails.
-    fn copy_managed(
+    /// 复制与解码均在登记表锁外进行，提交前目录浏览和重建都看不到半成品。
+    fn stage_import(
         &self,
         source: &Path,
         extension: &str,
         (width, height): (u32, u32),
         duration_ms: Option<u64>,
-    ) -> io::Result<SavedPhoto> {
-        let (id, photo_root, path, created) = self.new_photo_path(extension)?;
+        pdf: Option<PdfInfo>,
+    ) -> io::Result<PendingImport> {
+        let pages = pdf.as_ref().map_or(1, |pdf| pdf.pages);
+        let (id, photo_root, path, created) = self.new_photo_path(extension, pages)?;
         let temp = temp_path(&path);
-        let result = (|| {
-            let mut input = BufReader::new(File::open(source)?);
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)?;
-            io::copy(&mut input, &mut output)?;
-            output.flush()?;
-            drop(output);
-            rename_new(&temp, &path)?;
-            let photo = SavedPhoto {
+        let mut input = BufReader::new(File::open(source)?);
+        let output = File::create_new(&temp)?;
+        let rollback = ImportRollback(Some(temp));
+        let mut output = output;
+        io::copy(&mut input, &mut output)?;
+        output.flush()?;
+        Ok(PendingImport {
+            photo_root,
+            rollback,
+            photo: SavedPhoto {
                 id,
-                path: path.clone(),
+                path,
                 width,
                 height,
                 created,
                 duration_ms,
-            };
-            self.register(&photo_root, &photo)?;
-            Ok(photo)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temp);
+                pdf,
+            },
+        })
+    }
+
+    /// 一批只复制和持久化一次登记表。中途失败则自动回收本批已改名和仍在暂存的副本。
+    pub(crate) fn commit_imports(
+        &self,
+        mut items: Vec<PendingImport>,
+    ) -> io::Result<Vec<SavedPhoto>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
         }
-        result
+        let _writer = self.writers.registry.lock().map_err(lock_error)?;
+        let mut registry = self.state.lock().map_err(lock_error)?.registry.clone();
+        registry.photos.reserve(items.len());
+        for item in &mut items {
+            let entry = ManagedPhoto::from_saved(&item.photo_root, &item.photo)?;
+            let temp = item.rollback.0.as_mut().expect("uncommitted import");
+            rename_new(temp, &item.photo.path)?;
+            temp.clone_from(&item.photo.path);
+            registry.photos.push(entry);
+        }
+        self.publish_registry(registry, false)?;
+        Ok(items
+            .into_iter()
+            .map(|mut item| {
+                item.rollback.0 = None;
+                item.photo
+            })
+            .collect())
     }
 
     /// Imports the sources one after another, in order. One that cannot be
@@ -619,6 +757,39 @@ impl Store {
         sources
             .iter()
             .map(|source| (source.as_path(), self.import_photo(source)))
+    }
+
+    /// 日期内读取登记时间和 PDF 原名。跨日期按来源浏览只取 PDF，避免遍历磁盘。
+    #[cfg(windows)]
+    pub(crate) fn album_metadata(
+        &self,
+        root: &Path,
+        day: Option<&Path>,
+    ) -> BTreeMap<PathBuf, (Timestamp, Option<String>)> {
+        let state = self.state.lock().expect("store lock poisoned");
+        state
+            .registry
+            .photos
+            .iter()
+            .filter_map(|photo| {
+                if photo.inferred
+                    || photo.photo_root != root
+                    || match day {
+                        Some(day) => photo.relative_path.parent() != Some(day),
+                        None => photo.pdf.is_none(),
+                    }
+                {
+                    return None;
+                }
+                Some((
+                    photo.relative_path.clone(),
+                    (
+                        photo.created.timestamp(),
+                        photo.pdf.as_ref().map(|pdf| pdf.name.clone()),
+                    ),
+                ))
+            })
+            .collect()
     }
 
     pub fn list_photos(&self) -> Vec<SavedPhoto> {
@@ -643,11 +814,69 @@ impl Store {
                         height: entry.height,
                         created: entry.created.clone(),
                         duration_ms: entry.duration_ms,
+                        pdf: entry.pdf,
                     })
             })
             .collect();
         photos.sort_by_key(|p| p.created.timestamp());
         photos
+    }
+
+    /// Shell 可能只完成了部分删除。目录仍可访问时，才把消失的文件计入结果。
+    #[cfg(any(windows, test))]
+    pub(crate) fn confirmed_removals(files: Vec<PathBuf>) -> HashSet<PathBuf> {
+        let mut folders = BTreeMap::new();
+        files
+            .into_iter()
+            .filter(|path| {
+                let Some(parent) = path.parent() else {
+                    return false;
+                };
+                matches!(path.try_exists(), Ok(false))
+                    && *folders
+                        .entry(parent.to_owned())
+                        .or_insert_with(|| parent.is_dir())
+            })
+            .collect()
+    }
+
+    /// 只查询内存中的登记。异步处理之前固定旧编号，避免同名新文件继承原来的保留期。
+    #[cfg(any(windows, test))]
+    pub(crate) fn removed_photo_ids(&self, removed: &HashSet<PathBuf>) -> HashSet<u64> {
+        let names: HashSet<_> = removed.iter().filter_map(|path| path.file_name()).collect();
+        self.state
+            .lock()
+            .expect("store lock poisoned")
+            .registry
+            .photos
+            .iter()
+            .filter(|entry| {
+                entry
+                    .relative_path
+                    .file_name()
+                    .is_some_and(|name| names.contains(name))
+                    && removed.contains(&entry.photo_root.join(&entry.relative_path))
+            })
+            .map(|entry| entry.id)
+            .collect()
+    }
+
+    /// 已确认删除的文件只清登记。即使同名文件再次出现，也绝不操作磁盘上的副本。
+    #[cfg(any(windows, test))]
+    pub(crate) fn forget_removed_photos(&self, removed: &HashSet<u64>) -> io::Result<usize> {
+        if removed.is_empty() {
+            return Ok(0);
+        }
+        let _writer = self.writers.registry.lock().map_err(lock_error)?;
+        let mut registry = self.state.lock().map_err(lock_error)?.registry.clone();
+        let before = registry.photos.len();
+        registry.photos.retain(|entry| !removed.contains(&entry.id));
+        let forgotten = before - registry.photos.len();
+        if forgotten != 0 {
+            registry.detached.retain(|id| !removed.contains(id));
+            self.publish_registry(registry, true)?;
+        }
+        Ok(forgotten)
     }
 
     /// 删除登记中的指定照片，拒绝删除指向照片目录之外的文件。
@@ -836,13 +1065,24 @@ impl Store {
     fn new_photo_path(
         &self,
         extension: &str,
+        pages: u32,
     ) -> io::Result<(u64, PathBuf, PathBuf, ZonedDateTime)> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_ID: AtomicU64 = AtomicU64::new(0);
         let settings = self.settings();
         let created = ZonedDateTime::now();
         let dir = settings.photo_dir.join(created.date().to_string());
         fs::create_dir_all(&dir)?;
         for _ in 0..16 {
-            let id = unique_id();
+            // 同一批尚未改名的文件无法通过 exists 相互识别。低精度时钟下也要分配不同 ID。
+            let candidate = unique_id();
+            let next = |last: u64| candidate.max(last + 1);
+            // 一次保留连续的页面编号，批注、对比和缓存都以页为单位。
+            let id = next(
+                LAST_ID.update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                    next(last) + u64::from(pages.saturating_sub(1))
+                }),
+            );
             let path = dir.join(format!("{id}.{extension}"));
             if !path.exists() {
                 return Ok((id, settings.photo_dir, path, created));
@@ -855,31 +1095,12 @@ impl Store {
     }
 
     fn register(&self, photo_root: &Path, photo: &SavedPhoto) -> io::Result<()> {
-        let path = &photo.path;
-        let relative_path = path
-            .strip_prefix(photo_root)
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "photo escaped storage directory",
-                )
-            })?
-            .to_owned();
+        let entry = ManagedPhoto::from_saved(photo_root, photo)?;
         let _writer = self.writers.registry.lock().map_err(lock_error)?;
         let mut registry = self.state.lock().map_err(lock_error)?.registry.clone();
-        registry.photos.push(ManagedPhoto {
-            id: photo.id,
-            photo_root: photo_root.to_owned(),
-            relative_path,
-            created: photo.created.clone(),
-            width: photo.width,
-            height: photo.height,
-            duration_ms: photo.duration_ms,
-            inferred: false,
-            retention_start: None,
-        });
+        registry.photos.push(entry);
         if let Err(err) = self.publish_registry(registry, false) {
-            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(&photo.path);
             return Err(err);
         }
         Ok(())
@@ -1765,10 +1986,20 @@ fn scan_photos(photo_root: &Path) -> io::Result<Vec<ManagedPhoto>> {
                     .any(|x| e.eq_ignore_ascii_case(x))
             });
             let video = is_video_path(&path);
-            if !(ours || video) || !file.file_type()?.is_file() {
+            if !(ours || video || is_pdf_path(&path)) || !file.file_type()?.is_file() {
                 continue;
             }
-            let dimensions = if video {
+            #[cfg(windows)]
+            let document = if is_pdf_path(&path) {
+                crate::pdf::inspect(&path).ok()
+            } else {
+                None
+            };
+            #[cfg(not(windows))]
+            let document: Option<(u32, u32, u32)> = None;
+            let dimensions = if let Some((_, w, h)) = document {
+                Some((w, h))
+            } else if video {
                 // Not decoded here: the page size, which is what it shows.
                 Some(VIDEO_PAGE)
             } else {
@@ -1807,6 +2038,10 @@ fn scan_photos(photo_root: &Path) -> io::Result<Vec<ManagedPhoto>> {
                 height,
                 // The duration of a video is not recorded in the directory scan.
                 duration_ms: None,
+                pdf: document.map(|(pages, _, _)| PdfInfo {
+                    name: file.file_name().to_string_lossy().into_owned(),
+                    pages,
+                }),
                 inferred: true,
                 retention_start: None,
             });
@@ -1924,7 +2159,7 @@ fn photo_temp(name: &str) -> bool {
         return false;
     };
     id.parse::<u64>().is_ok_and(|n| n.to_string() == id)
-        && (["jpg", "png", "bmp", "img"].contains(&extension)
+        && (["jpg", "png", "bmp", "img", "pdf"].contains(&extension)
             || VIDEO_EXTENSIONS.contains(&extension))
 }
 
@@ -1955,7 +2190,7 @@ fn observe_cleanup_date(registry: &mut Registry, today: Date) -> bool {
     true
 }
 
-fn parse_day(day: &str) -> Option<Date> {
+pub(crate) fn parse_day(day: &str) -> Option<Date> {
     Date::strptime("%Y-%m-%d", day).ok()
 }
 
@@ -2645,9 +2880,60 @@ mod tests {
     }
 
     #[test]
+    fn shell_delete_forgets_only_missing_files_even_if_the_registry_must_be_retried() {
+        let (store, root) = temp_store();
+        let source = root.join("source.mp4");
+        fs::write(&source, b"source").unwrap();
+        let save = || store.import_video(&source, 1, 1, Duration::ZERO).unwrap();
+        let (gone, detached, kept) = (save(), save(), save());
+        store.finish_session().unwrap();
+        store
+            .state
+            .lock()
+            .unwrap()
+            .registry
+            .detached
+            .push(detached.id);
+        let selection = vec![gone.path.clone(), detached.path.clone(), kept.path.clone()];
+        let unavailable = root.join("offline");
+        let folder = store.settings().photo_dir;
+        fs::rename(&folder, &unavailable).unwrap();
+        assert!(Store::confirmed_removals(selection.clone()).is_empty());
+        fs::rename(unavailable, &folder).unwrap();
+
+        fs::remove_file(&gone.path).unwrap();
+        fs::remove_file(&detached.path).unwrap();
+        let removed = Store::confirmed_removals(selection);
+        let ids = store.removed_photo_ids(&removed);
+        assert_eq!(ids, HashSet::from([gone.id, detached.id]));
+        // 模拟 Shell 返回后、工作线程执行前，同一位置已经放入新文件。
+        fs::write(&gone.path, b"replacement").unwrap();
+        let registry = store.data_dir().join("managed-photos.json");
+        let backup = root.join("backup.json");
+        fs::rename(&registry, &backup).unwrap();
+        fs::create_dir(&registry).unwrap();
+        assert!(store.forget_removed_photos(&ids).is_err());
+        assert!(store.state.lock().unwrap().registry_needs_save);
+        assert_eq!(store.list_photos(), std::slice::from_ref(&kept));
+        assert_eq!(fs::read(&kept.path).unwrap(), b"source");
+        fs::remove_dir(&registry).unwrap();
+        fs::rename(backup, &registry).unwrap();
+        store.finish_session().unwrap();
+        let mut saved = read_json::<Registry>(&registry).unwrap().unwrap();
+        assert!(saved.detached.is_empty());
+        assert_eq!(saved.photos.len(), 1);
+        assert_eq!(saved.photos[0].id, kept.id);
+
+        let later = ZonedDateTime::now().date() + jiff::Span::new().days(400);
+        cleanup_expired(&mut saved, Some(180), later).unwrap();
+        assert_eq!(fs::read(&gone.path).unwrap(), b"replacement");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn pending_photo_keeps_its_original_directory_after_settings_change() {
         let (store, root) = temp_store();
-        let (id, photo_root, path, created) = store.new_photo_path("jpg").unwrap();
+        let (id, photo_root, path, created) = store.new_photo_path("jpg", 1).unwrap();
         let mut settings = store.settings();
         settings.photo_dir = root.join("changed-photos");
         store.save_settings(settings).unwrap();
@@ -2659,6 +2945,7 @@ mod tests {
             height: 1,
             created,
             duration_ms: None,
+            pdf: None,
         };
         store.register(&photo_root, &photo).unwrap();
         assert_eq!(store.list_photos()[0].path, path);
@@ -2882,6 +3169,7 @@ mod tests {
                         height: 1,
                         created: created.clone(),
                         duration_ms: None,
+                        pdf: None,
                     },
                 )
                 .unwrap();
@@ -3243,6 +3531,68 @@ mod tests {
     }
 
     #[test]
+    fn mixed_import_batch_publishes_prepared_files_once_in_selection_order() {
+        let (store, root) = temp_store();
+        let image = root.join("source.png");
+        RgbaImage::from_pixel(3, 2, image::Rgba([9, 8, 7, 255]))
+            .save(&image)
+            .unwrap();
+        let video = root.join("clip.MP4");
+        fs::write(&video, b"video").unwrap();
+        let first = store.prepare_import_photo(&image).unwrap();
+        assert!(store.prepare_import_photo(&video).is_err());
+        let second = store
+            .prepare_import_video(&video, 640, 360, Duration::from_millis(1234))
+            .unwrap();
+        let third = store.prepare_import_photo(&image).unwrap();
+        assert!(!first.photo.path.exists() && !second.photo.path.exists());
+        assert!(store.list_photos().is_empty());
+        let saved = store.commit_imports(vec![first, second, third]).unwrap();
+        assert_eq!(saved.len(), 3);
+        assert_eq!(saved[1].duration_ms, Some(1234));
+        assert_ne!(saved[0].id, saved[2].id);
+        for (copy, original) in saved.iter().zip([&image, &video, &image]) {
+            assert_eq!(fs::read(&copy.path).unwrap(), fs::read(original).unwrap());
+        }
+        let reopened = Store::at(store.data_dir(), store.settings()).unwrap();
+        assert_eq!(reopened.list_photos(), saved);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn abandoned_and_failed_batches_roll_back_only_their_own_copies() {
+        let (store, root) = temp_store();
+        let source = root.join("source.mp4");
+        fs::write(&source, b"source").unwrap();
+        let stage = || {
+            store
+                .prepare_import_video(&source, 1, 1, Duration::ZERO)
+                .unwrap()
+        };
+        let prior = store.import_video(&source, 1, 1, Duration::ZERO).unwrap();
+        let day = prior.path.parent().unwrap();
+        drop(stage());
+        assert_eq!(fs::read_dir(day).unwrap().count(), 1);
+
+        let (a, b) = (stage(), stage());
+        let conflict = b.photo.path.clone();
+        fs::write(&conflict, b"other").unwrap();
+        assert!(store.commit_imports(vec![a, b]).is_err());
+        assert_eq!(fs::read(&conflict).unwrap(), b"other");
+        assert_eq!(fs::read_dir(day).unwrap().count(), 2);
+
+        let registry = store.data_dir().join("managed-photos.json");
+        fs::rename(&registry, root.join("backup.json")).unwrap();
+        fs::create_dir(&registry).unwrap();
+        assert!(store.commit_imports(vec![stage(), stage()]).is_err());
+        assert_eq!(fs::read_dir(day).unwrap().count(), 2);
+        assert_eq!(fs::read(&prior.path).unwrap(), b"source");
+        assert_eq!(fs::read(source).unwrap(), b"source");
+        assert_eq!(store.list_photos(), [prior]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn video_import_is_a_dated_managed_copy_that_keeps_its_kind() {
         let (store, root) = temp_store();
         fs::create_dir_all(&root).unwrap();
@@ -3328,6 +3678,7 @@ mod tests {
             width: 640,
             height: 480,
             duration_ms: Some(5_000),
+            pdf: None,
             inferred: false,
             retention_start: None,
         });
@@ -3358,6 +3709,7 @@ mod tests {
             width: 1,
             height: 1,
             duration_ms: None,
+            pdf: None,
             inferred: false,
             retention_start: None,
         });
@@ -3388,6 +3740,7 @@ mod tests {
                 width: 1,
                 height: 1,
                 duration_ms: None,
+                pdf: None,
                 inferred: false,
                 retention_start: None,
             }],

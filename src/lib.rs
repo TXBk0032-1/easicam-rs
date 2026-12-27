@@ -77,6 +77,8 @@ pub mod mf;
 #[cfg(windows)]
 pub mod mjpeg;
 #[cfg(windows)]
+mod pdf;
+#[cfg(windows)]
 pub mod pipe;
 #[cfg(windows)]
 pub mod platform;

@@ -1,5 +1,5 @@
 //! 原版导入窗口的快捷位置和可点击路径。展台相册跟随用户设置的照片目录。
-use super::{Layout, Path, PathBuf, Rect};
+use super::{Layout, Location, PathBuf, Rect};
 use std::os::windows::ffi::OsStringExt;
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -80,7 +80,8 @@ pub(super) struct Crumb {
     pub rect: Rect,
 }
 
-pub(super) fn crumbs(places: &[Place], path: &Path, l: &Layout) -> Vec<Crumb> {
+pub(super) fn crumbs(places: &[Place], location: &Location, l: &Layout) -> Vec<Crumb> {
+    let path = &location.path;
     if path.as_os_str().is_empty() {
         return vec![Crumb {
             path: PathBuf::new(),
@@ -89,8 +90,14 @@ pub(super) fn crumbs(places: &[Place], path: &Path, l: &Layout) -> Vec<Crumb> {
         }];
     }
     let mut parts = vec![];
+    if let Some(start) = location.batch {
+        parts.push((
+            path.clone(),
+            super::loader::time_label(start, &jiff::tz::TimeZone::system()),
+        ));
+    }
     for parent in path.ancestors() {
-        if let Some(root) = places[1..].iter().find(|p| p.path == parent) {
+        if let Some(root) = places.iter().find(|p| p.path == parent) {
             parts.push((parent.to_owned(), root.name.clone()));
             break;
         }
