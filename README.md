@@ -154,7 +154,7 @@ cargo fmt --check
 
 1. 在 `Cargo.toml` 中更新版本号，运行 `cargo check` 同步 `Cargo.lock`，一并提交。发布构建使用 `--locked`。
 2. 本地出包：运行 `.\scripts\release.ps1`。它依次检查工作区是否干净、格式、clippy 和测试，编译静态链接 CRT 的 x64 发布版。脚本读取 Cargo 报告的 EXE 路径，支持自定义 `CARGO_TARGET_DIR`，生成 `dist\EasiCam-Setup-<版本>.exe` 和 `dist\EasiCam-Portable-<版本>-x64.zip` 并打印 SHA-256。
-3. 推送标签 `v<版本>` 后，`.github/workflows/release.yml` 会在 CI 上做同样的事，并把安装包和便携 ZIP 发布为 GitHub Release（预发布）。发布说明优先读取 `docs/releases/<版本>.md`。
+3. 推送标签 `v<版本>` 后，`.github/workflows/release.yml` 会在 CI 上做同样的事，并把安装包和便携 ZIP 发布到 GitHub Releases。带有 `-alpha`、`-beta` 等预发布后缀的版本标为预发布，其余版本标为正式版。发布说明优先读取 `docs/releases/<版本>.md`。
 
 #### Windows 7 兼容构建
 

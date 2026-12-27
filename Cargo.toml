@@ -1,6 +1,6 @@
 [package]
 name = "easicam"
-version = "0.1.0-alpha.3"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.0"
 description = "Rewrite of the Seewo video presenter: resident device state, pipe IPC, frame pool"

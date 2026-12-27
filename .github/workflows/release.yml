@@ -43,11 +43,18 @@ jobs:
             $title = "EasiCam alpha0.$($Matches[1])"
           }
           $notes = "docs/releases/$version.md"
-          $releaseArgs = @('--title', $title, '--prerelease', '--verify-tag')
+          $releaseArgs = @('--title', $title, '--verify-tag')
+          if ($version -match '^\d+\.\d+\.\d+-') {
+            $releaseArgs += '--prerelease'
+          }
           if (Test-Path -LiteralPath $notes -PathType Leaf) {
             $releaseArgs += @('--notes-file', $notes)
           } else {
             $releaseArgs += '--generate-notes'
           }
-          gh release create $env:GITHUB_REF_NAME "dist/EasiCam-Setup-$version.exe" "dist/EasiCam-Portable-$version-x64.zip" @releaseArgs
+          $assets = @("dist/EasiCam-Setup-$version.exe", "dist/EasiCam-Portable-$version-x64.zip")
+          Get-FileHash -Algorithm SHA256 -LiteralPath $assets | ForEach-Object {
+            "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)"
+          } | Set-Content -Encoding ascii -Path dist/SHA256SUMS.txt
+          gh release create $env:GITHUB_REF_NAME @assets "dist/SHA256SUMS.txt" @releaseArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
