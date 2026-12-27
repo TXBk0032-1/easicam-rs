@@ -89,6 +89,7 @@ impl Drop for TestOwner {
     }
 }
 
+#[track_caller]
 fn wait_for(hwnd: HWND, ready: impl Fn(&Window) -> bool) {
     let start = Instant::now();
     loop {
@@ -452,6 +453,14 @@ fn album_batches_and_hold_preview_keep_files_and_selection_intact() -> Result<()
     };
     assert_eq!(loader::time_label(time(0, 5), &zone), "上午 12:05");
     assert_eq!(loader::time_label(time(12, 0), &zone), "下午 12:00");
+    // 常规测试只需要比 240×160 缩略图大的照片。生成截图时保留完整课堂示例。
+    let sample = test.1.join("预览样本.png");
+    let screenshots = std::env::var_os("EASICAM_IMPORT_SHOTS").is_some();
+    if !screenshots {
+        image::RgbImage::from_pixel(480, 270, image::Rgb([80, 150, 220]))
+            .save(&sample)
+            .unwrap();
+    }
     for (i, (hour, minute, source)) in [
         (9, 15, "photos.png"),
         (9, 21, "adjust.png"),
@@ -466,7 +475,11 @@ fn album_batches_and_hold_preview_keep_files_and_selection_intact() -> Result<()
     .enumerate()
     {
         let path = day.join(format!("课堂练习{}.png", i + 1));
-        std::fs::copy(fixtures.join(source), &path).unwrap();
+        if screenshots {
+            std::fs::copy(fixtures.join(source), &path).unwrap();
+        } else {
+            std::fs::copy(&sample, &path).unwrap();
+        }
         let modified =
             std::time::UNIX_EPOCH + Duration::from_secs(time(hour, minute).as_second() as u64);
         std::fs::File::options()
