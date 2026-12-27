@@ -41,6 +41,10 @@ pub enum Feature {
     Protect,
 }
 impl Options {
+    fn needs_background(self) -> bool {
+        self.paper || self.shadow || self.contrast
+    }
+
     pub fn switch(&mut self, f: Feature) -> &mut bool {
         match f {
             Feature::Master => &mut self.enabled,
@@ -55,10 +59,17 @@ impl Options {
     }
 }
 
+mod grid;
+#[cfg(target_arch = "x86_64")]
+mod x86;
+
+use grid::{Cell, Grid, TILE};
+use rayon::prelude::*;
+use std::sync::OnceLock;
+
 #[derive(Default)]
 pub struct Processor {
-    exposure: Option<f32>,
-    previous: Vec<i32>,
+    grid: Grid,
     luma: Vec<u8>,
     tone: Vec<i8>,
     tone_settings: Option<(bool, bool, bool)>,
@@ -66,6 +77,27 @@ pub struct Processor {
 
 fn grey([b, g, r, _]: [u8; 4]) -> i32 {
     (i32::from(b) + 2 * i32::from(g) + i32::from(r)) >> 2
+}
+
+// 高清拍照与直播共用有界线程池，不让两路各自占满所有核心。
+fn workers() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let n = std::thread::available_parallelism()
+            .ok()?
+            .get()
+            .saturating_sub(1)
+            .min(6);
+        if n < 2 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .thread_name(|i| format!("enhance-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
 }
 
 impl Processor {
@@ -76,182 +108,290 @@ impl Processor {
             || !rem.is_empty()
             || !pixels.len().is_multiple_of(w)
             || pixels.len() / w < 8
+            || !(opt.balance
+                || opt.paper
+                || opt.shadow
+                || opt.contrast
+                || opt.sharpen
+                || opt.flicker)
         {
-            self.exposure = None;
+            self.grid.reset();
             return;
         }
-        let h = pixels.len() / w;
-        // 每格只读 64 个样本，用亮度的 80 分位估计纸色，抑制文字和反光的影响。
-        const N: usize = 64;
-        let cols = w.div_ceil(N);
-        let rows = h.div_ceil(N);
-        let mut paper = Vec::with_capacity(cols * rows);
-        let mut sum = [0u64; 3];
-        let mut count = 0;
-        for y in 0..rows {
-            for x in 0..cols {
-                let mut tile = [0; 64];
-                for (k, l) in tile.iter_mut().enumerate() {
-                    let at = |i: usize, j: usize, n: usize| {
-                        i * N + ((2 * j + 1) * (n - i * N).min(N) / 16)
-                    };
-                    let p = pixels[at(y, k / 8, h) * w + at(x, k % 8, w)];
-                    *l = grey(p);
-                    let [b, g, r, _] = p;
-                    if opt.balance
-                        && *l >= 142
-                        && b.max(g).max(r) < 253
-                        && b.max(g).max(r) - b.min(g).min(r) <= 46
-                    {
-                        for i in 0..3 {
-                            sum[i] += u64::from(p[i]);
-                        }
-                        count += 1;
-                    }
-                }
-                paper.push(*tile.select_nth_unstable(51).1);
-            }
-        }
-        let level = paper.iter().sum::<i32>() as f32 / paper.len() as f32;
-        // 只平滑同一场景的小幅全局亮度波动。翻页或大幅光变时立即重置。
-        let mut light = 256;
-        if opt.flicker {
-            let similar = self.previous.len() == paper.len()
-                && self
-                    .previous
-                    .iter()
-                    .zip(&paper)
-                    .filter(|(a, b)| a.abs_diff(**b) > 24)
-                    .count()
-                    * 8
-                    <= paper.len();
-            let avg = self
-                .exposure
-                .filter(|v| similar && (v - level).abs() < 20.)
-                .map_or(level, |v| v * 0.8 + level * 0.2);
-            self.exposure = Some(avg);
-            self.previous.clone_from(&paper);
-            if level > 64. {
-                light = (256. * avg / level).round().clamp(236., 276.) as i32;
-            }
+        if pixels.len() >= 512 * 1024
+            && let Some(pool) = workers()
+        {
+            pool.install(|| self.process(pixels, w, opt, true, Kernel::detect()));
         } else {
-            self.exposure = None;
+            self.process(pixels, w, opt, false, Kernel::detect());
         }
-        let mut gains = [light; 3];
-        if count >= paper.len() * 4 {
-            let mean = sum.iter().sum::<u64>() / 3;
-            gains = sum.map(|s| ((mean * light as u64 + s / 2) / s).clamp(216, 300) as i32);
-        }
+    }
+
+    fn process(
+        &mut self,
+        pixels: &mut [[u8; 4]],
+        w: usize,
+        opt: Options,
+        parallel: bool,
+        kernel: Kernel,
+    ) {
+        let (light, gains) = self.grid.measure(pixels, w, opt, parallel);
         if gains == [256; 3] && !(opt.paper || opt.shadow || opt.contrast || opt.sharpen) {
             return;
         }
-        // 三种局部增益只依赖纸色和原始亮度。配置变化时生成查表，省去逐像素除法。
-        let key = (opt.paper, opt.shadow, opt.contrast);
-        if self.tone_settings != Some(key) {
-            self.tone.resize(256 * 256, 0);
-            // 暗区逐渐引入补偿，避免纸色跨过 80 时整片跳亮。
-            for bg in 49i32..=255 {
-                let weight = (bg - 48).min(64);
-                let mut lift = 0;
-                if opt.paper {
-                    // 只在较亮的纸面提高补偿上限，深色物体仍沿用较低增益。
-                    let cap = 30 + (bg - 120).clamp(0, 42) * 4 / 5;
-                    lift += ((239 - bg) * 9 / 10).clamp(-8, cap);
-                }
-                if opt.shadow {
-                    lift += ((212 - bg) / 2).clamp(0, 36);
-                }
-                let mut previous = 0;
-                for l in 0..=255 {
-                    let mut d = lift.min(64) * l.min(bg) / bg;
-                    if opt.paper {
-                        // 轻压纸色附近的透字，随笔画加深退回原曲线。
-                        let delta = bg - l;
-                        let faint = (delta / 2).min((36 - delta) / 5).clamp(0, 5);
-                        d += faint * (bg - 120).clamp(0, 48) / 48;
-                    }
-                    if opt.contrast {
-                        d -= ((bg - l - 8) / 5).clamp(0, 22);
-                    }
-                    // 多项整数舍入叠加时，仍保持灰阶单调。
-                    let value = (l + ((d * weight + 32) >> 6)).max(previous);
-                    self.tone[(bg * 256 + l) as usize] = (value - l) as i8;
-                    previous = value;
-                }
-            }
-            self.tone_settings = Some(key);
+        if opt.needs_background() {
+            self.prepare_tone(opt);
         }
+        // 锐化需要相邻行的原始亮度。只在开启时保留这一份只读快照。
         if opt.sharpen {
-            self.luma.clear();
-            self.luma.extend(pixels.iter().map(|p| grey(*p) as u8));
-        }
-        // 在网格中心之间做双线性插值，避免分块边界出现在照片上。
-        for (y, row) in pixels.chunks_exact_mut(w).enumerate() {
-            let v = y.saturating_sub(N / 2);
-            let top = v / N;
-            let bottom = (top + 1).min(rows - 1);
-            let dy = (v % N) as i32;
-            let vertical =
-                |x: usize| paper[top * cols + x] * (64 - dy) + paper[bottom * cols + x] * dy;
-            let mut left = vertical(0);
-            let mut right = left;
-            for (x, pixel) in row.iter_mut().enumerate() {
-                if x % N == N / 2 {
-                    left = right;
-                    right = vertical((x / N + 1).min(cols - 1));
+            self.luma.resize(pixels.len(), 0);
+            let fill = |(dst, src): (&mut [u8], &[[u8; 4]])| {
+                for (v, p) in dst.iter_mut().zip(src) {
+                    *v = grey(*p) as u8;
                 }
-                let [b, g, r, a] = *pixel;
-                // 低饱和区域保留增强，彩色笔迹逐渐过渡到原色。
-                let chroma = if opt.protect {
-                    b.max(g).max(r) - b.min(g).min(r)
-                } else {
-                    0
-                };
-                if chroma >= 80 {
-                    continue;
-                }
-                let dx = ((x + N / 2) % N) as i32;
-                let bg = (left * (64 - dx) + right * dx + 2048) >> 12;
-                let l = grey(*pixel);
-                let mut d = i32::from(self.tone[(bg * 256 + l) as usize]);
-                if opt.sharpen && x > 0 && x + 1 < w && y > 0 && y + 1 < h {
-                    let i = y * w + x;
-                    let at = |i: usize| i32::from(self.luma[i]);
-                    let edge = 4 * l - at(i - 1) - at(i + 1) - at(i - w) - at(i + w);
-                    if edge.abs() > 16 {
-                        d += (edge / 8).clamp(-16, 16);
-                    }
-                }
-                let adjust = |c: u8, gain: i32| {
-                    let c = i32::from(c);
-                    let enhanced = (((c * gain + 128) >> 8) + d).clamp(0, 255);
-                    if chroma <= 32 {
-                        enhanced as u8
-                    } else {
-                        let weight = i32::from(80 - chroma);
-                        ((enhanced * weight + c * (48 - weight) + 24) / 48) as u8
-                    }
-                };
-                let mut out = [
-                    adjust(b, gains[0]),
-                    adjust(g, gains[1]),
-                    adjust(r, gains[2]),
-                    a,
-                ];
-                // 混合光源下，整帧白平衡仍可能让纸面一端偏青、另一端偏红。
-                // 仅对明亮且接近中性的纸面收窄色差。
-                if opt.balance && opt.paper && l > 136 {
-                    let [b, g, r, _] = out;
-                    let spread = i32::from(b.max(g).max(r) - b.min(g).min(r));
-                    let strength = (32 - spread).max(0) * (l - 136).min(64);
-                    let grey = grey(out);
-                    for c in &mut out[..3] {
-                        let v = i32::from(*c);
-                        *c = (v + (((grey - v) * strength + 1024) >> 11)) as u8;
-                    }
-                }
-                *pixel = out;
+            };
+            if parallel {
+                self.luma
+                    .par_chunks_mut(32768)
+                    .zip(pixels.par_chunks(32768))
+                    .for_each(fill);
+            } else {
+                fill((&mut self.luma, pixels));
             }
+        }
+        let pass = Pass {
+            grid: &self.grid,
+            tone: if opt.needs_background() {
+                &self.tone
+            } else {
+                &[]
+            },
+            luma: if opt.sharpen { &self.luma } else { &[] },
+            gains,
+            light,
+            protect: opt.protect,
+            neutral: opt.balance && opt.paper,
+            kernel,
+        };
+        if parallel {
+            // 每个任务独占连续行，列方向顺序读写，跨任务只共享只读数据。
+            pixels
+                .par_chunks_mut(w)
+                .with_min_len(16)
+                .enumerate()
+                .for_each(|(y, row)| pass.row(y, row));
+        } else {
+            for (y, row) in pixels.chunks_exact_mut(w).enumerate() {
+                pass.row(y, row);
+            }
+        }
+    }
+
+    fn prepare_tone(&mut self, opt: Options) {
+        let key = (opt.paper, opt.shadow, opt.contrast);
+        if self.tone_settings == Some(key) {
+            return;
+        }
+        // AVX2 从一个字节下标读取 4 字节，只用低字节；末端补齐最后一次读取。
+        self.tone.resize(256 * 256 + 3, 0);
+        for bg in 49i32..=255 {
+            let weight = (bg - 48).min(64);
+            // 开启阴影时放宽暗纸的补偿上限。直接叠加两个增益会使亮纸反而变暗。
+            let lift = if opt.paper {
+                let cap = if opt.shadow {
+                    64
+                } else {
+                    30 + (bg - 120).clamp(0, 42) * 4 / 5
+                };
+                ((239 - bg) * 9 / 10).clamp(-8, cap)
+            } else if opt.shadow {
+                ((212 - bg) / 2).clamp(0, 36)
+            } else {
+                0
+            };
+            let mut previous = 0;
+            for l in 0..=255 {
+                let mut d = lift * l.min(bg) / bg;
+                if opt.paper {
+                    let delta = bg - l;
+                    let faint = (delta / 2).min((36 - delta) / 5).clamp(0, 5);
+                    d += faint * (bg - 120).clamp(0, 48) / 48;
+                }
+                if opt.contrast {
+                    d -= ((bg - l - 8) / 5).clamp(0, 22);
+                }
+                let value = (l + ((d * weight + 32) >> 6)).max(previous);
+                self.tone[(bg * 256 + l) as usize] = (value - l) as i8;
+                previous = value;
+            }
+        }
+        self.tone_settings = Some(key);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Kernel {
+    Scalar,
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+}
+
+impl Kernel {
+    fn detect() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return Self::Avx2;
+        }
+        Self::Scalar
+    }
+}
+
+struct Pass<'a> {
+    grid: &'a Grid,
+    tone: &'a [i8],
+    luma: &'a [u8],
+    gains: [i32; 3],
+    light: i32,
+    protect: bool,
+    neutral: bool,
+    kernel: Kernel,
+}
+
+// 两个网格中心之间，以 10 位小数递增，避免逐像素定位与双线性乘法。
+#[derive(Clone, Copy, Default)]
+struct Ramp {
+    start: i32,
+    step: i32,
+}
+impl Ramp {
+    fn new(left: i32, right: i32) -> Self {
+        Self {
+            start: left * TILE as i32 + 512,
+            step: right - left,
+        }
+    }
+
+    fn at(self, i: usize) -> i32 {
+        (self.start + i as i32 * self.step) >> 10
+    }
+}
+
+impl Pass<'_> {
+    fn row(&self, y: usize, row: &mut [[u8; 4]]) {
+        let w = row.len();
+        // 只有全局增益或锐化时整行处理，跳过背景插值和查表。
+        if self.tone.is_empty() {
+            self.span::<false>(row, y * w, w, Ramp::default(), Ramp::default());
+            return;
+        }
+        let v = y.saturating_sub(TILE / 2);
+        let cols = self.grid.cols;
+        let top = v / TILE * cols;
+        let bottom = (top + cols).min(self.grid.cells.len() - cols);
+        let dy = (v % TILE) as i32;
+        let vertical = |x: usize| {
+            let a = self.grid.cells[top + x];
+            let b = self.grid.cells[bottom + x];
+            let mix = |a: i32, b: i32| a * TILE as i32 + (b - a) * dy;
+            Cell {
+                bg: mix(a.bg, b.bg),
+                confidence: mix(a.confidence, b.confidence),
+            }
+        };
+        let mut left = vertical(0);
+        let mut x = 0;
+        for col in 0..=cols {
+            let end = (TILE / 2 + col * TILE).min(w);
+            let right = vertical(col.min(cols - 1));
+            let bg = Ramp::new(left.bg, right.bg);
+            let confidence = Ramp::new(left.confidence, right.confidence);
+            self.span::<true>(&mut row[x..end], y * w + x, w, bg, confidence);
+            if end == w {
+                break;
+            }
+            left = right;
+            x = end;
+        }
+    }
+
+    #[inline]
+    fn span<const LOCAL: bool>(
+        &self,
+        span: &mut [[u8; 4]],
+        start: usize,
+        w: usize,
+        bg: Ramp,
+        confidence: Ramp,
+    ) {
+        let used = match self.kernel {
+            Kernel::Scalar => 0,
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2 => {
+                // 安全性：Kernel::detect 检查过 AVX2，span 为本行内的完整像素。
+                unsafe { self.avx2::<LOCAL>(span, start, w, bg, confidence) }
+            }
+        };
+        for (i, p) in span.iter_mut().enumerate().skip(used) {
+            self.pixel::<LOCAL>(p, start + i, w, bg.at(i), confidence.at(i));
+        }
+    }
+
+    fn pixel<const LOCAL: bool>(
+        &self,
+        pixel: &mut [u8; 4],
+        i: usize,
+        w: usize,
+        bg: i32,
+        confidence: i32,
+    ) {
+        let [b, g, r, a] = *pixel;
+        let chroma = if self.protect {
+            i32::from(b.max(g).max(r) - b.min(g).min(r))
+        } else {
+            0
+        };
+        if chroma >= 80 {
+            return;
+        }
+        let l = grey(*pixel);
+        let mut d = if LOCAL {
+            let norm = ((l * self.light + 128) >> 8).min(255);
+            (i32::from(self.tone[(bg * 256 + norm) as usize]) * confidence + 128) >> 8
+        } else {
+            0
+        };
+        if !self.luma.is_empty()
+            && i >= w
+            && i + w < self.luma.len()
+            && !i.is_multiple_of(w)
+            && i % w != w - 1
+        {
+            let at = |k: usize| i32::from(self.luma[k]);
+            let edge = 4 * l - at(i - 1) - at(i + 1) - at(i - w) - at(i + w);
+            if edge.abs() > 16 {
+                d += (edge / 8).clamp(-16, 16);
+            }
+        }
+        let mut out = [b, g, r].map(i32::from);
+        for (c, gain) in out.iter_mut().zip(self.gains) {
+            *c = (((*c * gain + 128) >> 8) + d).clamp(0, 255);
+        }
+        if self.neutral && l > 136 {
+            let [b, g, r] = out;
+            let spread = b.max(g).max(r) - b.min(g).min(r);
+            let strength = (32 - spread).max(0) * (l - 136).min(64);
+            let avg = (b + 2 * g + r) >> 2;
+            for c in &mut out {
+                *c += ((avg - *c) * strength + 1024) >> 11;
+            }
+        }
+        if chroma <= 32 {
+            *pixel = [out[0] as u8, out[1] as u8, out[2] as u8, a];
+            return;
+        }
+        let weight = 80 - chroma;
+        for (dst, enhanced) in pixel[..3].iter_mut().zip(out) {
+            *dst = ((enhanced * weight + i32::from(*dst) * (48 - weight) + 24) / 48) as u8;
         }
     }
 }
@@ -325,6 +465,38 @@ mod tests {
         );
     }
     #[test]
+    fn white_balance_fades_in_when_a_whole_surface_crosses_the_threshold() {
+        let mut processor = Processor::default();
+        let options = Options {
+            enabled: true,
+            paper: false,
+            protect: false,
+            ..Default::default()
+        };
+        for scan in [true, false] {
+            let mut last = None::<[u8; 4]>;
+            for i in 0..=18 {
+                let color = if scan {
+                    [111 + i, 126 + i, 141 + i, 81]
+                } else {
+                    [150, 180, 210 - i, 81]
+                };
+                let mut pixels = color.repeat(32 * 32);
+                processor.apply(&mut pixels, 32, options);
+                let p = pixels.as_chunks::<4>().0[0];
+                if let Some(prev) = last {
+                    assert!(
+                        p.iter().zip(prev).all(|(a, b)| a.abs_diff(b) <= 4),
+                        "{prev:?} -> {p:?}"
+                    );
+                }
+                last = Some(p);
+            }
+        }
+        assert!(processor.tone.is_empty() && processor.grid.cells.is_empty());
+    }
+
+    #[test]
     fn background_text_and_edge_controls_are_independent() {
         for f in [
             Feature::Shadow,
@@ -368,5 +540,133 @@ mod tests {
         assert_eq!(run(190), 190);
         assert!((190..200).contains(&run(200)));
         assert_eq!(run(110), 110);
+    }
+
+    #[test]
+    fn combined_tone_is_monotone_and_exposure_is_applied_once() {
+        let mut proc = Processor::default();
+        for shadow in [false, true] {
+            let mut o = Options {
+                enabled: true,
+                shadow,
+                ..Default::default()
+            };
+            let mut run = |v: u8, w, options| {
+                let mut data = [v, v, v, 255].repeat(w * 9);
+                proc.apply(&mut data, w, options);
+                data[0]
+            };
+            let mut last = 0;
+            for v in 0..=255 {
+                let out = run(v, 16, o);
+                assert!(out >= last, "输入 {v}，上一档 {last}，本档 {out}");
+                last = out;
+            }
+            o.flicker = true;
+            let levels = [190, 200, 190, 200, 190, 200].map(|v| run(v, 16, o));
+            assert!(
+                levels.windows(2).all(|v| v[0].abs_diff(v[1]) <= 1),
+                "{levels:?}"
+            );
+            // 即使网格数量相同，分辨率改变也不能继承前一帧的曝光值。
+            assert_eq!(
+                run(205, 17, o),
+                run(
+                    205,
+                    17,
+                    Options {
+                        flicker: false,
+                        ..o
+                    }
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn paper_weights_preserve_objects_and_smooth_small_variations() {
+        let (w, h) = (32 * 9, 64);
+        let mut p = [170, 170, 170, 255].repeat(w * h);
+        for row in p.chunks_exact_mut(w * 4) {
+            row[64 * 4..96 * 4].fill(178);
+            for px in row[128 * 4..192 * 4].as_chunks_mut::<4>().0 {
+                px.copy_from_slice(&[90, 90, 90, 255]);
+            }
+            for px in row[192 * 4..].as_chunks_mut::<4>().0 {
+                px.copy_from_slice(&[73, 102, 130, 255]);
+            }
+        }
+        let mut proc = Processor::default();
+        proc.apply(
+            &mut p,
+            w,
+            Options {
+                enabled: true,
+                balance: false,
+                ..Default::default()
+            },
+        );
+        let grid = &proc.grid.cells;
+        assert!((170..178).contains(&grid[2].bg));
+        assert_eq!(grid[4].bg, 90);
+        assert_eq!(grid[1].confidence, 256);
+        assert!(grid[7].confidence < 32);
+        assert!(p[4 * 48] > 220);
+        assert!(p[4 * 240].abs_diff(73) <= 2);
+    }
+
+    #[test]
+    fn scalar_and_accelerated_rows_match_including_edges_and_alpha() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let (mut scalar, mut fast) = (Processor::default(), Processor::default());
+        let mut seed = 21u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        for (w, h) in [(8, 8), (17, 23), (32, 65), (99, 36), (259, 129)] {
+            let mut src: Vec<_> = (0..w * h)
+                .map(|_| {
+                    let l = next();
+                    [
+                        l,
+                        l.saturating_add(next() % 45),
+                        l.saturating_sub(next() % 60),
+                        next(),
+                    ]
+                })
+                .collect();
+            src[..8].fill([255; 4]);
+            for flags in [0, 1, 2, 3, 4, 7, 8, 9, 15, 31, 40, 47, 63, 64, 100, 127] {
+                let o = Options {
+                    enabled: true,
+                    paper: flags & 1 != 0,
+                    contrast: flags & 2 != 0,
+                    balance: flags & 4 != 0,
+                    sharpen: flags & 8 != 0,
+                    shadow: flags & 16 != 0,
+                    protect: flags & 32 != 0,
+                    flicker: flags & 64 != 0,
+                };
+                for delta in [0, 6] {
+                    let mut a = src.clone();
+                    for p in &mut a {
+                        for c in &mut p[..3] {
+                            *c = c.saturating_add(delta);
+                        }
+                    }
+                    let mut b = a.clone();
+                    scalar.process(&mut a, w, o, false, Kernel::Scalar);
+                    pool.install(|| fast.process(&mut b, w, o, true, Kernel::detect()));
+                    for (i, (pa, pb)) in a.iter().zip(&b).enumerate() {
+                        assert_eq!(pa, pb, "w={w} i={i} flags={flags}");
+                        assert_eq!(pa[3], src[i][3]);
+                    }
+                }
+            }
+        }
     }
 }

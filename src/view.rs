@@ -68,8 +68,12 @@ use windows_numerics::Matrix3x2;
 #[path = "view_scan.rs"]
 mod scan;
 use scan::{SCAN_TIMER, WM_APP_SCAN};
+#[path = "view_import.rs"]
+mod import_window;
 #[path = "view_settings.rs"]
 mod settings_window;
+#[path = "window_style.rs"]
+mod window_style;
 
 pub const WM_APP_SHOW: u32 = WM_APP + 1;
 pub const WM_APP_HIDE: u32 = WM_APP + 2;
@@ -1217,7 +1221,7 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
     unsafe {
         let mut msg = MSG::default();
         'messages: while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            if !settings_window::translate(&msg) {
+            if !import_window::translate(&msg) && !settings_window::translate(&msg) {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -1482,7 +1486,7 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 }
                 cover_monitor(hwnd);
                 let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(hwnd);
+                let _ = SetForegroundWindow(import_window::handle().unwrap_or(hwnd));
                 with_ui(|ui| {
                     let from_whiteboard = lp.0 != 0;
                     let changed = ui.model.from_whiteboard != from_whiteboard;
@@ -1519,6 +1523,16 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                     ui.focus_pending = false;
                     ui.sync_settings_window();
                 });
+                LRESULT(0)
+            }
+            import_window::MESSAGE => {
+                if let Some(paths) = import_window::take_selection() {
+                    with_ui(|ui| {
+                        if ui.visible && !ui.worker.submit(Job::Import(ui.generation, paths)) {
+                            ui.toast(hwnd, "暂时无法导入，请稍后重试");
+                        }
+                    });
+                }
                 LRESULT(0)
             }
             settings_window::MESSAGE => {
@@ -2028,6 +2042,7 @@ impl Ui {
         }
     }
     fn hidden(&mut self, hwnd: HWND) {
+        import_window::close();
         settings_window::close();
         self.focus_pending = false;
         self.exit_scan(hwnd);
@@ -2076,6 +2091,22 @@ impl Ui {
             let _ = KillTimer(Some(hwnd), PANEL_TIMER);
         }
     }
+    fn forget_photos(&mut self, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.photos.retain(|p| !ids.contains(&p.id));
+        self.sync_photo_rows();
+        for &id in ids {
+            self.images.remove(&id);
+            self.thumbnails.remove(&id);
+            self.failed_images.remove(&id);
+            self.session.forget_photo(id);
+        }
+        self.sync_model();
+        self.snapshot.changed();
+    }
+
     fn sync_photo_rows(&mut self) {
         self.model.photo_rows = self
             .photos
@@ -2780,16 +2811,7 @@ impl Ui {
                 }
                 WorkResult::Deleted(generation, id, result) if generation == self.generation => {
                     match result {
-                        Ok(_) => {
-                            self.photos.retain(|p| p.id != id);
-                            self.sync_photo_rows();
-                            self.images.remove(&id);
-                            self.thumbnails.remove(&id);
-                            self.failed_images.remove(&id);
-                            self.session.forget_photo(id);
-                            self.sync_model();
-                            self.snapshot.changed();
-                        }
+                        Ok(_) => self.forget_photos(&[id]),
                         Err(e) => self.toast(hwnd, format!("删除失败：{e}")),
                     }
                 }
@@ -3352,9 +3374,9 @@ impl Ui {
                 self.session.exit_fullscreen();
             }
             Import => {
-                let paths = self.native_dialog(|| crate::dialogs::open_imports(hwnd));
-                if !paths.is_empty() && !self.worker.submit(Job::Import(self.generation, paths)) {
-                    self.toast(hwnd, "暂时无法导入，请稍后重试");
+                if let Err(e) = import_window::show(hwnd, self.effective_settings().photo_dir) {
+                    crate::diagnostic!("打开导入窗口失败：{e}");
+                    self.toast(hwnd, "无法打开导入窗口，请稍后重试");
                 }
             }
             DeletePhoto(id) => {

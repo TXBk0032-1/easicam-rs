@@ -22,7 +22,7 @@ use windows::core::{PCWSTR, Result, w};
 
 #[path = "settings_style.rs"]
 mod style;
-use style::{HEADER, RAIL, Scroll, client_rect, repaint};
+use super::window_style::{self, HEADER, RAIL, Scroll, client_rect, repaint};
 
 pub(super) const MESSAGE: u32 = WM_APP + 12;
 const CLASS: PCWSTR = w!("EasiCamSettings");
@@ -1599,14 +1599,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     unsafe {
         match msg {
             WM_NCCALCSIZE => LRESULT(0),
-            WM_NCHITTEST => style::hit_test(hwnd, lp),
+            WM_NCHITTEST => window_style::hit_test(
+                hwnd,
+                lp,
+                HEADER,
+                60,
+                crate::win_compat::window_dpi(hwnd) as i32,
+            ),
             WM_PRINTCLIENT if wp.0 != 0 => {
                 with_window(|w| style::frame(w, HDC(wp.0 as *mut _)));
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
-                style::paint(hwnd, |dc| with_window(|w| style::frame(w, dc)));
+                window_style::paint(hwnd, |dc| with_window(|w| style::frame(w, dc)));
                 LRESULT(0)
             }
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
@@ -1651,7 +1657,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
-                let (x, y) = style::point(lp);
+                let (x, y) = window_style::point(lp);
                 let mut drag = false;
                 with_window(|w| {
                     let area = w.scroll_area();
@@ -1676,7 +1682,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_MOUSEMOVE => {
                 with_window(|w| {
                     if let Some(grab) = w.thumb_drag {
-                        let top = style::point(lp).1 - w.px(HEADER) - grab;
+                        let top = window_style::point(lp).1 - w.px(HEADER) - grab;
                         w.scroll_to(w.scroll_area().offset_at(top));
                     }
                 });
@@ -1877,7 +1883,7 @@ mod tests {
             if let Some(dir) = std::env::var_os("EASICAM_SETTINGS_SHOTS") {
                 println!("生成设置预览 {name}");
                 std::fs::create_dir_all(&dir).unwrap();
-                snapshot(
+                window_style::snapshot(
                     hwnd,
                     &std::path::PathBuf::from(dir).join(format!("{name}.png")),
                 );
@@ -1892,67 +1898,6 @@ mod tests {
             ));
         }
         Ok(())
-    }
-
-    // 仅把测试构造的隐藏窗口绘制到内存位图，不读取桌面或外部图像。
-    fn snapshot(hwnd: HWND, path: &std::path::Path) {
-        let r = client_rect(hwnd);
-        let (w, h) = (r.right, r.bottom);
-        assert!((1..=4096).contains(&w) && (1..=4096).contains(&h));
-        let mut pixels = vec![0u8; (w * h * 4) as usize];
-        unsafe {
-            let screen = GetDC(Some(hwnd));
-            let dc = CreateCompatibleDC(Some(screen));
-            let bitmap = CreateCompatibleBitmap(screen, w, h);
-            ReleaseDC(Some(hwnd), screen);
-            assert!(!bitmap.is_invalid() && !dc.is_invalid());
-            let old = SelectObject(dc, bitmap.into());
-            solid(dc, &r, COLORREF(0x00ffffff));
-            SendMessageW(
-                hwnd,
-                WM_PRINT,
-                Some(WPARAM(dc.0 as usize)),
-                Some(LPARAM((PRF_CLIENT | PRF_CHILDREN) as isize)),
-            );
-            SelectObject(dc, old);
-            let mut info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            // 32 位整行无需填充，缓冲区恰好容纳 h 行，位图已从 DC 取出。
-            let lines = GetDIBits(
-                dc,
-                bitmap,
-                0,
-                h as u32,
-                Some(pixels.as_mut_ptr().cast()),
-                &mut info,
-                DIB_RGB_COLORS,
-            );
-            let _ = DeleteObject(bitmap.into());
-            let _ = DeleteDC(dc);
-            assert_eq!(lines, h);
-        }
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-            pixel[3] = 255;
-        }
-        image::save_buffer(
-            path,
-            &pixels,
-            w as u32,
-            h as u32,
-            image::ExtendedColorType::Rgba8,
-        )
-        .unwrap();
     }
 
     // 使用隐藏的原生窗口，验证 Win32 控件的实际读写。

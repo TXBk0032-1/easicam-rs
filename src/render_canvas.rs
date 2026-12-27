@@ -3,11 +3,11 @@ use crate::canvas::{Align, Canvas, Color, Rect};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use windows::Win32::Foundation::{COLORREF, POINT, RECT};
+use windows::Win32::Foundation::{COLORREF, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::{Common::*, *};
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 use windows_numerics::Vector2;
 
 pub fn rect(r: Rect) -> D2D_RECT_F {
@@ -437,6 +437,28 @@ impl Canvas for GdiCanvas {
             Align::Center => DT_CENTER,
             Align::Right => DT_RIGHT,
         };
+        self.draw_label(s, r, size, c, alignment, false);
+    }
+}
+
+impl GdiCanvas {
+    /// 以实际选入的字体测量文件名。第一行完整换行，第二行才允许省略。
+    pub(crate) fn two_line_label(&self, s: &str, line: Rect, size: f32, c: Color) {
+        if !s.is_empty() && line.w > 0. && line.h > 0. {
+            self.draw_label(s, line, size, c, DT_CENTER | DT_NOPREFIX, true);
+        }
+    }
+
+    fn draw_label(
+        &self,
+        s: &str,
+        r: Rect,
+        size: f32,
+        c: Color,
+        alignment: DRAW_TEXT_FORMAT,
+        wrap: bool,
+    ) {
+        let mut text = s.encode_utf16().collect::<Vec<_>>();
         unsafe {
             let font = CreateFontW(
                 -(size.round() as i32),
@@ -463,12 +485,38 @@ impl Canvas for GdiCanvas {
                 right: r.right() as i32,
                 bottom: r.bottom() as i32,
             };
-            DrawTextW(
-                self.0,
-                &mut s.encode_utf16().collect::<Vec<_>>(),
-                &mut rc,
-                alignment | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
+            let flags = alignment | DT_VCENTER | DT_SINGLELINE;
+            let mut rest = text.as_mut_slice();
+            if wrap {
+                let mut fit = 0;
+                if GetTextExtentExPointW(
+                    self.0,
+                    PCWSTR(rest.as_ptr()),
+                    rest.len() as i32,
+                    rc.right - rc.left,
+                    Some(&mut fit),
+                    None,
+                    &mut SIZE::default(),
+                )
+                .as_bool()
+                    && fit > 0
+                    && (fit as usize) < rest.len()
+                {
+                    let mut cut = fit as usize;
+                    // UTF-16 的代理对不能被拆到两行。
+                    if (0xdc00..=0xdfff).contains(&rest[cut]) {
+                        cut -= 1;
+                    }
+                    if cut > 0 {
+                        let (first, second) = rest.split_at_mut(cut);
+                        DrawTextW(self.0, first, &mut rc, flags);
+                        rest = second;
+                        rc.top = rc.bottom;
+                        rc.bottom = (r.bottom() + r.h) as i32;
+                    }
+                }
+            }
+            DrawTextW(self.0, rest, &mut rc, flags | DT_END_ELLIPSIS);
             SetTextColor(self.0, color);
             SetBkMode(self.0, BACKGROUND_MODE(bg as u32));
             SelectObject(self.0, old);
