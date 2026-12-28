@@ -11,6 +11,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 #[path = "buffer.rs"]
 mod buffer;
 pub(super) use buffer::Buffer;
+#[path = "layers.rs"]
+mod layers;
+pub(super) use layers::Layers;
 
 const LINE: Color = Color(0xFFEEEEEE);
 const WHITE: Color = Color(0xFFFFFFFF);
@@ -36,13 +39,17 @@ pub(super) fn buffered(w: &mut Window, target: HDC) {
         && height <= 1000
         && !matches!(w.drag, Some(Drag::Pan { .. } | Drag::Thumb(_)));
     let mut buffer = std::mem::take(&mut w.buffer);
-    if buffer.render(target, width, height, smooth, |dc| draw(w, dc)) {
+    let mut layers = std::mem::take(&mut w.layers);
+    if buffer.render(target, width, height, smooth, |dc| {
+        draw(w, dc, target, &mut layers, if smooth { 2 } else { 1 })
+    }) {
         w.buffer = buffer;
     } else {
         // 资源不足或目标设备不兼容时直接绘制，下一帧重新建缓冲。
         drop(buffer);
-        draw(w, target);
+        draw(w, target, target, &mut layers, 1);
     }
+    w.layers = layers;
 }
 
 fn folder(c: &mut GdiCanvas, r: Rect, color: Color) {
@@ -74,7 +81,7 @@ fn folder(c: &mut GdiCanvas, r: Rect, color: Color) {
     );
 }
 
-fn location(c: &mut GdiCanvas, r: Rect, i: usize, active: bool, usb: bool, s: f32) {
+fn location(c: &mut dyn Canvas, r: Rect, i: usize, active: bool, usb: bool, s: f32) {
     let x = 36. * s;
     let y = r.y + r.h * 0.5;
     let color = if !active {
@@ -119,22 +126,21 @@ fn location(c: &mut GdiCanvas, r: Rect, i: usize, active: bool, usb: bool, s: f3
     }
 }
 
-fn rail(w: &Window, c: &mut GdiCanvas, s: f32) {
-    let l = &w.layout;
-    let x = RAIL as f32 * s;
-    let top = HEADER as f32 * s;
-    let bottom = l.height as f32;
-    let active = if w.album() {
+fn active_place(w: &Window) -> Option<usize> {
+    if w.album() {
         Some(0)
     } else {
         w.places
             .iter()
             .position(|p| w.browser.location.path.starts_with(&p.path))
-    };
-    let state = unsafe { SaveDC(c.0) };
-    unsafe {
-        IntersectClipRect(c.0, 0, top as i32, x as i32, l.height);
     }
+}
+fn rail(w: &Window, c: &mut dyn Canvas, s: f32) {
+    let l = &w.layout;
+    let x = RAIL as f32 * s;
+    let top = HEADER as f32 * s;
+    let bottom = l.height as f32;
+    let active = active_place(w);
     c.fill_round_rect(Rect::new(0., top, x, bottom - top), 0., Color(0xFFF7F8FA));
     let divider = w.places.iter().skip(2).take_while(|v| v.removable).count() + 2;
     for (i, p) in w.places.iter().enumerate() {
@@ -160,9 +166,7 @@ fn rail(w: &Window, c: &mut GdiCanvas, s: f32) {
             Align::Left,
         );
     }
-    unsafe {
-        let _ = RestoreDC(c.0, state);
-    }
+
     c.polyline(&[(x, top), (x, bottom)], LINE, 1.);
 }
 
@@ -240,7 +244,7 @@ pub(super) fn active_option(w: &Window, menu: Menu) -> usize {
     }
 }
 
-fn footer(w: &Window, c: &mut GdiCanvas, s: f32) {
+fn footer(w: &Window, c: &mut dyn Canvas, s: f32) {
     let l = &w.layout;
     let count = w.browser.selection_count();
     let visible_count = w.browser.selected.len();
@@ -351,22 +355,28 @@ fn footer(w: &Window, c: &mut GdiCanvas, s: f32) {
                 c.fill_round_rect(r, 3. * s, fill);
                 c.text(&format!("导入 ({count})"), r, 16. * s, WHITE);
             }
-            Hit::Track => {
-                let area = w.area();
-                if area.limit() > 0 {
-                    let (y, h) = area.thumb();
-                    c.fill_round_rect(
-                        Rect::new(r.x + 2. * s, r.y + y as f32, 7. * s, h as f32),
-                        3. * s,
-                        if hot || matches!(w.drag, Some(Drag::Thumb(_))) {
-                            DIM
-                        } else {
-                            Color(0xFFCCCCCC)
-                        },
-                    );
-                }
-            }
             _ => {}
+        }
+    }
+}
+
+fn decorations(w: &Window, c: &mut GdiCanvas, s: f32) {
+    let l = &w.layout;
+    if let Some(&(_, r)) = l.controls.iter().find(|(hit, _)| *hit == Hit::Track) {
+        let hot = w.hover == Hit::Track;
+
+        let area = w.area();
+        if area.limit() > 0 {
+            let (y, h) = area.thumb();
+            c.fill_round_rect(
+                Rect::new(r.x + 2. * s, r.y + y as f32, 7. * s, h as f32),
+                3. * s,
+                if hot || matches!(w.drag, Some(Drag::Thumb(_))) {
+                    DIM
+                } else {
+                    Color(0xFFCCCCCC)
+                },
+            );
         }
     }
     if let Some(menu) = w.menu {
@@ -390,23 +400,8 @@ fn footer(w: &Window, c: &mut GdiCanvas, s: f32) {
     }
 }
 
-fn draw(w: &Window, dc: HDC) {
-    let l = &w.layout;
-    let mut c = GdiCanvas(dc);
-    let s = l.dpi as f32 / 96.;
-    let width = l.width as f32;
-    unsafe {
-        FillRect(
-            dc,
-            &RECT {
-                left: 0,
-                top: 0,
-                right: l.width,
-                bottom: l.height,
-            },
-            HBRUSH(GetStockObject(WHITE_BRUSH).0),
-        );
-    }
+fn header(w: &Window, c: &mut dyn Canvas, s: f32) {
+    let width = w.layout.width as f32;
     c.fill_round_rect(
         Rect::new(0., 0., width + 1., HEADER as f32 * s + 1.),
         0.,
@@ -436,8 +431,39 @@ fn draw(w: &Window, dc: HDC) {
             2.5 * s,
         );
     }
-    rail(w, &mut c, s);
-    navigation(w, &mut c, s);
+}
+fn draw(w: &Window, dc: HDC, target: HDC, layers: &mut Layers, scale: i32) {
+    let l = &w.layout;
+    let mut c = GdiCanvas(dc);
+    let s = l.dpi as f32 / 96.;
+    unsafe {
+        FillRect(
+            dc,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: l.width,
+                bottom: l.height,
+            },
+            HBRUSH(GetStockObject(WHITE_BRUSH).0),
+        );
+    }
+    layers.paint(w, dc, scale);
+    if unsafe {
+        RectVisible(
+            dc,
+            &RECT {
+                left: l.px(RAIL + 1),
+                top: l.px(HEADER),
+                right: l.width,
+                bottom: l.view.y as i32,
+            },
+        )
+    }
+    .as_bool()
+    {
+        navigation(w, &mut c, s);
+    }
     let b = &w.browser;
     if b.visible.is_empty() {
         let message = if w.loading {
@@ -489,7 +515,22 @@ fn draw(w: &Window, dc: HDC) {
                 }
             }
             for pos in l.visible(b.visible.len(), w.offset) {
-                tile(w, &mut c, pos, s);
+                let r = l.item(pos, w.offset).inflate(3. * s);
+                // 多处局部更新可能同时到达。使用原目标 DC 的真实区域，跳过
+                // 上一项、当前项和底栏之间未失效的缩略图。
+                if RectVisible(
+                    target,
+                    &RECT {
+                        left: r.x.floor() as i32,
+                        top: r.y.floor() as i32,
+                        right: r.right().ceil() as i32,
+                        bottom: r.bottom().ceil() as i32,
+                    },
+                )
+                .as_bool()
+                {
+                    tile(w, &mut c, pos, s);
+                }
             }
             let _ = RestoreDC(dc, state);
         }
@@ -497,7 +538,7 @@ fn draw(w: &Window, dc: HDC) {
     if let Some(preview) = &w.preview {
         enlarged(w, preview, &mut c, s);
     } else {
-        footer(w, &mut c, s);
+        decorations(w, &mut c, s);
         if w.confirming {
             confirm(w, &mut c, s);
         }

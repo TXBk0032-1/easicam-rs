@@ -59,6 +59,10 @@ impl Options {
     }
 }
 
+#[cfg(any(windows, test))]
+mod adaptive;
+#[cfg(windows)]
+pub(crate) use adaptive::Live;
 mod grid;
 #[cfg(target_arch = "x86_64")]
 mod x86;
@@ -79,65 +83,22 @@ fn grey([b, g, r, _]: [u8; 4]) -> i32 {
     (i32::from(b) + 2 * i32::from(g) + i32::from(r)) >> 2
 }
 
-fn worker_limit(available: usize, restricted: Option<usize>) -> usize {
-    // 显式限制到少数处理器时以可用掩码为准，不在双核环境再退到单线程。
-    if let Some(limit) = restricted {
-        return available.min(limit).min(6);
-    }
-    available.saturating_sub(1).min(6)
-}
-
-fn restricted_affinity() -> Option<usize> {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
-        // Windows 上 available_parallelism 可能仍为整机核数。跨处理器组时掩码可能为零。
-        let (mut process, mut system) = (0, 0);
-        if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } != 0
-            && process != 0
-            && process != system
-        {
-            return Some(process);
-        }
-    }
-    None
-}
-
-// 仅在外部明确限制到每个工作线程恰好一个逻辑核时分配，正常启动交给系统调度。
-#[cfg(any(windows, test))]
-fn worker_affinity(mask: Option<usize>, workers: usize, index: usize) -> Option<usize> {
-    let allowed = mask.filter(|m| m.count_ones() as usize == workers)?;
-    (0..usize::BITS)
-        .map(|bit| 1usize << bit)
-        .filter(|bit| allowed & bit != 0)
-        .nth(index)
-}
-
 // 高清拍照与直播共用有界线程池，不让两路各自占满所有核心。
 fn workers() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let mask = restricted_affinity();
-        let n = worker_limit(
-            std::thread::available_parallelism().ok()?.get(),
-            mask.map(|m| m.count_ones() as usize),
-        );
+        // 留一个逻辑核的并发余量给采集、笔迹和界面，线程调度交给系统。
+        let n = std::thread::available_parallelism()
+            .ok()?
+            .get()
+            .saturating_sub(1)
+            .min(6);
         if n < 2 {
             return None;
         }
         let builder = rayon::ThreadPoolBuilder::new()
             .num_threads(n)
             .thread_name(|i| format!("enhance-{i}"));
-        #[cfg(windows)]
-        let builder = builder.start_handler(move |i| {
-            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
-            if let Some(bit) = worker_affinity(mask, n, i) {
-                // 只约束当前工作线程。若进程掩码已改变而调用失败，保留系统安排。
-                unsafe {
-                    SetThreadAffinityMask(GetCurrentThread(), bit);
-                }
-            }
-        });
         builder.build().ok()
     })
     .as_ref()
@@ -707,23 +668,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn worker_count_respects_restricted_process_affinity() {
-        assert_eq!(worker_limit(32, Some(1)), 1);
-        assert_eq!(worker_limit(32, Some(2)), 2);
-        assert_eq!(worker_limit(32, Some(4)), 4);
-        assert_eq!(worker_limit(2, Some(4)), 2);
-        assert_eq!(worker_limit(32, Some(12)), 6);
-        assert_eq!(worker_limit(4, None), 3);
-        let mask = Some(0b1010010);
-        assert_eq!(worker_affinity(mask, 3, 0), Some(0b10));
-        assert_eq!(worker_affinity(mask, 3, 1), Some(0b10000));
-        assert_eq!(worker_affinity(mask, 3, 2), Some(0b1000000));
-        assert_eq!(worker_affinity(mask, 3, 3), None);
-        assert_eq!(worker_affinity(mask, 2, 0), None);
-        assert_eq!(worker_affinity(None, 6, 0), None);
     }
 
     #[test]

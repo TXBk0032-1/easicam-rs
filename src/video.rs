@@ -43,10 +43,12 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 #[cfg(not(target_vendor = "win7"))]
 use windows::core::{BSTR, HRESULT, Interface, implement};
 
+mod posters;
 #[cfg(any(target_vendor = "win7", test))]
 mod win7;
 #[cfg(any(target_vendor = "win7", test))]
 mod win7_audio;
+pub(crate) use posters::{expire_posters, reuse_poster, trim_posters};
 mod win7_frames;
 mod win7_reader;
 
@@ -376,15 +378,13 @@ fn fit(w: u32, h: u32, pw: u32, ph: u32) -> RECT {
 /// Open `path`, read its size and length and its poster frame. Fails for a
 /// file Windows cannot play. The calling thread has COM and Media
 /// Foundation started (`mf::MfThread`).
-#[cfg(not(target_vendor = "win7"))]
 pub fn probe(path: &Path) -> io::Result<(Info, Pixels)> {
-    probe_page(path, PAGE)
+    posters::load(path, PAGE)
 }
 
 /// 生成缩略图尺寸的封面，也供导入时验证视频可解码。
-#[cfg(not(target_vendor = "win7"))]
 pub fn probe_thumbnail(path: &Path) -> io::Result<(Info, Pixels)> {
-    probe_page(path, THUMBNAIL_PAGE)
+    posters::load(path, THUMBNAIL_PAGE)
 }
 
 #[cfg(not(target_vendor = "win7"))]
@@ -404,16 +404,6 @@ fn probe_page(path: &Path, page: (u32, u32)) -> io::Result<(Info, Pixels)> {
         }
         Err(e) => Err(e),
     }
-}
-
-#[cfg(target_vendor = "win7")]
-pub fn probe(path: &Path) -> io::Result<(Info, Pixels)> {
-    probe_page(path, PAGE)
-}
-
-#[cfg(target_vendor = "win7")]
-pub fn probe_thumbnail(path: &Path) -> io::Result<(Info, Pixels)> {
-    probe_page(path, THUMBNAIL_PAGE)
 }
 
 #[cfg(target_vendor = "win7")]
@@ -453,12 +443,15 @@ enum Control {
     Pause,
     Seek(f64),
     Volume(f64),
+    Step(bool),
+    Rate(f64),
 }
 
 #[derive(Default)]
 struct Slots {
     frame: Mutex<Option<Pixels>>,
     status: Mutex<Status>,
+    warning: Mutex<Option<(&'static str, f64)>>,
 }
 
 /// One video playing on a thread of its own, from its start; gone when
@@ -516,6 +509,20 @@ impl Player {
         self.send(Control::Seek(seconds));
     }
 
+    pub fn step(&self, forward: bool) {
+        self.send(Control::Step(forward));
+    }
+
+    pub fn set_rate(&self, rate: f64) {
+        if (0.25..=2.).contains(&rate) {
+            self.send(Control::Rate(rate));
+        }
+    }
+
+    pub fn take_warning(&self) -> Option<(&'static str, f64)> {
+        self.slots.warning.lock().unwrap().take()
+    }
+
     pub fn set_volume(&self, volume: f64) {
         self.send(Control::Volume(volume));
     }
@@ -570,6 +577,8 @@ fn play_file(
     wake();
     let mut duration = engine.duration;
     let mut last = None;
+    let mut steps = None;
+    let mut stepped_to: Option<i64> = None;
     loop {
         let mut order = match rx.recv_timeout(POLL) {
             Ok(c) => Some(c),
@@ -582,6 +591,8 @@ fn play_file(
             unsafe {
                 match c {
                     Control::Play => {
+                        stepped_to = None;
+                        steps = None;
                         if let Some(s) = seek.take() {
                             e.SetCurrentTime(s).map_err(failed)?;
                             last = None;
@@ -591,7 +602,53 @@ fn play_file(
                     Control::Pause => {
                         e.Pause().map_err(failed)?;
                     }
-                    Control::Seek(s) => seek = seek_target(s, duration),
+                    Control::Seek(s) => {
+                        seek = seek_target(s, duration);
+                        // SetCurrentTime 会先更新播放时钟，旧帧可能仍在队列中。
+                        stepped_to = seek
+                            .filter(|_| e.IsPaused().as_bool())
+                            .map(|s| (s * 10_000_000.).round() as i64);
+                    }
+                    Control::Rate(rate) => {
+                        if e.SetPlaybackRate(rate).is_err() {
+                            *slots.warning.lock().unwrap() =
+                                Some(("当前视频不支持此倍速", e.GetPlaybackRate()));
+                            wake();
+                        }
+                    }
+                    Control::Step(forward) => {
+                        e.Pause().map_err(failed)?;
+                        // MediaEngine 某些解码器后退时使用 1/24 秒，改用样本时间戳。
+                        let current = seek
+                            .map(|s| (s * 10_000_000.).round() as i64)
+                            .or(stepped_to)
+                            .or(last)
+                            .unwrap_or_else(|| (e.GetCurrentTime() * 10_000_000.).round() as i64);
+                        let target = (|| -> io::Result<i64> {
+                            if steps.is_none() {
+                                steps = Some(win7_frames::VideoReader::open(path, PAGE)?);
+                            }
+                            steps.as_mut().unwrap().adjacent_pts(current, forward)
+                        })();
+                        match target {
+                            Ok(pts) => {
+                                stepped_to = Some(pts);
+                                seek = Some(pts as f64 / 10_000_000.);
+                            }
+                            Err(err) => {
+                                crate::diagnostic!("逐帧读取失败: {err}");
+                                if e.cast::<IMFMediaEngineEx>()
+                                    .and_then(|ex| ex.FrameStep(forward))
+                                    .is_err()
+                                {
+                                    *slots.warning.lock().unwrap() =
+                                        Some(("当前视频不支持逐帧", e.GetPlaybackRate()));
+                                    wake();
+                                }
+                                last = None;
+                            }
+                        }
+                    }
                     Control::Volume(v) => {
                         let _ = e.SetVolume(v.clamp(0.0, 1.0));
                     }
@@ -608,6 +665,9 @@ fn play_file(
         let mut changed = false;
         while let Ok(event) = engine.events.try_recv() {
             if event == MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32 {
+                stepped_to = None;
+                last = None;
+                steps = None;
                 unsafe {
                     let _ = e.Pause();
                     let _ = e.SetCurrentTime(0.0);
@@ -913,6 +973,39 @@ mod tests {
         // Back at the start, paused: it stays there.
         thread::sleep(Duration::from_millis(300));
         assert!(player.status().position < 0.2, "{:?}", player.status());
+        drop(player);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn single_frame_steps_pause_and_reverse() {
+        let dir = temp_dir("frame-step");
+        let path = dir.join("逐帧.avi");
+        fixture::write_avi(&path, 64, 48, 10, 40);
+        let (tx, woken) = channel();
+        let player = Player::open(path, 0., move || {
+            let _ = tx.send(());
+        });
+        wait(&player, &woken, |p| p.status().ready);
+        player.set_rate(1.5);
+        player.seek(0.9);
+        wait(&player, &woken, |p| {
+            p.status().position >= 0.89 && p.take_frame().is_some()
+        });
+        for (forward, n) in [(true, 10), (false, 9)] {
+            player.step(forward);
+            wait(&player, &woken, |p| {
+                assert!(p.take_warning().is_none());
+                let position = p.status().position;
+                if let Some(frame) = p.take_frame() {
+                    let pixel = pixel(&frame, 640, 360);
+
+                    return (position - n as f64 / 10.).abs() < 0.02
+                        && near(pixel, fixture::color(n, 10));
+                }
+                false
+            });
+        }
         drop(player);
         let _ = std::fs::remove_dir_all(dir);
     }

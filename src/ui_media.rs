@@ -28,7 +28,11 @@ pub enum MediaAction {
     Seek(f64),
     /// 0..=1.
     Volume(f64),
+    Step(bool),
+    Rate(f64),
 }
+
+const RATES: [f64; 6] = [0.25, 0.5, 0.75, 1., 1.5, 2.];
 
 const BAR_W: f32 = 770.0;
 const BAR_H: f32 = 48.0;
@@ -74,6 +78,9 @@ enum Drag {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
     Toggle,
+    Step(bool),
+    RateButton,
+    Rate(usize),
     Progress,
     VolumeButton,
     VolumeTrack,
@@ -93,7 +100,11 @@ enum Failure {
 #[derive(Debug, Clone, Copy)]
 struct Layout {
     bar: Rect,
+    previous: Rect,
     toggle: Rect,
+    next: Rect,
+    rate: Rect,
+    rates: Rect,
     time: Rect,
     /// The slider: the thumb's centre travels from `x + THUMB / 2` to
     /// `right() - THUMB / 2`.
@@ -112,6 +123,8 @@ pub struct MediaBar {
     pub position: f64,
     pub duration: f64,
     pub volume: f64,
+    pub rate: f64,
+    rate_open: bool,
     /// The bar is showing (and, while not playing, the play button).
     pub visible: bool,
     /// The volume bubble is open (the volume button is checked).
@@ -160,6 +173,8 @@ impl MediaBar {
             position: 0.0,
             duration: duration.max(0.0),
             volume: volume.clamp(0.0, 1.0),
+            rate: 1.,
+            rate_open: false,
             visible: true,
             volume_open: false,
             center: None,
@@ -201,6 +216,7 @@ impl MediaBar {
         self.ended();
         self.pressed = None;
         self.volume_open = false;
+        self.rate_open = false;
         self.failure = Some(Failure::Failed);
     }
 
@@ -232,6 +248,7 @@ impl MediaBar {
     fn hide(&mut self) {
         self.visible = false;
         self.volume_open = false;
+        self.rate_open = false;
     }
 
     /// A press on the picture in the move mode shows or hides the bar.
@@ -300,16 +317,21 @@ impl MediaBar {
 
     /// The bar centred at the bottom of `video`, its bottom at `bottom`.
     fn layout(&self, video: Rect, bottom: f32, k: f32) -> Layout {
+        let k = k.min((video.w / 560.).max(0.01));
         let w = (BAR_W * k).min(video.w);
         let h = BAR_H * k;
         let bar = Rect::new(video.x + (video.w - w) / 2.0, bottom - h, w, h);
         let pad = BAR_PAD * k;
-        let toggle = Rect::new(bar.x + pad, bar.y, BUTTON * k, h);
+        let previous = Rect::new(bar.x + pad, bar.y, BUTTON * k, h);
+        let toggle = Rect::new(previous.right(), bar.y, BUTTON * k, h);
+        let next = Rect::new(toggle.right(), bar.y, BUTTON * k, h);
         let time_w = time_text_width(&self.time_text(), TIME_FONT * k);
-        let time = Rect::new(toggle.right(), bar.y, time_w, h);
+        let time = Rect::new(next.right(), bar.y, time_w, h);
         let volume = Rect::new(bar.right() - pad - BUTTON * k, bar.y, BUTTON * k, h);
         let left = time.right() + TRACK_LEFT * k;
-        let right = (volume.x - TRACK_RIGHT * k).max(left + THUMB * k);
+        let rate = Rect::new(volume.x - 70. * k, bar.y, 70. * k, h);
+        let rates = Rect::new(bar.right() - 222. * k, bar.y - 106. * k, 216. * k, 96. * k);
+        let right = (rate.x - TRACK_RIGHT * k).max(left + THUMB * k);
         let track = Rect::new(left, bar.y, right - left, h);
         let bubble = Rect::new(
             bar.right() - (BUBBLE_RIGHT + BUBBLE_W) * k,
@@ -325,7 +347,11 @@ impl MediaBar {
         );
         Layout {
             bar,
+            previous,
             toggle,
+            next,
+            rate,
+            rates,
             time,
             track,
             volume,
@@ -333,6 +359,17 @@ impl MediaBar {
             volume_track,
             k,
         }
+    }
+
+    fn rate_rect(l: &Layout, index: usize) -> Rect {
+        let w = l.rates.w / 3.;
+        let h = l.rates.h / 2.;
+        Rect::new(
+            l.rates.x + (index % 3) as f32 * w,
+            l.rates.y + (index / 3) as f32 * h,
+            w,
+            h,
+        )
     }
 
     fn part_at(&self, l: &Layout, x: f32, y: f32) -> Option<Part> {
@@ -347,6 +384,13 @@ impl MediaBar {
                         Part::Absorb
                     }
                 });
+        }
+        if self.rate_open && l.rates.contains(x, y) {
+            return Some(
+                (0..RATES.len())
+                    .find(|&i| Self::rate_rect(l, i).contains(x, y))
+                    .map_or(Part::Absorb, Part::Rate),
+            );
         }
         if self.play_button_shown() && self.play_button(l.k).is_some_and(|r| r.contains(x, y)) {
             return Some(Part::PlayButton);
@@ -366,6 +410,12 @@ impl MediaBar {
         }
         Some(if l.toggle.contains(x, y) {
             Part::Toggle
+        } else if l.previous.contains(x, y) {
+            Part::Step(false)
+        } else if l.next.contains(x, y) {
+            Part::Step(true)
+        } else if l.rate.contains(x, y) {
+            Part::RateButton
         } else if l.volume.contains(x, y) {
             Part::VolumeButton
         } else if self.duration > 0.0 && l.track.contains(x, y) {
@@ -402,6 +452,9 @@ impl MediaBar {
 
     fn down(&mut self, l: &Layout, x: f32, y: f32) -> Vec<MediaAction> {
         let part = self.part_at(l, x, y);
+        if !matches!(part, Some(Part::RateButton | Part::Rate(_))) {
+            self.rate_open = false;
+        }
         self.pressed = part;
         let mut actions = vec![];
         match part {
@@ -459,6 +512,22 @@ impl MediaBar {
             }],
             Some(Part::PlayButton) => vec![self.play()],
             Some(Part::Retry) => vec![MediaAction::Retry],
+            Some(Part::Step(forward)) => {
+                self.state = PlayState::Pause;
+                self.show();
+                vec![MediaAction::Step(forward)]
+            }
+            Some(Part::RateButton) => {
+                self.rate_open = !self.rate_open;
+                self.volume_open = false;
+                self.show();
+                vec![]
+            }
+            Some(Part::Rate(i)) => {
+                self.rate_open = false;
+                self.rate = RATES[i];
+                vec![MediaAction::Rate(self.rate)]
+            }
             Some(Part::VolumeButton) => {
                 self.volume_open = !self.volume_open;
                 vec![]
@@ -507,6 +576,36 @@ impl MediaBar {
             Icon::MediaPlay
         };
         glyph.draw(c, l.toggle, ICON, BAR_BG, 0.0);
+        for (r, direction) in [(l.previous, -1.), (l.next, 1.)] {
+            let x = r.x + r.w / 2.;
+            let y = r.y + r.h / 2.;
+            let dx = k * direction;
+            c.polyline(
+                &[
+                    (x - 7. * dx, y - 9. * k),
+                    (x + 3. * dx, y),
+                    (x - 7. * dx, y + 9. * k),
+                ],
+                ICON,
+                2.8 * k,
+            );
+            c.polyline(
+                &[(x + 8. * dx, y - 10. * k), (x + 8. * dx, y + 10. * k)],
+                ICON,
+                2.8 * k,
+            );
+        }
+        c.text(&format!("{}×", self.rate), l.rate, TIME_FONT * k, ICON);
+        if self.rate_open {
+            c.fill_round_rect(l.rates, 12. * k, BAR_BG);
+            for (i, speed) in RATES.iter().enumerate() {
+                let r = Self::rate_rect(l, i);
+                if *speed == self.rate {
+                    c.fill_round_rect(r.inflate(-4. * k), 8. * k, PLAYED);
+                }
+                c.text(&format!("{speed}×"), r, 18. * k, Color(0xFFFFFFFF));
+            }
+        }
         c.text(&self.time_text(), l.time, TIME_FONT * k, Color(0xFFFFFFFF));
         if self.duration > 0.0 {
             let played = (self.position / self.duration).clamp(0.0, 1.0);
@@ -654,10 +753,10 @@ mod tests {
         let bar = MediaBar::new(90.0, 0.5);
         let l = layout(&bar);
         assert_eq!(l.bar, Rect::new(575.0, 952.0, 770.0, 48.0));
-        assert_eq!(l.toggle, Rect::new(581.0, 952.0, 48.0, 48.0));
+        assert_eq!(l.previous, Rect::new(581.0, 952.0, 48.0, 48.0));
         assert_eq!(l.volume, Rect::new(1291.0, 952.0, 48.0, 48.0));
         assert_eq!(l.track.x, l.time.right() + 12.0);
-        assert_eq!(l.track.right(), l.volume.x - 10.0);
+        assert_eq!(l.track.right(), l.rate.x - 10.0);
         // The bubble's notch points at the volume button.
         assert_eq!(l.bubble, Rect::new(1207.0, 884.0, 134.0, 57.0));
         let tip = bubble_outline(l.bubble, 0.0)
@@ -670,6 +769,25 @@ mod tests {
         assert_eq!((narrow.bar.x, narrow.bar.w), (0.0, 600.0));
         let big = bar.layout(Rect::new(0.0, 0.0, 3840.0, 2160.0), 2000.0, 2.0);
         assert_eq!((big.bar.w, big.bar.h), (1540.0, 96.0));
+    }
+
+    #[test]
+    fn frame_buttons_pause_and_speed_choices_are_reachable() {
+        let mut bar = MediaBar::new(10., 0.5);
+        let l = layout(&bar);
+        bar.play();
+        for (button, dir) in [(l.previous, false), (l.next, true)] {
+            assert_eq!(click(&mut bar, center(button)), [MediaAction::Step(dir)]);
+            assert_eq!(bar.state, PlayState::Pause);
+        }
+        for (i, speed) in RATES.iter().enumerate() {
+            assert!(click(&mut bar, center(l.rate)).is_empty());
+            assert_eq!(
+                click(&mut bar, center(MediaBar::rate_rect(&l, i))),
+                [MediaAction::Rate(*speed)]
+            );
+            assert_eq!(bar.rate, *speed);
+        }
     }
 
     #[test]

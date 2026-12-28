@@ -488,6 +488,7 @@ struct Window {
     preview: Option<Preview>,
     last_back: Option<Instant>,
     buffer: paint::Buffer,
+    layers: paint::Layers,
     scrolling: bool,
     sizing: bool,
 }
@@ -730,6 +731,7 @@ impl Window {
             match reply {
                 Reply::Drives(drives) => {
                     dirty = true;
+                    self.layers.drives_changed();
                     self.places.truncate(2);
                     self.places.extend(drives);
                     self.update_path();
@@ -780,11 +782,13 @@ impl Window {
                     {
                         continue;
                     }
-                    dirty |= range.contains(&pos)
-                        && self
-                            .preview
-                            .as_ref()
-                            .is_none_or(|v| v.index == i && v.frame.is_none());
+                    if range.contains(&pos) {
+                        if let Some(preview) = &self.preview {
+                            dirty |= preview.index == i && preview.frame.is_none();
+                        } else {
+                            self.invalidate_hit(Hit::Item(pos));
+                        }
+                    }
                     self.cache.insert(i, pixels.map(frame_of));
                 }
                 Reply::Enlarged(pixels) => {
@@ -799,6 +803,55 @@ impl Window {
         if dirty {
             repaint(self.hwnd);
         }
+    }
+
+    fn invalidate_rect(&self, r: Rect) {
+        let bounds = RECT {
+            left: r.x.floor() as i32,
+            top: r.y.floor() as i32,
+            right: r.right().ceil() as i32,
+            bottom: r.bottom().ceil() as i32,
+        };
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), Some(&bounds), false);
+        }
+    }
+
+    fn invalidate_hit(&self, hit: Hit) {
+        let l = &self.layout;
+        let r = match hit {
+            Hit::Blank | Hit::EmptyGrid | Hit::Dismiss => return,
+            Hit::Item(i) if i < self.browser.visible.len() => l.item(i, self.offset),
+            Hit::Place(i) if i < self.places.len() => self.place_rect(i),
+            Hit::Crumb(i) if i < self.crumbs.len() => self.crumbs[i].rect,
+            Hit::Option(_) if self.menu.is_some() => l.menu(self.menu.unwrap()),
+            Hit::ConfirmDelete | Hit::CancelDelete => l.confirmation().0,
+            _ => {
+                let Some((_, r)) = l.controls.iter().find(|(h, _)| *h == hit) else {
+                    return;
+                };
+                *r
+            }
+        };
+        self.invalidate_rect(r.inflate(l.px(3) as f32));
+    }
+
+    fn change_hover(&mut self, hit: Hit) {
+        if hit != self.hover {
+            self.invalidate_hit(self.hover);
+            self.hover = hit;
+            self.invalidate_hit(hit);
+        }
+    }
+
+    fn invalidate_grid(&self) {
+        let l = &self.layout;
+        self.invalidate_rect(Rect::new(
+            l.view.x,
+            l.view.y,
+            l.width as f32 - l.view.x,
+            l.view.h,
+        ));
     }
 
     fn area(&self) -> Scroll {
@@ -818,11 +871,13 @@ impl Window {
         }
         self.scrolling =
             unsafe { SetTimer(Some(self.hwnd), SCROLL_TIMER, SCROLL_PAUSE_MS, None) != 0 };
-        self.scroll(next);
+        self.offset = next;
+        self.previews();
+        self.invalidate_grid();
     }
 
     fn previews(&mut self) {
-        if self.loading || self.error.is_some() || self.preview.is_some() {
+        if self.sizing || self.loading || self.error.is_some() || self.preview.is_some() {
             return;
         }
         let b = &self.browser;
@@ -996,6 +1051,7 @@ impl Window {
                 self.browser.anchor = None;
             }
             Hit::Item(pos) => {
+                let old = self.browser.focus;
                 if let Some(&id) = self.browser.visible.get(pos) {
                     let entry = &self.browser.entries[id];
                     if entry.kind.is_folder() {
@@ -1003,6 +1059,20 @@ impl Window {
                         self.browser.anchor = None;
                     } else {
                         self.browser.toggle(pos, shift);
+                    }
+                    if !shift {
+                        if let Some(previous) = old {
+                            self.invalidate_hit(Hit::Item(previous));
+                        }
+                        self.invalidate_hit(hit);
+                        let l = &self.layout;
+                        self.invalidate_rect(Rect::new(
+                            l.view.x,
+                            l.view.bottom(),
+                            l.width as f32 - l.view.x,
+                            l.height as f32 - l.view.bottom(),
+                        ));
+                        return;
                     }
                 }
             }
@@ -1069,8 +1139,8 @@ impl Window {
             self.loader.cancel_enlarge();
             self.previews();
             repaint(self.hwnd);
-        } else if drag.is_some() {
-            repaint(self.hwnd);
+        } else if matches!(drag, Some(Drag::Pan { .. } | Drag::Thumb(_))) {
+            self.invalidate_grid();
         }
         drag
     }
@@ -1116,8 +1186,9 @@ impl Window {
         {
             return;
         }
-        self.hover = hit;
+        self.change_hover(hit);
         if hit == Hit::Track {
+            self.invalidate_hit(hit);
             let area = self.area();
             let (top, size) = area.thumb();
             let y = y - self.layout.view.y as i32;
@@ -1148,7 +1219,6 @@ impl Window {
                 offset: self.offset,
             });
         }
-        repaint(self.hwnd);
     }
 
     fn pointer(&mut self, x: i32, y: i32) {
@@ -1156,10 +1226,7 @@ impl Window {
             return;
         }
         let hit = self.hit(x, y);
-        if self.hover != hit {
-            self.hover = hit;
-            repaint(self.hwnd);
-        }
+        self.change_hover(hit);
         match self.drag {
             Some(Drag::Thumb(grab)) => {
                 self.scroll_input(self.area().offset_at(y - self.layout.view.y as i32 - grab));
@@ -1578,6 +1645,7 @@ fn create(owner: HWND, album: PathBuf, store: Store) -> Result<HWND> {
                 preview: None,
                 last_back: None,
                 buffer: paint::Buffer::default(),
+                layers: paint::Layers::default(),
                 scrolling: false,
                 sizing: false,
             })
@@ -1678,7 +1746,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = KillTimer(Some(hwnd), SCROLL_TIMER);
                 with_window(|w| {
                     w.scrolling = false;
-                    repaint(hwnd);
+                    w.invalidate_grid();
                 });
             }
             WM_TIMER => {
@@ -1713,8 +1781,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with_window(|w| w.pointer(x, y));
             }
             WM_MOUSELEAVE => {
-                with_window(|w| w.hover = Hit::Blank);
-                repaint(hwnd);
+                with_window(|w| w.change_hover(Hit::Blank));
             }
             WM_MOUSEWHEEL => {
                 let delta = (wp.0 >> 16) as i16 as i32;
@@ -1729,7 +1796,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if point.x < w.layout.px(RAIL) && w.place_limit() > 0 {
                         w.place_offset = (w.place_offset - delta * w.layout.px(48) / 120)
                             .clamp(0, w.place_limit());
-                        repaint(hwnd);
+                        w.invalidate_rect(Rect::new(
+                            0.,
+                            w.layout.px(HEADER) as f32,
+                            w.layout.view.x,
+                            w.layout.height as f32,
+                        ));
                     } else {
                         w.scroll_input(w.offset - delta * w.layout.px(90) / 120);
                     }

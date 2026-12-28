@@ -68,6 +68,7 @@ pub enum Group {
 /// What a click asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
+    CancelImport,
     Menu,
     Minimize,
     Mode(Mode),
@@ -299,6 +300,7 @@ enum Hit {
     Photo(u64),
     PdfCover(u64),
     CollapsePdf(u64),
+    PdfKey(pdf::Key),
     SidebarList,
     /// 色板 title row (drag to move) and its close button.
     PaletteTitle,
@@ -401,6 +403,8 @@ pub struct Model {
     /// Display rows supplied by storage/session. This keeps the UI independent of image bytes.
     pub photo_rows: Vec<(u64, String)>,
     pdf_stacks: Vec<pdf::Stack>,
+    photo_index: BTreeMap<u64, usize>,
+    pdf_jump: Option<u32>,
     /// The length of each video in the list, shown over its thumbnail.
     pub video_durations: BTreeMap<u64, Duration>,
     /// The controls of the video page shown, if it is one.
@@ -453,6 +457,7 @@ pub struct Model {
     undo_clicks: u8,
     /// A command a long press produced, for the window to carry out.
     queued: Option<Command>,
+    pub(crate) import_progress: Option<(String, u8)>,
     toast: Option<String>,
     /// A toast was shown since the window last started its hide timer.
     toast_fresh: bool,
@@ -498,6 +503,8 @@ impl Model {
             gallery: Gallery::new(),
             photo_rows: Vec::new(),
             pdf_stacks: Vec::new(),
+            photo_index: BTreeMap::new(),
+            pdf_jump: None,
             video_durations: BTreeMap::new(),
             media: None,
             selected_photo: None,
@@ -536,6 +543,7 @@ impl Model {
             from_whiteboard: false,
             fullscreen: false,
             add_enabled: true,
+            import_progress: None,
             toast: None,
             size: (0.0, 0.0),
             clear_drag_start: None,
@@ -780,6 +788,9 @@ impl Model {
             commands.push(Command::SendToWhiteboard);
         }
         if let Some(id) = self.selected_photo {
+            if self.active_pdf().is_some() {
+                commands.push(Command::Compare);
+            }
             commands.push(Command::DeletePhoto(id));
         }
         if self.compare {
@@ -1135,7 +1146,7 @@ impl Model {
         if self.photo_rows.is_empty() {
             self.gallery.count()
         } else {
-            self.photo_rows.len() + self.pdf_stacks.iter().map(|s| s.extra()).sum::<usize>()
+            self.photo_rows.len() + self.pdf_extra()
         }
     }
 
@@ -1424,10 +1435,9 @@ impl Model {
                 None
             }
             Hit::PaletteTitle => None,
-            Hit::PdfCover(id) | Hit::CollapsePdf(id) => {
-                self.toggle_pdf(id, matches!(pressed, Hit::PdfCover(_)));
-                None
-            }
+            Hit::PdfKey(key) => self.pdf_press(key),
+            Hit::PdfCover(id) => self.toggle_pdf(id, true),
+            Hit::CollapsePdf(id) => self.toggle_pdf(id, false),
             // 4419 NormalSlideMode: clicking the shown photo again deselects it and
             // goes back to the slide it was opened from, which is the live view.
             Hit::Photo(id) if !self.compare && self.selected_photo == Some(id) => {
@@ -1650,6 +1660,30 @@ impl Model {
         None
     }
 
+    fn transfer_panel(&self, l: &Layout) -> Option<(Rect, Rect)> {
+        if self.import_progress.is_none()
+            || self.scan.is_some()
+            || self.pdf_jump.is_some()
+            || l.menu.is_some()
+            || l.form.is_some()
+            || l.popup.is_some()
+            || l.palette.is_some()
+        {
+            return None;
+        }
+        let m = self.metrics;
+        let width = (m.label_size * 33.).min(self.size.0 - 2. * m.side_margin);
+        let h = m.tab_h * 1.15;
+        let rect = Rect::new(
+            (self.size.0 - width) / 2.,
+            l.toolbar_top - m.bottom_margin * 2. - h - m.tab_h,
+            width,
+            h,
+        );
+        let button = Rect::new(rect.right() - h * 1.6, rect.y, h * 1.6, h);
+        Some((rect, button))
+    }
+
     fn hit_test(&self, x: f32, y: f32) -> Option<Hit> {
         #[cfg(any(windows, test))]
         if let Some(hit) = self.info_dialog_hit(x, y) {
@@ -1659,6 +1693,15 @@ impl Model {
             return self.scan_dialog_hit(x, y);
         }
         let l = self.layout();
+        if let Some((panel, button)) = self.transfer_panel(&l)
+            && panel.contains(x, y)
+        {
+            return Some(if button.contains(x, y) {
+                Hit::Entry(Command::CancelImport)
+            } else {
+                Hit::Absorb
+            });
+        }
         if self.scan.is_some() {
             // Scanning: only 退出扫描／重新扫描 work; the right bar and the
             // sidebar stay in sight but take nothing.
@@ -1668,6 +1711,9 @@ impl Model {
             let on_ui = l.panels.iter().any(|p| p.contains(x, y))
                 || l.side.as_ref().is_some_and(|s| s.rect.contains(x, y));
             return on_ui.then_some(Hit::Absorb);
+        }
+        if self.pdf_jump.is_some() && self.active_pdf().is_some() {
+            return Some(self.jump_hit(x, y));
         }
         if let Some(hit) = l.form.as_ref().and_then(|f| Self::form_hit(f, x, y)) {
             return Some(hit);
@@ -1692,7 +1738,13 @@ impl Model {
             }
         }
         // The toolbar is drawn above the sidebar, so it also takes hits first.
-        if let Some((i, _)) = l.items.iter().find(|(_, r)| r.contains(x, y)) {
+        if let Some((i, r)) = l.items.iter().find(|(_, r)| r.contains(x, y)) {
+            if self.items[*i].command == Command::Compare && self.active_pdf().is_some() {
+                return self
+                    .page_buttons(*r)
+                    .into_iter()
+                    .find_map(|(key, rect)| rect.contains(x, y).then_some(Hit::PdfKey(key)));
+            }
             return Some(Hit::Item(*i));
         }
         if l.panels.iter().any(|p| p.contains(x, y)) {
@@ -2206,13 +2258,7 @@ impl Model {
             if self.visible_panel_tab() == Some(Tab::Cameras) && self.cameras.is_empty() {
                 c.text("没有已连接的展台", side.body, sm.font, theme::SIDEBAR_HINT);
             }
-            let mut photo_number = side.photo_offset + 1;
-            for stack in &self.pdf_stacks {
-                if stack.row + 1 >= photo_number {
-                    break;
-                }
-                photo_number -= stack.extra().min(photo_number - stack.row - 1);
-            }
+            let mut photo_number = self.physical_row(side.photo_offset) + 1;
             for &(hit, r) in &side.rows {
                 match hit {
                     Hit::Item(_) => self.button(c, hit, r, Icon::Collapse, "收起", false, true),
@@ -2379,6 +2425,34 @@ impl Model {
             c.pop_opacity();
         }
 
+        if let Some(number) = self.pdf_jump
+            && let Some((stack, page)) = self.active_pdf()
+        {
+            self.draw_keypad(c, number, stack.pages, page);
+        }
+        if let Some((panel, button)) = self.transfer_panel(l)
+            && let Some((text, percent)) = &self.import_progress
+        {
+            c.fill_round_rect(panel, m.radius, theme::TOAST_BG);
+            c.text(
+                text,
+                Rect::new(panel.x, panel.y, panel.w - button.w, panel.h),
+                m.label_size * 1.1,
+                theme::TOAST_TEXT,
+            );
+            c.text("取消", button, m.label_size * 1.1, Color(0xFF70CEFF));
+            let width = panel.w - 4. * m.panel_pad;
+            c.fill_round_rect(
+                Rect::new(
+                    panel.x + 2. * m.panel_pad,
+                    panel.bottom() - m.panel_pad,
+                    width * f32::from(*percent) / 100.,
+                    2.,
+                ),
+                1.,
+                Color(0xFF44B8FF),
+            );
+        }
         if let Some(t) = &self.toast {
             let tw =
                 t.chars().count() as f32 * m.label_size * 1.25 + 4.0 * m.panel_pad + m.side_margin;
@@ -2420,7 +2494,11 @@ impl Model {
                         .is_some_and(|p| p.lamp != crate::camera::Lamp::None))
                 && (item.command != Command::Compare || self.compare || self.photo_count() > 0)
                 && (item.command != Command::ExportPhoto || self.selected_photo.is_some());
-            if item.group == Group::Right && item.command != Command::TogglePanel {
+            if item.command == Command::Compare
+                && let Some((stack, page)) = self.active_pdf()
+            {
+                self.draw_page_buttons(c, r, page, stack.pages);
+            } else if item.group == Group::Right && item.command != Command::TogglePanel {
                 self.horizontal_button(
                     c,
                     Hit::Item(i),
@@ -3660,6 +3738,44 @@ mod tests {
     fn click_side(m: &mut Model, hit: Hit) -> Option<Command> {
         let point = side_target(m, hit);
         click(m, point)
+    }
+
+    #[test]
+    fn pdf_toolbar_turns_pages_jumps_by_number_and_keeps_comparison() {
+        let mut m = model();
+        m.append_row((100, "课件.pdf".to_owned()));
+        m.add_pdf(0, 100, 25);
+        m.restore_pdf(0, 9);
+        m.pdf_imported();
+        finish_panel(&mut m);
+        assert_eq!(
+            click_side(&mut m, Hit::PdfCover(100)),
+            Some(Command::Photo(108))
+        );
+        let pager = m
+            .layout()
+            .items
+            .into_iter()
+            .find(|(i, _)| m.items[*i].command == Command::Compare)
+            .unwrap()
+            .1;
+        let [(_, prev), (_, jump), (_, next)] = m.page_buttons(pager);
+        assert_eq!(click(&mut m, centre(next)), Some(Command::Photo(109)));
+        assert_eq!(click(&mut m, centre(prev)), Some(Command::Photo(108)));
+        assert_eq!(click(&mut m, centre(jump)), None);
+        assert_eq!(m.pdf_keyboard(0x32), Some(None));
+        assert_eq!(m.pdf_keyboard(0x39), Some(None));
+        assert_eq!(m.pdf_keyboard(13), Some(None));
+        assert_eq!(m.pdf_keyboard(8), Some(None));
+        assert_eq!(m.pdf_keyboard(0x65), Some(None));
+        assert_eq!(m.pdf_keyboard(13), Some(Some(Command::Photo(124))));
+        assert_eq!(click(&mut m, centre(next)), None);
+        assert_eq!(m.selected_photo, Some(124));
+        assert_eq!(m.entity_row(125), None);
+        assert_eq!(
+            click_side(&mut m, Hit::Popup(Command::Compare)),
+            Some(Command::Compare)
+        );
     }
 
     #[test]

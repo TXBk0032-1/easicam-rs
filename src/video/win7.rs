@@ -16,8 +16,8 @@ fn ticks(seconds: f64) -> i64 {
     (seconds * TICKS_PER_SECOND).round() as i64
 }
 
-#[derive(Default)]
 struct Clock {
+    rate: f64,
     position: i64,
     started: Option<Instant>,
 }
@@ -26,7 +26,7 @@ impl Clock {
     fn position(&self) -> i64 {
         self.position.saturating_add(
             self.started
-                .map_or(0, |start| ticks(start.elapsed().as_secs_f64())),
+                .map_or(0, |start| ticks(start.elapsed().as_secs_f64() * self.rate)),
         )
     }
 
@@ -79,7 +79,11 @@ pub(super) fn play(
     }
     wake();
 
-    let mut clock = Clock::default();
+    let mut clock = Clock {
+        rate: 1.,
+        position: 0,
+        started: None,
+    };
     let mut last_pts = 0;
     let mut eof = false;
     loop {
@@ -98,6 +102,19 @@ pub(super) fn play(
                     if let Some(seconds) = seek_target(seconds, duration) {
                         seek = Some(ticks(seconds));
                     }
+                }
+                Control::Rate(rate) => {
+                    if audio.as_mut().is_none_or(|a| a.set_rate(rate).is_ok()) {
+                        clock.seek(clock.position());
+                        clock.rate = rate;
+                    } else {
+                        *slots.warning.lock().unwrap() = Some(("音频设备不支持此倍速", clock.rate));
+                        wake();
+                    }
+                }
+                Control::Step(forward) => {
+                    playing = false;
+                    seek = Some(reader.adjacent_pts(seek.unwrap_or(last_pts), forward)?);
                 }
                 Control::Volume(volume) => {
                     if let Some(audio) = &mut audio {

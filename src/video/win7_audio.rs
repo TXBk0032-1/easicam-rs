@@ -93,6 +93,12 @@ impl Audio {
         Ok(())
     }
 
+    pub(super) fn set_rate(&mut self, rate: f64) -> io::Result<()> {
+        mm_result("waveOutSetPlaybackRate", unsafe {
+            waveOutSetPlaybackRate(self.output.handle, (rate * 65536.) as u32)
+        })
+    }
+
     pub(super) fn set_volume(&mut self, volume: f64) {
         self.gain = if volume.is_finite() {
             volume.clamp(0.0, 1.0)

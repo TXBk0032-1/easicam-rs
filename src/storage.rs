@@ -151,6 +151,8 @@ pub struct Pixels {
 pub struct PdfInfo {
     pub name: String,
     pub pages: u32,
+    #[serde(default)]
+    pub fingerprint: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -213,6 +215,64 @@ pub(crate) struct PendingImport {
 }
 
 struct ImportRollback(Option<PathBuf>);
+
+const IMPORT_CHUNK: usize = 1024 * 1024;
+
+type CopyObserver = Box<dyn FnMut(u64) -> bool>;
+thread_local! {
+    static COPY_PROGRESS: std::cell::RefCell<Option<CopyObserver>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 只观察当前工作线程的复制，避免相机保存、其他导入或下一项任务串用进度。
+#[cfg(any(windows, test))]
+pub(crate) fn with_copy_progress<T>(
+    callback: impl FnMut(u64) -> bool + 'static,
+    work: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<CopyObserver>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COPY_PROGRESS.set(self.0.take());
+        }
+    }
+    let _restore = Restore(COPY_PROGRESS.replace(Some(Box::new(callback))));
+    work()
+}
+
+fn report_copy(copied: u64) -> io::Result<()> {
+    if COPY_PROGRESS.with_borrow_mut(|observer| observer.as_mut().is_none_or(|f| f(copied))) {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::Interrupted, "已取消导入"))
+    }
+}
+
+fn copy_import(input: &mut File, output: &mut File, pdf: Option<&mut PdfInfo>) -> io::Result<()> {
+    use std::hash::{DefaultHasher, Hasher};
+    report_copy(0)?;
+    let length = input.metadata()?.len();
+    let mut buffer = vec![0; length.min(IMPORT_CHUNK as u64) as usize];
+    let mut copied = 0;
+    let mut document = pdf;
+    while copied < length {
+        let chunk = (length - copied).min(IMPORT_CHUNK as u64) as usize;
+        input.read_exact(&mut buffer[..chunk])?;
+        if let Some(info) = document.take() {
+            // 只用于找回阅读位置。复制时采样文件头，避免为识别文档再读一次文件。
+            let mut hash = DefaultHasher::new();
+            hash.write(&length.to_le_bytes());
+            hash.write(&buffer[..chunk.min(64 * 1024)]);
+            info.fingerprint = hash.finish();
+        }
+        output.write_all(&buffer[..chunk])?;
+        copied += chunk as u64;
+        report_copy(copied)?;
+    }
+    if input.read(&mut [0])? != 0 {
+        return Err(io::Error::other("导入期间源文件大小发生变化"));
+    }
+    output.flush()
+}
 
 impl Drop for ImportRollback {
     fn drop(&mut self) {
@@ -290,12 +350,12 @@ impl ManagedPhoto {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Registry {
+struct Registry<P = Vec<ManagedPhoto>> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     portable_home: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     detached: Vec<u64>,
-    photos: Vec<ManagedPhoto>,
+    photos: P,
     last_cleanup_day: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rebuild_pending: Vec<PathBuf>,
@@ -338,9 +398,44 @@ impl Registry {
     }
 }
 
+/// 只保存登记表下标。按日期打开时仅遍历当日记录，按来源查看时只取 PDF。
+#[derive(Default)]
+struct AlbumIndex {
+    folders: BTreeMap<PathBuf, Vec<usize>>,
+    pdfs: BTreeMap<PathBuf, Vec<usize>>,
+    paths: std::collections::HashMap<PathBuf, Vec<usize>>,
+}
+
+impl AlbumIndex {
+    fn build(entries: &[ManagedPhoto]) -> Self {
+        let mut index = Self::default();
+        index.extend(0, entries);
+        index
+    }
+
+    fn extend(&mut self, start: usize, entries: &[ManagedPhoto]) {
+        for (row, photo) in (start..).zip(entries) {
+            let path = photo.photo_root.join(&photo.relative_path);
+            if !photo.inferred {
+                if let Some(folder) = path.parent() {
+                    self.folders.entry(folder.to_owned()).or_default().push(row);
+                }
+                if photo.pdf.is_some() {
+                    self.pdfs
+                        .entry(photo.photo_root.clone())
+                        .or_default()
+                        .push(row);
+                }
+            }
+            self.paths.entry(path).or_default().push(row);
+        }
+    }
+}
+
 struct StoreState {
     settings: Settings,
-    registry: Registry,
+    registry: Arc<Registry>,
+    index: AlbumIndex,
     registry_needs_save: bool,
     recovery_available: bool,
 }
@@ -441,7 +536,8 @@ impl Store {
             writers: Arc::new(StoreWriters::default()),
             state: Arc::new(Mutex::new(StoreState {
                 settings,
-                registry,
+                index: AlbumIndex::build(&registry.photos),
+                registry: Arc::new(registry),
                 registry_needs_save,
                 recovery_available,
             })),
@@ -618,31 +714,38 @@ impl Store {
     pub(crate) fn prepare_import_pdf(&self, source: &Path) -> io::Result<PendingImport> {
         let (pages, width, height) = crate::pdf::inspect(source)?;
         // 通过展台相册再次导入时沿用原始文档名。
-        let name = self
-            .state
-            .lock()
-            .map_err(lock_error)?
-            .registry
-            .photos
-            .iter()
-            .filter_map(|photo| Some((photo, photo.pdf.as_ref()?)))
-            .find(|(photo, _)| {
-                source.strip_prefix(&photo.photo_root).ok() == Some(&photo.relative_path)
-            })
-            .map(|(_, pdf)| pdf.name.clone())
-            .unwrap_or_else(|| {
-                source
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            });
+        let name = {
+            let state = self.state.lock().map_err(lock_error)?;
+            state
+                .index
+                .paths
+                .get(source)
+                .into_iter()
+                .flatten()
+                .find_map(|&row| {
+                    state.registry.photos[row]
+                        .pdf
+                        .as_ref()
+                        .map(|pdf| pdf.name.clone())
+                })
+        }
+        .unwrap_or_else(|| {
+            source
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        });
         self.stage_import(
             source,
             "pdf",
             (width, height),
             None,
-            Some(PdfInfo { name, pages }),
+            Some(PdfInfo {
+                name,
+                pages,
+                fingerprint: 0,
+            }),
         )
     }
 
@@ -694,17 +797,16 @@ impl Store {
         extension: &str,
         (width, height): (u32, u32),
         duration_ms: Option<u64>,
-        pdf: Option<PdfInfo>,
+        mut pdf: Option<PdfInfo>,
     ) -> io::Result<PendingImport> {
         let pages = pdf.as_ref().map_or(1, |pdf| pdf.pages);
         let (id, photo_root, path, created) = self.new_photo_path(extension, pages)?;
         let temp = temp_path(&path);
-        let mut input = BufReader::new(File::open(source)?);
+        let mut input = File::open(source)?;
         let output = File::create_new(&temp)?;
         let rollback = ImportRollback(Some(temp));
         let mut output = output;
-        io::copy(&mut input, &mut output)?;
-        output.flush()?;
+        copy_import(&mut input, &mut output, pdf.as_mut())?;
         Ok(PendingImport {
             photo_root,
             rollback,
@@ -720,7 +822,7 @@ impl Store {
         })
     }
 
-    /// 一批只复制和持久化一次登记表。中途失败则自动回收本批已改名和仍在暂存的副本。
+    /// 一批只持久化一次登记表。中途失败则自动回收本批已改名和仍在暂存的副本。
     pub(crate) fn commit_imports(
         &self,
         mut items: Vec<PendingImport>,
@@ -729,16 +831,15 @@ impl Store {
             return Ok(Vec::new());
         }
         let _writer = self.writers.registry.lock().map_err(lock_error)?;
-        let mut registry = self.state.lock().map_err(lock_error)?.registry.clone();
-        registry.photos.reserve(items.len());
+        let mut entries = Vec::with_capacity(items.len());
         for item in &mut items {
             let entry = ManagedPhoto::from_saved(&item.photo_root, &item.photo)?;
             let temp = item.rollback.0.as_mut().expect("uncommitted import");
             rename_new(temp, &item.photo.path)?;
             temp.clone_from(&item.photo.path);
-            registry.photos.push(entry);
+            entries.push(entry);
         }
-        self.publish_registry(registry, false)?;
+        self.append_registry(entries, &_writer)?;
         Ok(items
             .into_iter()
             .map(|mut item| {
@@ -767,11 +868,14 @@ impl Store {
         day: Option<&Path>,
     ) -> BTreeMap<PathBuf, (Timestamp, Option<String>)> {
         let state = self.state.lock().expect("store lock poisoned");
-        state
-            .registry
-            .photos
-            .iter()
-            .filter_map(|photo| {
+        let rows = match day {
+            Some(day) => state.index.folders.get(&root.join(day)),
+            None => state.index.pdfs.get(root),
+        };
+        rows.into_iter()
+            .flatten()
+            .filter_map(|&row| {
+                let photo = &state.registry.photos[row];
                 if photo.inferred
                     || photo.photo_root != root
                     || match day {
@@ -793,15 +897,15 @@ impl Store {
     }
 
     pub fn list_photos(&self) -> Vec<SavedPhoto> {
-        let entries = self
+        let registry = self
             .state
             .lock()
             .expect("store lock poisoned")
             .registry
-            .photos
             .clone();
-        let mut photos: Vec<_> = entries
-            .into_iter()
+        let mut photos: Vec<_> = registry
+            .photos
+            .iter()
             .filter_map(|entry| {
                 let path = entry.photo_root.join(&entry.relative_path);
                 fs::metadata(&path)
@@ -814,7 +918,7 @@ impl Store {
                         height: entry.height,
                         created: entry.created.clone(),
                         duration_ms: entry.duration_ms,
-                        pdf: entry.pdf,
+                        pdf: entry.pdf.clone(),
                     })
             })
             .collect();
@@ -843,21 +947,12 @@ impl Store {
     /// 只查询内存中的登记。异步处理之前固定旧编号，避免同名新文件继承原来的保留期。
     #[cfg(any(windows, test))]
     pub(crate) fn removed_photo_ids(&self, removed: &HashSet<PathBuf>) -> HashSet<u64> {
-        let names: HashSet<_> = removed.iter().filter_map(|path| path.file_name()).collect();
-        self.state
-            .lock()
-            .expect("store lock poisoned")
-            .registry
-            .photos
+        let state = self.state.lock().expect("store lock poisoned");
+        removed
             .iter()
-            .filter(|entry| {
-                entry
-                    .relative_path
-                    .file_name()
-                    .is_some_and(|name| names.contains(name))
-                    && removed.contains(&entry.photo_root.join(&entry.relative_path))
-            })
-            .map(|entry| entry.id)
+            .filter_map(|path| state.index.paths.get(path))
+            .flatten()
+            .map(|&row| state.registry.photos[row].id)
             .collect()
     }
 
@@ -868,7 +963,13 @@ impl Store {
             return Ok(0);
         }
         let _writer = self.writers.registry.lock().map_err(lock_error)?;
-        let mut registry = self.state.lock().map_err(lock_error)?.registry.clone();
+        let mut registry = self
+            .state
+            .lock()
+            .map_err(lock_error)?
+            .registry
+            .as_ref()
+            .clone();
         let before = registry.photos.len();
         registry.photos.retain(|entry| !removed.contains(&entry.id));
         let forgotten = before - registry.photos.len();
@@ -882,7 +983,13 @@ impl Store {
     /// 删除登记中的指定照片，拒绝删除指向照片目录之外的文件。
     pub fn delete_photo(&self, id: u64) -> io::Result<bool> {
         let _writer = self.writers.registry.lock().map_err(lock_error)?;
-        let mut registry = self.state.lock().map_err(lock_error)?.registry.clone();
+        let mut registry = self
+            .state
+            .lock()
+            .map_err(lock_error)?
+            .registry
+            .as_ref()
+            .clone();
         let Some(index) = registry.photos.iter().position(|entry| entry.id == id) else {
             return Ok(false);
         };
@@ -1010,17 +1117,25 @@ impl Store {
 
     pub(crate) fn maintain_registry(&self) -> io::Result<()> {
         let _writer = self.writers.registry.lock().map_err(lock_error)?;
+        let today = ZonedDateTime::now().date();
+        let today_key = today.to_string();
         let (mut registry, settings, needs_save) = {
             let state = self.state.lock().map_err(lock_error)?;
+            // 当天已经成功维护，且没有待恢复目录或重试写入，直接复用当前登记。
+            if !state.registry_needs_save
+                && state.registry.rebuild_pending.is_empty()
+                && state.registry.last_cleanup_day.as_deref() == Some(today_key.as_str())
+                && state.registry.last_observed_day.as_deref() == Some(today_key.as_str())
+            {
+                return Ok(());
+            }
             (
-                state.registry.clone(),
+                state.registry.as_ref().clone(),
                 state.settings.clone(),
                 state.registry_needs_save,
             )
         };
         let retention_days = settings.retention_days;
-        let today = ZonedDateTime::now().date();
-        let today_key = today.to_string();
         let rebuilt = rebuild_pending(&mut registry);
         if !observe_cleanup_date(&mut registry, today) {
             return self.publish_registry(registry, false);
@@ -1052,8 +1167,10 @@ impl Store {
             registry.last_cleanup_day = previous_day;
         }
         // 删除已经发生，即使登记表暂时写不进磁盘，列表也应反映结果。
+        let index = AlbumIndex::build(&registry.photos);
         let mut state = self.state.lock().map_err(lock_error)?;
-        state.registry = registry;
+        state.index = index;
+        state.registry = Arc::new(registry);
         state.registry_needs_save = persisted.is_err();
         cleanup.and(persisted)
     }
@@ -1097,20 +1214,53 @@ impl Store {
     fn register(&self, photo_root: &Path, photo: &SavedPhoto) -> io::Result<()> {
         let entry = ManagedPhoto::from_saved(photo_root, photo)?;
         let _writer = self.writers.registry.lock().map_err(lock_error)?;
-        let mut registry = self.state.lock().map_err(lock_error)?.registry.clone();
-        registry.photos.push(entry);
-        if let Err(err) = self.publish_registry(registry, false) {
+        if let Err(err) = self.append_registry(vec![entry], &_writer) {
             let _ = fs::remove_file(&photo.path);
             return Err(err);
         }
         Ok(())
     }
 
+    /// 写锁保证快照和新增项之间没有其他写者。序列化、刷盘期间 UI 仍可读取旧表。
+    fn append_registry(
+        &self,
+        entries: Vec<ManagedPhoto>,
+        _writer: &std::sync::MutexGuard<'_, ()>,
+    ) -> io::Result<()> {
+        struct Combined<'a>(&'a [ManagedPhoto], &'a [ManagedPhoto]);
+        impl Serialize for Combined<'_> {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.collect_seq(self.0.iter().chain(self.1))
+            }
+        }
+        {
+            let old = self.state.lock().map_err(lock_error)?.registry.clone();
+            let combined = Registry {
+                photos: Combined(&old.photos, &entries),
+                portable_home: old.portable_home.clone(),
+                detached: old.detached.clone(),
+                last_cleanup_day: old.last_cleanup_day.clone(),
+                rebuild_pending: old.rebuild_pending.clone(),
+                last_observed_day: old.last_observed_day.clone(),
+            };
+            write_json_atomic(&self.root.join("managed-photos.json"), &combined)?;
+        }
+        // 大多数时候只剩 Store 本身持有引用，可以直接追加，不复制历史记录。
+        let mut state = self.state.lock().map_err(lock_error)?;
+        let start = state.registry.photos.len();
+        state.index.extend(start, &entries);
+        Arc::make_mut(&mut state.registry).photos.extend(entries);
+        state.registry_needs_save = false;
+        Ok(())
+    }
+
     fn publish_registry(&self, registry: Registry, files_already_changed: bool) -> io::Result<()> {
         let persisted = persist_registry(&self.root, &registry);
         if persisted.is_ok() || files_already_changed {
+            let index = AlbumIndex::build(&registry.photos);
             let mut state = self.state.lock().map_err(lock_error)?;
-            state.registry = registry;
+            state.index = index;
+            state.registry = Arc::new(registry);
             state.registry_needs_save = persisted.is_err();
         }
         persisted
@@ -2041,6 +2191,7 @@ fn scan_photos(photo_root: &Path) -> io::Result<Vec<ManagedPhoto>> {
                 pdf: document.map(|(pages, _, _)| PdfInfo {
                     name: file.file_name().to_string_lossy().into_owned(),
                     pages,
+                    fingerprint: 0,
                 }),
                 inferred: true,
                 retention_start: None,
@@ -2662,7 +2813,7 @@ mod tests {
         let copy = new.join(a.path.strip_prefix(&old).unwrap());
         fs::create_dir_all(copy.parent().unwrap()).unwrap();
         fs::copy(&a.path, &copy).unwrap();
-        let mut registry = store.state.lock().unwrap().registry.clone();
+        let mut registry = store.state.lock().unwrap().registry.as_ref().clone();
         assert!(registry.relocate(&new));
         assert!(!registry.relocate(&new));
         persist_registry(&new, &registry).unwrap();
@@ -2887,11 +3038,7 @@ mod tests {
         let save = || store.import_video(&source, 1, 1, Duration::ZERO).unwrap();
         let (gone, detached, kept) = (save(), save(), save());
         store.finish_session().unwrap();
-        store
-            .state
-            .lock()
-            .unwrap()
-            .registry
+        Arc::make_mut(&mut store.state.lock().unwrap().registry)
             .detached
             .push(detached.id);
         let selection = vec![gone.path.clone(), detached.path.clone(), kept.path.clone()];
@@ -3174,7 +3321,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        for entry in &mut store.state.lock().unwrap().registry.photos {
+        for entry in &mut Arc::make_mut(&mut store.state.lock().unwrap().registry).photos {
             entry.retention_start = None;
         }
         let first = OpenOptions::new()
@@ -3531,6 +3678,60 @@ mod tests {
     }
 
     #[test]
+    fn chunked_import_can_cancel_and_retry_without_leaking_partial_files() {
+        let (store, root) = temp_store();
+        let path = root.join("clip.mp4");
+        fs::write(&path, vec![42u8; IMPORT_CHUNK + 33]).unwrap();
+        let prepare = || store.prepare_import_video(&path, 320, 180, Duration::ZERO);
+        let cancelled = with_copy_progress(|n| n == 0, prepare);
+        assert!(matches!(cancelled, Err(e) if e.kind() == io::ErrorKind::Interrupted));
+        let day = store
+            .settings()
+            .photo_dir
+            .join(ZonedDateTime::now().date().to_string());
+        assert_eq!(fs::read_dir(&day).unwrap().count(), 0);
+        assert!(store.list_photos().is_empty());
+
+        let reports = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = reports.clone();
+        let item = with_copy_progress(
+            move |n| {
+                seen.borrow_mut().push(n);
+                true
+            },
+            prepare,
+        )
+        .unwrap();
+        drop(prepare().unwrap());
+        assert_eq!(
+            *reports.borrow(),
+            [0, IMPORT_CHUNK as u64, IMPORT_CHUNK as u64 + 33]
+        );
+        let photos = store.commit_imports(vec![item]).unwrap();
+        assert_eq!(fs::read(&photos[0].path).unwrap(), fs::read(&path).unwrap());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn appending_to_registry_preserves_live_snapshots_and_reuses_unshared_data() {
+        let (store, root) = temp_store();
+        let source = root.join("clip.mp4");
+        fs::write(&source, b"video").unwrap();
+        let import = || store.import_video(&source, 1, 1, Duration::ZERO).unwrap();
+        let first = import();
+        let old = store.state.lock().unwrap().registry.clone();
+        let second = import();
+        assert_eq!(old.photos.len(), 1);
+        assert_eq!(old.photos[0].id, first.id);
+        let pointer = Arc::as_ptr(&store.state.lock().unwrap().registry);
+        let third = import();
+        assert_eq!(pointer, Arc::as_ptr(&store.state.lock().unwrap().registry));
+        let reopened = Store::at(store.data_dir(), store.settings()).unwrap();
+        assert_eq!(reopened.list_photos(), [first, second, third]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn mixed_import_batch_publishes_prepared_files_once_in_selection_order() {
         let (store, root) = temp_store();
         let image = root.join("source.png");
@@ -3556,6 +3757,24 @@ mod tests {
         }
         let reopened = Store::at(store.data_dir(), store.settings()).unwrap();
         assert_eq!(reopened.list_photos(), saved);
+        let paths = saved.iter().map(|p| p.path.clone()).collect();
+        let ids = |items: &[SavedPhoto]| items.iter().map(|p| p.id).collect::<HashSet<_>>();
+        assert_eq!(store.removed_photo_ids(&paths), ids(&saved));
+        assert!(reopened.delete_photo(saved[0].id).unwrap());
+        assert_eq!(reopened.removed_photo_ids(&paths), ids(&saved[1..]));
+        #[cfg(windows)]
+        {
+            let album = reopened.settings().photo_dir;
+            let day = saved[1]
+                .path
+                .parent()
+                .unwrap()
+                .strip_prefix(&album)
+                .unwrap();
+            let entries = reopened.album_metadata(&album, Some(day));
+            assert!(entries.contains_key(saved[1].path.strip_prefix(&album).unwrap()));
+            assert!(!entries.contains_key(saved[0].path.strip_prefix(&album).unwrap()));
+        }
         let _ = fs::remove_dir_all(root);
     }
 
@@ -3669,7 +3888,7 @@ mod tests {
         let old_path = photo_dir.join(&relative);
         fs::create_dir_all(old_path.parent().unwrap()).unwrap();
         fs::write(&old_path, b"managed video").unwrap();
-        let mut registry = Registry::default();
+        let mut registry: Registry = Registry::default();
         registry.photos.push(ManagedPhoto {
             id: 1,
             photo_root: photo_dir,
@@ -3695,7 +3914,7 @@ mod tests {
         let settings = store.settings();
         let unrelated = settings.photo_dir.join("unrelated.txt");
         fs::write(&unrelated, b"keep").unwrap();
-        let mut registry = Registry::default();
+        let mut registry: Registry = Registry::default();
         let old_day = (ZonedDateTime::now().date() - jiff::Span::new().days(181)).to_string();
         let relative = PathBuf::from(old_day).join("old.jpg");
         let old_path = settings.photo_dir.join(&relative);

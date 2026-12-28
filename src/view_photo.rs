@@ -1,7 +1,12 @@
 //! 将相册里可点击的页面解析到实际文件，后台任务不需要复制整份登记信息。
 use crate::storage::{Pixels, SavedPhoto, Store};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+
+#[path = "whiteboard_pages.rs"]
+mod pages;
+pub(super) use pages::start_cleanup;
 
 pub(super) struct PhotoRequest {
     pub id: u64,
@@ -50,10 +55,11 @@ impl PhotoRequest {
     pub fn export(&self, to: &Path) -> io::Result<&'static str> {
         if let Some(page) = self.page {
             let png = crate::pdf::png(&self.path, page)?;
-            std::fs::write(to, png)?;
+            export_verified(&self.path, to, png.len() as u64, || fs::write(to, &png))?;
             Ok("当前页已导出")
         } else {
-            std::fs::copy(&self.path, to)?;
+            let size = fs::metadata(&self.path)?.len();
+            export_verified(&self.path, to, size, || fs::copy(&self.path, to).map(drop))?;
             Ok(if crate::video::is_video(&self.path) {
                 "视频已导出"
             } else {
@@ -66,19 +72,38 @@ impl PhotoRequest {
         let Some(page) = self.page else {
             return crate::whiteboard::send_and_return(std::slice::from_ref(&self.path));
         };
-        // 白板接受图片路径，等它确认插入后再释放这页临时文件。
+        // 白板服务先接受转发请求，业务层稍后才读取文件，超时也可能已接受转发。
         let bytes = crate::pdf::png(&self.path, page)?;
-        let path = std::env::temp_dir().join(format!(
-            "easicam-page-{}-{}.png",
-            std::process::id(),
-            self.id
-        ));
-        let mut file = std::fs::File::create_new(&path)?;
-        let written = file.write_all(&bytes);
-        drop(file);
-        let result =
-            written.and_then(|_| crate::whiteboard::send_and_return(std::slice::from_ref(&path)));
-        let _ = std::fs::remove_file(path);
-        result
+        let path = pages::save(&bytes)?;
+        crate::whiteboard::send_and_return(&[path])
     }
+}
+
+/// 直接写入目标。只核对文件类型和长度，避免为验证大视频再读一遍全部内容。
+fn export_verified(
+    source: &Path,
+    to: &Path,
+    expected: u64,
+    mut write: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    let identity = crate::watchdog::file_identity(source)?;
+    let mut attempt = || {
+        match crate::watchdog::file_identity(to) {
+            Ok(id) if id == identity => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "请选择与原文件不同的保存位置",
+                ));
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        write()?;
+        let meta = fs::metadata(to)?;
+        if !meta.is_file() || meta.len() != expected {
+            return Err(io::Error::other("导出文件不完整"));
+        }
+        Ok(())
+    };
+    attempt().or_else(|_| attempt())
 }

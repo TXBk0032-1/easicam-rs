@@ -244,7 +244,7 @@ pub struct Shared {
     pub perf_logging: AtomicBool,
     pub detailed_logging: AtomicBool,
     pub auto_denoise: AtomicBool,
-    pub enhancement: Mutex<crate::enhance::Options>,
+    pub(crate) enhancement: Mutex<crate::enhance::Live>,
     pub link: Mutex<Option<OpenCamera>>,
     pub controls: Mutex<Option<Sender<(usize, DeviceCommand)>>>,
     pub devices: Mutex<Vec<SignalSource>>,
@@ -318,8 +318,13 @@ struct SavedSession {
     session: Session,
     photos: Vec<SavedPhoto>,
 }
+#[path = "pdf_history.rs"]
+mod pdf_history;
 #[path = "view_photo.rs"]
 mod view_photo;
+use pdf_history::ReadingHistory;
+#[path = "view_tasks.rs"]
+mod tasks;
 use view_photo::PhotoRequest;
 
 enum Job {
@@ -339,6 +344,7 @@ enum Job {
     Quit,
 }
 enum RecoveryJob {
+    Reading(ReadingHistory),
     Snapshot(Box<SavedSession>, SnapshotReply),
     Finish,
     Quit,
@@ -367,14 +373,17 @@ enum PhotoOrigin {
 #[derive(Clone, Copy)]
 enum WorkClass {
     User,
+    Import,
     Load,
+    Thumbnail,
     Scan,
     Diagnostics,
 }
 impl WorkClass {
     fn limit(self) -> usize {
         match self {
-            Self::User => 3,
+            Self::User | Self::Import => 3,
+            Self::Thumbnail => 2,
             Self::Load | Self::Scan | Self::Diagnostics => 1,
         }
     }
@@ -382,7 +391,9 @@ impl WorkClass {
 impl Job {
     fn work_class(&self) -> Option<WorkClass> {
         match self {
-            Self::Load(..) | Self::Thumbnail(..) => Some(WorkClass::Load),
+            Self::Import(..) => Some(WorkClass::Import),
+            Self::Load(..) => Some(WorkClass::Load),
+            Self::Thumbnail(..) => Some(WorkClass::Thumbnail),
             Self::Save(_, PhotoOrigin::Scan(_), ..) => Some(WorkClass::Scan),
             Self::LogPerformance(_) => Some(WorkClass::Diagnostics),
             Self::SaveSettings(..)
@@ -625,6 +636,7 @@ impl ImportRun {
         closing: &AtomicBool,
         out: &Sender<WorkResult>,
         view: ViewHandle,
+        report: &tasks::Progress,
     ) -> bool {
         const BATCH: usize = 16;
         const SLICE: Duration = Duration::from_millis(120);
@@ -633,7 +645,8 @@ impl ImportRun {
         let mut sources = Vec::with_capacity(BATCH);
         let mut media_error = None;
         for _ in 0..BATCH {
-            if closing.load(Ordering::Relaxed) || started.elapsed() >= SLICE {
+            report.next(self.paths.len());
+            if closing.load(Ordering::Relaxed) || report.cancelled() || started.elapsed() >= SLICE {
                 break;
             }
             let Some(path) = self.paths.next() else { break };
@@ -685,6 +698,11 @@ impl ImportRun {
         if !pending.is_empty() {
             match store.commit_imports(pending) {
                 Ok(photos) => {
+                    for (source, photo) in sources.iter().zip(&photos) {
+                        if photo.is_video() {
+                            crate::video::reuse_poster(source, &photo.path);
+                        }
+                    }
                     self.first = false;
                     self.imported += photos
                         .iter()
@@ -716,6 +734,14 @@ impl ImportRun {
                 }
             }
         }
+        if report.cancelled() {
+            let _ = out.send(WorkResult::Notice(
+                generation,
+                "已取消导入，已保存的文件仍在相册中".into(),
+            ));
+            view.post(WM_APP_WORK);
+            return true;
+        }
         if let Some(text) = media_error {
             let _ = out.send(WorkResult::Notice(generation, text));
             changed = true;
@@ -742,16 +768,23 @@ fn between_imports(queue: &mut VecDeque<Job>) -> Option<Job> {
             false
         }
         Job::Save(..) | Job::Still(..) => !settings_pending,
-        Job::Load(..) | Job::Thumbnail(..) | Job::ForgetRemoved(..) => true,
+        Job::Load(..)
+        | Job::Thumbnail(..)
+        | Job::ForgetRemoved(..)
+        | Job::Send(..)
+        | Job::Export(..) => true,
         _ => false,
     })?;
     queue.remove(index)
 }
 
 struct Worker {
+    loads: Option<tasks::Loads>,
+    _pdf: crate::pdf::CacheGuard,
+    progress: Arc<tasks::Progress>,
     tx: Sender<Job>,
     rx: std::sync::mpsc::Receiver<WorkResult>,
-    pending: Arc<[AtomicUsize; 4]>,
+    pending: Arc<[AtomicUsize; 6]>,
     closing: Arc<AtomicBool>,
     recovery_tx: Sender<RecoveryJob>,
     /// 上一次快照写入耗时（微秒）。
@@ -764,10 +797,14 @@ impl Worker {
         let (tx, rx) = channel::<Job>();
         let (recovery_tx, recovery_rx) = channel();
         let (out, results) = channel();
-        let pending = Arc::<[AtomicUsize; 4]>::default();
+        let pending = Arc::<[AtomicUsize; 6]>::default();
         let p = pending.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let closing = stop.clone();
+        let pdf = crate::pdf::cache();
+        let loads = Some(tasks::Loads::spawn(&out, view, &closing));
+        let progress = Arc::new(tasks::Progress::default());
+        let active = progress.clone();
         let snapshot_cost = Arc::new(AtomicU64::new(0));
         let cost = snapshot_cost.clone();
         let recovery_store = store.clone();
@@ -806,6 +843,11 @@ impl Worker {
                             crate::diagnostic!("finish recovery: {e}");
                         }
                     }
+                    RecoveryJob::Reading(history) => {
+                        if let Err(e) = history.save(recovery_store.data_dir()) {
+                            crate::diagnostic!("PDF 阅读记录保存失败：{e}");
+                        }
+                    }
                     RecoveryJob::Quit => break,
                 }
             }
@@ -817,17 +859,24 @@ impl Worker {
                 .ok();
             let mut maps = still::MapCache::default();
             let mut expires = None::<Instant>;
-            let mut importing: Option<ImportRun> = None;
+            view_photo::start_cleanup();
+            let mut importing: Option<JoinHandle<()>> = None;
             let mut deferred = VecDeque::new();
             loop {
-                let job = if let Some(run) = &mut importing {
-                    if run.advance(&store, &closing, &out, view) {
-                        importing = None;
-                        p[WorkClass::User as usize].fetch_sub(1, Ordering::Relaxed);
+                let job = if let Some(run) = &importing {
+                    if run.is_finished() {
+                        if importing.take().unwrap().join().is_err() {
+                            crate::diagnostic!("导入线程异常退出");
+                        }
+                        active.current.lock().unwrap().take();
+                        p[WorkClass::Import as usize].fetch_sub(1, Ordering::Relaxed);
                         continue;
                     }
                     deferred.extend(rx.try_iter().take(16));
                     let Some(job) = between_imports(&mut deferred) else {
+                        if let Ok(job) = rx.recv_timeout(Duration::from_millis(15)) {
+                            deferred.push_back(job);
+                        }
                         continue;
                     };
                     job
@@ -855,7 +904,7 @@ impl Worker {
                 if closing.load(Ordering::Relaxed)
                     && matches!(job, Job::Load(..) | Job::Thumbnail(..))
                 {
-                    p[WorkClass::Load as usize].fetch_sub(1, Ordering::Relaxed);
+                    p[class.unwrap() as usize].fetch_sub(1, Ordering::Relaxed);
                     continue;
                 }
                 let save = |generation, origin, pixels, turns, mirror| {
@@ -898,7 +947,27 @@ impl Worker {
                         save(generation, origin, pixels, turns, mirror)
                     }
                     Job::Import(generation, paths) => {
-                        importing = Some(ImportRun::new(generation, paths));
+                        if closing.load(Ordering::Relaxed) || active.expired(generation) {
+                            p[WorkClass::Import as usize].fetch_sub(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let (store, stop, results, report) =
+                            (store.clone(), closing.clone(), out.clone(), active.clone());
+                        importing = Some(thread::spawn(move || {
+                            let _mf = crate::mf::MfThread::init().ok();
+                            report.begin(generation, &paths, &stop);
+                            let mut run = ImportRun::new(generation, paths);
+                            let copy_report = report.clone();
+                            let copy_stop = stop.clone();
+                            crate::storage::with_copy_progress(
+                                move |bytes| {
+                                    !copy_stop.load(Ordering::Relaxed) && copy_report.update(bytes)
+                                },
+                                || {
+                                    while !run.advance(&store, &stop, &results, view, &report) {}
+                                },
+                            );
+                        }));
                         continue;
                     }
                     Job::Load(generation, photo) => Some(WorkResult::Loaded(
@@ -961,7 +1030,7 @@ impl Worker {
                     Job::Quit => break,
                 };
                 if let Some(class) = class
-                    && !matches!(class, WorkClass::Load)
+                    && !matches!(class, WorkClass::Load | WorkClass::Thumbnail)
                 {
                     p[class as usize].fetch_sub(1, Ordering::Relaxed);
                 }
@@ -972,6 +1041,9 @@ impl Worker {
             }
         });
         Self {
+            loads,
+            _pdf: pdf,
+            progress,
             tx,
             rx: results,
             pending,
@@ -1022,7 +1094,8 @@ impl Worker {
         {
             return false;
         }
-        if self.tx.send(job).is_err() {
+        let sender = self.loads.as_ref().map(|l| l.sender(&self.tx, class));
+        if sender.as_ref().unwrap_or(&self.tx).send(job).is_err() {
             pending.fetch_sub(1, Ordering::Relaxed);
             return false;
         }
@@ -1040,9 +1113,12 @@ impl Worker {
 
     fn receive(&self, result: WorkResult) -> WorkResult {
         // 加载名额一直占用到界面取走结果，避免待绘制的大图堆积。
-        if matches!(result, WorkResult::Loaded(..) | WorkResult::Thumbnail(..)) {
-            self.pending[WorkClass::Load as usize].fetch_sub(1, Ordering::Relaxed);
-        }
+        let class = match result {
+            WorkResult::Loaded(..) => WorkClass::Load,
+            WorkResult::Thumbnail(..) => WorkClass::Thumbnail,
+            _ => return result,
+        };
+        self.pending[class as usize].fetch_sub(1, Ordering::Relaxed);
         result
     }
 }
@@ -1117,6 +1193,7 @@ struct Ui {
     panel_timer_running: bool,
     session: Session,
     store: Store,
+    reading: ReadingHistory,
     worker: Worker,
     photos: Vec<SavedPhoto>,
     images: BTreeMap<u64, Frame>,
@@ -1173,8 +1250,8 @@ struct Ui {
     /// Ends of the playing video already handled.
     player_ends: u32,
     playback_retry: PlaybackRetry,
-    /// Poster frames of a video whose page shows the player's pictures.
-    posters: BTreeMap<u64, Frame>,
+    /// 有条目表示已切换到播放帧，None 表示封面尚未到达或已在最小化时释放。
+    posters: BTreeMap<u64, Option<Frame>>,
     /// Pictures whose pixels changed since the last render (video frames).
     fresh: BTreeSet<u64>,
     /// When the bar's time and progress last refreshed.
@@ -1303,6 +1380,7 @@ fn ui_main(inbox: Sender<Msg>, shared: Arc<Shared>, ready: Sender<Result<isize>>
             boundary: None,
             panel_timer_running: false,
             session: Session::new(),
+            reading: ReadingHistory::load(store.data_dir()),
             store,
             worker,
             photos: vec![],
@@ -1891,10 +1969,21 @@ unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_TABLET_QUERYSYSTEMGESTURESTATUS => LRESULT(TABLET_GESTURES_OFF),
-            WM_KEYDOWN if wp.0 == usize::from(VK_ESCAPE.0) => {
+            WM_KEYDOWN => {
                 let mut closed = false;
                 with_ui(|ui| {
-                    closed = ui.model.close_info_dialog();
+                    if let Some(cmd) = ui.model.pdf_keyboard(wp.0) {
+                        if let Some(cmd) = cmd {
+                            ui.command(hwnd, cmd);
+                            ui.snapshot.changed();
+                            ui.sync_model();
+                            ui.ensure_images();
+                        }
+                        ui.invalidate(hwnd);
+                        closed = true;
+                        return;
+                    }
+                    closed = wp.0 == usize::from(VK_ESCAPE.0) && ui.model.close_info_dialog();
                     if closed {
                         ui.overlay = None;
                         ui.invalidate(hwnd);
@@ -2195,6 +2284,9 @@ impl Ui {
         self.countdown = None;
         self.current = None;
         self.shared.frame.lock().unwrap().take();
+        self.worker.progress.end_session(self.generation);
+        crate::pdf::trim();
+        crate::video::trim_posters();
         self.photos.clear();
         self.images.clear();
         self.thumbnails.clear();
@@ -2289,7 +2381,10 @@ impl Ui {
             self.model
                 .add_pdf(self.photos.len(), photo.id, photo.page_count());
         }
-        self.model.photo_rows.push(photo_row(&photo));
+        self.model.append_row(photo_row(&photo));
+        if let Some(page) = self.reading.page(&photo) {
+            self.model.restore_pdf(self.photos.len(), page);
+        }
         if let Some((id, duration)) = video_length(&photo) {
             self.model.video_durations.insert(id, duration);
         }
@@ -2304,6 +2399,11 @@ impl Ui {
                 .enumerate()
                 .filter_map(|(row, p)| p.pdf.as_ref().map(|_| (row, p.id, p.page_count()))),
         );
+        for (row, photo) in self.photos.iter().enumerate() {
+            if let Some(page) = self.reading.page(photo) {
+                self.model.restore_pdf(row, page);
+            }
+        }
         self.model.video_durations = self.photos.iter().filter_map(video_length).collect();
     }
     fn sync_model(&mut self) {
@@ -2508,7 +2608,10 @@ impl Ui {
         let Source::Photo(id) = self.session.current().source else {
             return None;
         };
-        self.photos.iter().find(|p| p.id == id && p.is_video())
+        self.model
+            .entity_row(id)
+            .and_then(|row| self.photos.get(row))
+            .filter(|p| p.is_video())
     }
     /// Open a player when a video page is shown and stop it when the page is
     /// left (Video.Unloaded): coming back starts from the beginning.
@@ -2552,9 +2655,21 @@ impl Ui {
     }
     /// Put the poster frame back on a video's page.
     fn show_poster(&mut self, id: u64) {
-        if let Some(poster) = self.posters.remove(&id) {
-            self.images.insert(id, poster);
-            self.fresh.insert(id);
+        match self.posters.remove(&id) {
+            Some(Some(poster)) => {
+                self.images.insert(id, poster);
+                self.fresh.insert(id);
+            }
+            Some(None) => {
+                self.images.remove(&id);
+                if let Renderer::D2d(r) = &mut self.renderer {
+                    r.photos.remove(&id);
+                }
+                if self.player.is_some() {
+                    self.ensure_images();
+                }
+            }
+            None => {}
         }
     }
     /// 播放按钮随画面中心移动，大小固定。
@@ -2575,6 +2690,7 @@ impl Ui {
         };
         let id = *id;
         let status = player.status();
+        let warning = player.take_warning();
         let frame = player.take_frame();
         let Some(media) = &mut self.model.media else {
             return;
@@ -2606,6 +2722,7 @@ impl Ui {
         {
             self.playback_retry = PlaybackRetry::Used;
             media.recovered(resume);
+            player.set_rate(media.rate);
             if resume {
                 player.play();
             }
@@ -2620,14 +2737,21 @@ impl Ui {
         } else if let Some(frame) = frame
             && media.shows_frame()
         {
-            if !self.posters.contains_key(&id)
-                && let Some(poster) = self.images.remove(&id)
-            {
-                self.posters.insert(id, poster);
+            self.posters
+                .entry(id)
+                .or_insert_with(|| self.images.remove(&id));
+            if media.state == crate::ui::PlayState::Pause && !media.dragging() {
+                media.position = status.position;
             }
             self.images.insert(id, frame_of(frame));
             self.fresh.insert(id);
             changed = true;
+        }
+        if let Some((text, rate)) = warning {
+            if let Some(bar) = self.model.media.as_mut() {
+                bar.rate = rate;
+            }
+            self.toast(hwnd, text);
         }
         if changed {
             self.invalidate(hwnd);
@@ -2645,6 +2769,8 @@ impl Ui {
                 A::Pause => player.pause(),
                 A::Seek(s) => player.seek(s),
                 A::Volume(v) => player.set_volume(v),
+                A::Rate(rate) => player.set_rate(rate),
+                A::Step(forward) => player.step(forward),
                 A::Retry => self.retry_player(true),
             }
         }
@@ -2966,17 +3092,13 @@ impl Ui {
                     }
                     match result {
                         Ok(frame) => {
-                            if self.minimized && self.player.as_ref().is_none_or(|(p, _)| *p != id)
-                            {
+                            if self.minimized {
                                 continue;
                             }
                             // A video already playing keeps its picture; the
                             // poster waits for it to stop.
-                            let playing = self.player.as_ref().is_some_and(|(p, _)| *p == id)
-                                && self.model.media.as_ref().is_some_and(|m| m.shows_frame())
-                                && self.images.contains_key(&id);
-                            if playing {
-                                self.posters.insert(id, frame);
+                            if let Some(poster) = self.posters.get_mut(&id) {
+                                *poster = Some(frame);
                             } else {
                                 self.images.insert(id, frame);
                                 self.fresh.insert(id);
@@ -2984,7 +3106,11 @@ impl Ui {
                         }
                         Err(e) => {
                             self.failed_images.insert(id);
-                            let text = match self.photos.iter().find(|p| p.contains_id(id)) {
+                            let text = match self
+                                .model
+                                .entity_row(id)
+                                .and_then(|row| self.photos.get(row))
+                            {
                                 Some(p) if p.pdf.is_some() => {
                                     format!("无法读取 PDF 第 {} 页：{e}", id - p.id + 1)
                                 }
@@ -3081,7 +3207,11 @@ impl Ui {
         ids.dedup();
         self.images.retain(|id, _| ids.contains(id));
         for id in ids {
-            let Some(p) = self.photos.iter().find(|p| p.contains_id(id)) else {
+            let Some(p) = self
+                .model
+                .entity_row(id)
+                .and_then(|row| self.photos.get(row))
+            else {
                 continue;
             };
             let cached_static_photo = !p.is_video()
@@ -3108,7 +3238,10 @@ impl Ui {
             if !self.thumbnails.contains_key(&id)
                 && !self.loading_thumbnails.contains(&id)
                 && !self.failed_thumbnails.contains(&id)
-                && let Some(p) = self.photos.iter().find(|p| p.contains_id(id))
+                && let Some(p) = self
+                    .model
+                    .entity_row(id)
+                    .and_then(|row| self.photos.get(row))
                 && self
                     .worker
                     .submit(Job::Thumbnail(self.generation, PhotoRequest::new(p, id)))
@@ -3122,6 +3255,19 @@ impl Ui {
             return;
         }
         self.poll_photo(hwnd);
+        let progress = self
+            .worker
+            .progress
+            .current
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|t| t.generation == self.generation)
+            .and_then(tasks::Transfer::display);
+        if progress != self.model.import_progress {
+            self.model.import_progress = progress;
+            self.invalidate(hwnd);
+        }
         // ShowWindow 也会重入窗口过程，借用 Ui 时可能错过同步的 WM_SIZE。
         let iconic = unsafe { IsIconic(hwnd) }.as_bool();
         if iconic != self.minimized {
@@ -3223,7 +3369,10 @@ impl Ui {
                 DeviceCommand::SoftwareFocus(self.store.settings().software_focus, updated)
             }
             SettingChange::Enhance(f, on) => {
-                *self.shared.enhancement.lock().unwrap().switch(*f) = *on;
+                let mut live = self.shared.enhancement.lock().unwrap();
+                let mut options = live.requested();
+                *options.switch(*f) = *on;
+                live.configure(options);
                 return;
             }
             SettingChange::AutoDenoise(enabled) => {
@@ -3493,6 +3642,7 @@ impl Ui {
             return;
         }
         match cmd {
+            CancelImport => self.worker.progress.cancel(self.generation),
             Minimize => unsafe {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
             },
@@ -3562,6 +3712,19 @@ impl Ui {
                     }
                 } else {
                     self.session.set_source(Source::Photo(id));
+                    if let Some(row) = self.model.entity_row(id)
+                        && let Some(photo) = self.photos.get(row)
+                        && photo.pdf.is_some()
+                    {
+                        let page = (id - photo.id) as u32 + 1;
+                        self.model.restore_pdf(row, page);
+                        if self.reading.record(photo, page) {
+                            let _ = self
+                                .worker
+                                .recovery_tx
+                                .send(RecoveryJob::Reading(self.reading.clone()));
+                        }
+                    }
                 }
             }
             ReturnLive => self.session.set_source(Source::Live),
@@ -3593,7 +3756,11 @@ impl Ui {
                 }
             }
             DeletePhoto(id) => {
-                let Some(photo) = self.photos.iter().find(|p| p.contains_id(id)) else {
+                let Some(photo) = self
+                    .model
+                    .entity_row(id)
+                    .and_then(|row| self.photos.get(row))
+                else {
                     return;
                 };
                 let id = photo.id;
@@ -3621,7 +3788,10 @@ impl Ui {
             }
             ExportPhoto => {
                 if let Some(id) = self.model.selected_photo
-                    && let Some(p) = self.photos.iter().find(|p| p.contains_id(id))
+                    && let Some(p) = self
+                        .model
+                        .entity_row(id)
+                        .and_then(|row| self.photos.get(row))
                 {
                     let request = PhotoRequest::new(p, id);
                     let name = request.export_name(p);
@@ -3677,7 +3847,11 @@ impl Ui {
                 if self.whiteboard_busy {
                     self.toast(hwnd, "正在发送到希沃白板");
                 } else if let Some(id) = self.model.selected_photo {
-                    if let Some(photo) = self.photos.iter().find(|p| p.contains_id(id)) {
+                    if let Some(photo) = self
+                        .model
+                        .entity_row(id)
+                        .and_then(|row| self.photos.get(row))
+                    {
                         if self
                             .worker
                             .submit(Job::Send(self.generation, PhotoRequest::new(photo, id)))
@@ -3875,14 +4049,18 @@ impl Ui {
                     return Some((*width, *height));
                 }
                 // PDF 的不同页面可能横竖混排，仅首页能预用文档登记尺寸。
-                self.photos.iter().find(|p| p.id == id).map(|p| {
-                    if p.is_video() {
-                        // 视频海报和播放帧采用固定画布，登记尺寸来自源视频。
-                        crate::video::PAGE
-                    } else {
-                        (p.width, p.height)
-                    }
-                })
+                self.model
+                    .entity_row(id)
+                    .and_then(|row| self.photos.get(row))
+                    .filter(|p| p.id == id)
+                    .map(|p| {
+                        if p.is_video() {
+                            // 视频海报和播放帧采用固定画布，登记尺寸来自源视频。
+                            crate::video::PAGE
+                        } else {
+                            (p.width, p.height)
+                        }
+                    })
             }),
         };
         size.filter(|&(w, h)| w > 0 && h > 0)
@@ -4144,9 +4322,13 @@ impl Ui {
             return;
         }
         self.minimized = true;
+        crate::pdf::trim();
+        crate::video::trim_posters();
+        for poster in self.posters.values_mut() {
+            *poster = None;
+        }
         self.renderer = Renderer::Gdi { retry_at: None };
-        self.images
-            .retain(|id, _| self.player.as_ref().is_some_and(|(p, _)| p == id));
+        self.images.retain(|id, _| self.posters.contains_key(id));
         self.thumbnails.clear();
         self.upload = false;
         self.frame_at = None;
@@ -4265,9 +4447,10 @@ impl Ui {
                     .get(id)
                     .is_some_and(|(bitmap, _, _)| bitmap.is_some())
                     || self
-                        .photos
-                        .iter()
-                        .any(|photo| photo.id == *id && photo.is_video())
+                        .model
+                        .entity_row(*id)
+                        .and_then(|row| self.photos.get(row))
+                        .is_some_and(SavedPhoto::is_video)
             });
             if let Some((started, presented)) = paint {
                 let took = presented.duration_since(started);
@@ -4337,6 +4520,19 @@ impl Ui {
         self.advance_panel();
         self.place_play_button();
         let upload = std::mem::take(&mut self.upload);
+        if upload
+            && self.scan.is_none()
+            && !self.frozen
+            && shows_live(&self.session)
+            && self
+                .shared
+                .enhancement
+                .lock()
+                .unwrap()
+                .painted(Instant::now(), self.refresh_hz)
+        {
+            self.toast(hwnd, "当前设备画面卡顿，建议降低摄像头分辨率");
+        }
         if matches!(self.renderer, Renderer::D2d(_)) {
             self.present(upload);
             if matches!(self.renderer, Renderer::D2d(_)) {
@@ -7310,6 +7506,9 @@ mod worker_queue_tests {
         let (_out, rx) = channel();
         let (recovery_tx, _recovery_rx) = channel();
         let worker = Worker {
+            loads: None,
+            _pdf: crate::pdf::cache(),
+            progress: Arc::default(),
             tx,
             rx,
             pending: Arc::default(),
@@ -7343,7 +7542,13 @@ mod worker_queue_tests {
         };
 
         assert!(worker.submit(Job::Thumbnail(1, PhotoRequest::new(&photo, photo.id))));
-        assert!(!worker.submit(Job::Load(1, PhotoRequest::new(&photo, photo.id))));
+        assert!(worker.submit(Job::Thumbnail(1, PhotoRequest::new(&photo, photo.id))));
+        assert!(!worker.submit(Job::Thumbnail(1, PhotoRequest::new(&photo, photo.id))));
+        assert!(worker.submit(Job::Load(1, PhotoRequest::new(&photo, photo.id))));
+        for _ in 0..3 {
+            assert!(worker.submit(Job::Import(1, vec![])));
+        }
+        assert!(!worker.submit(Job::Import(1, vec![])));
         for _ in 0..3 {
             assert!(worker.submit(save(PhotoOrigin::Capture)));
         }
@@ -7351,7 +7556,7 @@ mod worker_queue_tests {
         assert!(worker.submit(save(PhotoOrigin::Scan(9))));
         assert!(!worker.submit(save(PhotoOrigin::Scan(10))));
         assert!(worker.submit(Job::ForgetRemoved(1, HashSet::new())));
-        assert_eq!(queued.try_iter().count(), 6);
+        assert_eq!(queued.try_iter().count(), 11);
     }
 }
 

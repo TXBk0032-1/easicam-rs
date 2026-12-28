@@ -97,6 +97,39 @@ impl VideoReader {
         Ok(())
     }
 
+    // 可变帧率视频按实际样本时间戳逐帧定位，不能直接加减固定帧间隔。
+    pub(super) fn adjacent_pts(&mut self, current: i64, forward: bool) -> io::Result<i64> {
+        let deadline = Instant::now() + WAIT;
+        let mut distance = if forward { 0 } else { 10_000_000 };
+        loop {
+            let start = current.saturating_sub(distance).max(0);
+            self.seek(start)?;
+            let mut previous = None;
+            while Instant::now() < deadline {
+                let (flags, pts, sample) = read_sample(&self.reader, STREAM, "读取逐帧时间失败")?;
+                if sample.is_some() {
+                    if forward && pts > current {
+                        return Ok(pts);
+                    }
+                    if !forward && pts >= current {
+                        break;
+                    }
+                    previous = Some(pts);
+                }
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(failed("读取逐帧时间超时"));
+            }
+            if forward || previous.is_some() || start == 0 {
+                return Ok(previous.unwrap_or(current));
+            }
+            distance = distance.saturating_mul(2);
+        }
+    }
+
     pub(super) fn next_frame(&mut self) -> io::Result<Option<(i64, Pixels)>> {
         let deadline = Instant::now() + WAIT;
         let mut before_target = None;

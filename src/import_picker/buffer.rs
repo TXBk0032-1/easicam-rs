@@ -1,17 +1,17 @@
 //! 只在导入窗口所在的 UI 线程使用。窗口销毁时释放内存 DC 和选入的位图。
-use super::super::style::shrink;
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::*;
 
 #[derive(Default)]
 pub struct Buffer {
-    dc: HDC,
+    pub(super) dc: HDC,
     bitmap: HBITMAP,
     previous: HGDIOBJ,
     capacity: (i32, i32),
 }
 
 impl Buffer {
-    fn prepare(&mut self, target: HDC, width: i32, height: i32, smooth: bool) -> bool {
+    pub(super) fn prepare(&mut self, target: HDC, width: i32, height: i32, smooth: bool) -> bool {
         // 按物理像素分块扩容。拖动时只使用所需区域，不拉伸上一帧。
         let scale = if smooth { 2 } else { 1 };
         let (w, h) = (width * scale, height * scale);
@@ -60,16 +60,47 @@ impl Buffer {
                 || (SetMapMode(dc, MM_ANISOTROPIC) != 0
                     && SetWindowExtEx(dc, 1, 1, None).as_bool()
                     && SetViewportExtEx(dc, 2, 2, None).as_bool());
-            if ready {
+            // 目标 DC 的裁剪区由 BeginPaint 设置，内存 DC 需要显式同步。
+            let mut clip = RECT::default();
+            GetClipBox(target, &mut clip);
+            let (x, y) = (clip.left.max(0), clip.top.max(0));
+            let (right, bottom) = (clip.right.min(width), clip.bottom.min(height));
+            let (w, h) = (right - x, bottom - y);
+            if ready && w > 0 && h > 0 {
+                IntersectClipRect(dc, x, y, right, bottom);
                 draw(dc);
             }
             if !RestoreDC(dc, saved).as_bool() || !ready {
                 return false;
             }
+            if w <= 0 || h <= 0 {
+                return true;
+            }
             if smooth {
-                shrink(dc, target, width, height)
+                let saved = SaveDC(target);
+                if saved == 0 {
+                    return false;
+                }
+                SetStretchBltMode(target, HALFTONE);
+                let _ = SetBrushOrgEx(target, 0, 0, None);
+                let copied = StretchBlt(
+                    target,
+                    x,
+                    y,
+                    w,
+                    h,
+                    Some(dc),
+                    x * 2,
+                    y * 2,
+                    w * 2,
+                    h * 2,
+                    SRCCOPY,
+                )
+                .as_bool();
+                let _ = RestoreDC(target, saved);
+                copied
             } else {
-                BitBlt(target, 0, 0, width, height, Some(dc), 0, 0, SRCCOPY).is_ok()
+                BitBlt(target, x, y, w, h, Some(dc), x, y, SRCCOPY).is_ok()
             }
         }
     }
@@ -94,6 +125,39 @@ impl Drop for Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repaint_is_limited_to_invalid_region() {
+        let mut target = Buffer::default();
+        let mut buffer = Buffer::default();
+        unsafe {
+            let screen = GetDC(None);
+            let ready = target.prepare(screen, 100, 60, false);
+            ReleaseDC(None, screen);
+            assert!(ready);
+            let _ = PatBlt(target.dc, 0, 0, 100, 60, BLACKNESS);
+            IntersectClipRect(target.dc, 10, 20, 40, 45);
+            for smooth in [false, true] {
+                assert!(buffer.render(target.dc, 100, 60, smooth, |dc| {
+                    let mut clip = RECT::default();
+                    GetClipBox(dc, &mut clip);
+                    assert_eq!(
+                        clip,
+                        RECT {
+                            left: 10,
+                            top: 20,
+                            right: 40,
+                            bottom: 45
+                        }
+                    );
+                    let _ = PatBlt(dc, 0, 0, 100, 60, WHITENESS);
+                }));
+            }
+            SelectClipRgn(target.dc, None);
+            assert_eq!(GetPixel(target.dc, 20, 40).0, 0x00ff_ffff);
+            assert_eq!(GetPixel(target.dc, 45, 40).0, 0);
+        }
+    }
 
     #[test]
     fn scrolling_reuses_bitmap_and_restores_dc_between_frames() {

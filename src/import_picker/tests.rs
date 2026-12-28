@@ -78,9 +78,12 @@ fn grid_and_fixed_controls_fit_at_multiple_dpi() {
     }
 }
 
-struct TestOwner(HWND, PathBuf);
+// 同一桌面上的模拟长按会争夺鼠标捕获，串行运行拥有原生窗口的场景。
+static PICKER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+struct TestOwner(HWND, PathBuf, std::sync::MutexGuard<'static, ()>);
 impl Drop for TestOwner {
     fn drop(&mut self) {
+        let _held = &self.2;
         close();
         unsafe {
             let _ = DestroyWindow(self.0);
@@ -177,7 +180,11 @@ fn test_owner() -> Result<TestOwner> {
             None,
         )?
     };
-    Ok(TestOwner(owner, root))
+    Ok(TestOwner(
+        owner,
+        root,
+        PICKER_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
+    ))
 }
 
 #[cfg(not(target_vendor = "win7"))]

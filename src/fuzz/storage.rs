@@ -312,7 +312,7 @@ fn photos_behind_a_junction_are_deleted_or_the_delete_fails() {
     {
         let mut state = store.state.lock().unwrap();
         let today = ZonedDateTime::now().date() + jiff::Span::new().days(400);
-        let _ = cleanup_expired(&mut state.registry, Some(180), today);
+        let _ = cleanup_expired(Arc::make_mut(&mut state.registry), Some(180), today);
         let registered = state.registry.photos.iter().any(|p| p.id == old.id);
         if !registered && old.path.exists() {
             problems.push("保留期清理把照片从登记中去掉了，文件却仍在".into());
@@ -552,12 +552,18 @@ fn a_junction_below_the_photo_folder_is_never_followed() {
         inferred: false,
         retention_start: None,
     };
-    store.state.lock().unwrap().registry.photos.push(entry);
+    Arc::make_mut(&mut store.state.lock().unwrap().registry)
+        .photos
+        .push(entry);
     let deleted = store.delete_photo(7);
     let still = victim.exists();
     {
         let mut state = store.state.lock().unwrap();
-        let _ = cleanup_expired(&mut state.registry, Some(180), ZonedDateTime::now().date());
+        let _ = cleanup_expired(
+            Arc::make_mut(&mut state.registry),
+            Some(180),
+            ZonedDateTime::now().date(),
+        );
         assert!(
             state.registry.photos.iter().any(|p| p.id == 7),
             "cleanup forgot a photo it did not delete"
@@ -691,14 +697,14 @@ fn expired_photos_on_a_missing_photo_folder_are_cleaned_up_once_it_is_back() {
     fs::rename(&settings.photo_dir, &unplugged).unwrap();
     let kept = {
         let mut state = store.state.lock().unwrap();
-        let cleaned = cleanup_expired(&mut state.registry, Some(180), later);
+        let cleaned = cleanup_expired(Arc::make_mut(&mut state.registry), Some(180), later);
         cleaned.is_ok() && state.registry.photos.iter().any(|p| p.id == old.id)
     };
     let refused = store.delete_photo(old.id).is_err();
     fs::rename(&unplugged, &settings.photo_dir).unwrap();
     let (removed, forgotten) = {
         let mut state = store.state.lock().unwrap();
-        let cleaned = cleanup_expired(&mut state.registry, Some(180), later);
+        let cleaned = cleanup_expired(Arc::make_mut(&mut state.registry), Some(180), later);
         (
             cleaned.is_ok() && !old.path.exists(),
             state.registry.photos.iter().all(|p| p.id != old.id),

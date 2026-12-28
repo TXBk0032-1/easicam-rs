@@ -8,6 +8,8 @@ pub(super) struct Stack {
     pub id: u64,
     pub pages: u32,
     pub expanded: bool,
+    before: usize,
+    resume: u32,
 }
 
 impl Stack {
@@ -28,7 +30,18 @@ impl Stack {
 impl Model {
     #[cfg(any(windows, test))]
     pub(crate) fn add_pdf(&mut self, row: usize, id: u64, pages: u32) {
+        if self.photo_index.is_empty() && row != 0 {
+            self.photo_index = self
+                .photo_rows
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.0, i))
+                .collect();
+        }
+        self.photo_index.insert(id, row);
         self.pdf_stacks.push(Stack {
+            before: self.pdf_extra(),
+            resume: 1,
             row,
             id,
             pages: pages.max(1),
@@ -38,20 +51,21 @@ impl Model {
 
     #[cfg(any(windows, test))]
     pub(crate) fn sync_pdfs(&mut self, docs: impl Iterator<Item = (usize, u64, u32)>) {
-        let opened: std::collections::BTreeSet<_> = self
-            .pdf_stacks
+        self.photo_index = self
+            .photo_rows
             .iter()
-            .filter(|s| s.expanded)
-            .map(|s| s.id)
+            .enumerate()
+            .map(|(i, p)| (p.0, i))
             .collect();
-        self.pdf_stacks = docs
-            .map(|(row, id, pages)| Stack {
-                row,
-                id,
-                pages: pages.max(1),
-                expanded: opened.contains(&id),
-            })
-            .collect();
+        let old: BTreeMap<_, _> = self.pdf_stacks.drain(..).map(|s| (s.id, s)).collect();
+        for (row, id, pages) in docs {
+            self.add_pdf(row, id, pages);
+            if let Some(prev) = old.get(&id) {
+                let stack = self.pdf_stacks.last_mut().unwrap();
+                stack.expanded = prev.expanded;
+                stack.resume = prev.resume.min(stack.pages);
+            }
+        }
     }
 
     #[cfg(any(windows, test))]
@@ -81,67 +95,122 @@ impl Model {
         }
     }
 
-    pub(super) fn pdf_for(&self, id: u64) -> Option<Stack> {
-        self.pdf_stacks
-            .iter()
-            .copied()
-            .find(|stack| stack.contains(id))
+    // 只索引实体文件。一个 PDF 的页码使用连续 ID，无须为每页建立一条记录。
+    #[cfg(any(windows, test))]
+    pub(crate) fn append_row(&mut self, row: (u64, String)) {
+        self.photo_index.insert(row.0, self.photo_rows.len());
+        self.photo_rows.push(row);
     }
 
-    /// 相册从下往上排列，文档内反向映射，让第一页在上、末页在下。
-    pub(super) fn visible_photo(&self, mut index: usize) -> Option<u64> {
-        for stack in &self.pdf_stacks {
-            if index < stack.row {
-                break;
+    pub(crate) fn entity_row(&self, id: u64) -> Option<usize> {
+        if let Some((&base, &row)) = self.photo_index.range(..=id).next_back() {
+            if base == id {
+                return Some(row);
             }
-            let extra = stack.extra();
-            if index - stack.row <= extra {
-                return stack.id.checked_add((extra - (index - stack.row)) as u64);
-            }
-            index -= extra;
+            return self.stack_at(row).filter(|s| s.contains(id)).map(|s| s.row);
         }
-        self.photo_rows.get(index).map(|(id, _)| *id)
+        // 仅在调用方直接提供了尚未登记的显示行时使用。
+        self.photo_index
+            .is_empty()
+            .then(|| self.photo_rows.iter().position(|p| p.0 == id))
+            .flatten()
+    }
+
+    fn stack_at(&self, row: usize) -> Option<Stack> {
+        self.pdf_stacks
+            .binary_search_by_key(&row, |s| s.row)
+            .ok()
+            .map(|i| self.pdf_stacks[i])
+    }
+
+    pub(super) fn pdf_for(&self, id: u64) -> Option<Stack> {
+        if self.pdf_stacks.is_empty() {
+            return None;
+        }
+        self.stack_at(self.entity_row(id)?)
+    }
+
+    pub(super) fn pdf_extra(&self) -> usize {
+        self.pdf_stacks.last().map_or(0, |s| s.before + s.extra())
+    }
+
+    fn preceding_stack(&self, index: usize) -> Option<Stack> {
+        let n = self
+            .pdf_stacks
+            .partition_point(|s| s.row + s.before <= index);
+        n.checked_sub(1).map(|i| self.pdf_stacks[i])
+    }
+
+    pub(super) fn physical_row(&self, index: usize) -> usize {
+        self.preceding_stack(index).map_or(index, |s| {
+            (index - s.before).saturating_sub(s.extra()).max(s.row)
+        })
+    }
+
+    pub(super) fn visible_photo(&self, index: usize) -> Option<u64> {
+        if let Some(s) = self.preceding_stack(index) {
+            let offset = index - s.before - s.row;
+            if offset <= s.extra() {
+                return s.id.checked_add((s.extra() - offset) as u64);
+            }
+            return self
+                .photo_rows
+                .get(index - s.before - s.extra())
+                .map(|p| p.0);
+        }
+        self.photo_rows.get(index).map(|p| p.0)
     }
 
     pub(super) fn photo_position(&self, id: u64) -> Option<usize> {
-        let mut extra = 0;
-        for stack in &self.pdf_stacks {
-            if stack.contains(id) {
-                let offset = if stack.expanded {
-                    stack.extra() - (id - stack.id) as usize
-                } else {
-                    0
-                };
-                return Some(stack.row + extra + offset);
-            }
-            extra += stack.extra();
+        let row = self.entity_row(id)?;
+        let n = self.pdf_stacks.partition_point(|s| s.row < row);
+        if let Some(stack) = self.pdf_stacks.get(n).filter(|s| s.row == row) {
+            let offset = if stack.expanded {
+                stack.extra() - (id - stack.id) as usize
+            } else {
+                0
+            };
+            return Some(row + stack.before + offset);
         }
-        let row = self.photo_rows.iter().position(|(p, _)| *p == id)?;
         Some(
             row + self
                 .pdf_stacks
-                .iter()
-                .take_while(|s| s.row < row)
-                .map(|s| s.extra())
-                .sum::<usize>(),
+                .get(n)
+                .map_or_else(|| self.pdf_extra(), |s| s.before),
         )
     }
 
-    pub(super) fn toggle_pdf(&mut self, id: u64, expand: bool) {
-        let Some(stack) = self.pdf_stacks.iter_mut().find(|s| s.contains(id)) else {
-            return;
-        };
-        stack.expanded = expand;
-        let target = self
+    #[cfg(any(windows, test))]
+    pub(crate) fn restore_pdf(&mut self, row: usize, page: u32) {
+        if let Ok(i) = self.pdf_stacks.binary_search_by_key(&row, |s| s.row) {
+            let s = &mut self.pdf_stacks[i];
+            s.resume = page.clamp(1, s.pages);
+        }
+    }
+
+    pub(super) fn toggle_pdf(&mut self, id: u64, expand: bool) -> Option<Command> {
+        let row = self.entity_row(id)?;
+        let i = self.pdf_stacks.binary_search_by_key(&row, |s| s.row).ok()?;
+        self.pdf_stacks[i].expanded = expand;
+        let stack = self.pdf_stacks[i];
+        let mut extra = stack.before + stack.extra();
+        for next in &mut self.pdf_stacks[i + 1..] {
+            next.before = extra;
+            extra += next.extra();
+        }
+        let current = self
             .selected_photo
-            .filter(|&selected| stack.contains(selected))
-            .unwrap_or(stack.id);
+            .filter(|&selected| stack.contains(selected));
+        let target = current.unwrap_or_else(|| stack.id + u64::from(stack.resume - 1));
         if let Some(index) = self.photo_position(target) {
             self.scroll_into_view(index);
         }
         self.hover = None;
+        if expand && current.is_none() && stack.resume > 1 && !self.compare {
+            return self.run(Command::Photo(target));
+        }
+        None
     }
-
     pub(super) fn pdf_layout(&self, row: Rect, stack: Stack) -> PageLayout {
         let sm = self.sidebar_metrics();
         let rect = self.photo_thumbnail_rect(row);
@@ -302,4 +371,231 @@ fn short_title(title: &str, limit: f32) -> String {
         }
     }
     title.to_owned()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Key {
+    Previous,
+    Next,
+    Jump,
+    Digit(u32),
+    Delete,
+    Go,
+    Close,
+}
+
+impl Model {
+    pub(super) fn active_pdf(&self) -> Option<(Stack, u32)> {
+        if self.compare || self.scan.is_some() {
+            return None;
+        }
+        let id = self.selected_photo?;
+        let stack = self.pdf_for(id)?;
+        Some((stack, (id - stack.id) as u32 + 1))
+    }
+
+    pub(super) fn page_buttons(&self, r: Rect) -> [(Key, Rect); 3] {
+        let w = r.w * 0.27;
+        [
+            (Key::Previous, Rect::new(r.x, r.y, w, r.h)),
+            (Key::Jump, Rect::new(r.x + w, r.y, r.w - 2. * w, r.h)),
+            (Key::Next, Rect::new(r.right() - w, r.y, w, r.h)),
+        ]
+    }
+
+    pub(super) fn draw_page_buttons(&self, c: &mut dyn Canvas, rect: Rect, page: u32, pages: u32) {
+        for (key, r) in self.page_buttons(rect) {
+            let enabled = match key {
+                Key::Previous => page > 1,
+                Key::Next => page < pages,
+                _ => true,
+            };
+            if enabled {
+                self.highlight(c, Hit::PdfKey(key), r, false);
+            }
+            let ink = if enabled {
+                theme::ICON
+            } else {
+                theme::DISABLED
+            };
+            if key == Key::Jump {
+                let label = format!("{page}/{pages}");
+                let font = (self.metrics.label_size * 1.18).min(r.w / (0.6 * label.len() as f32));
+                if font >= 10. * self.sidebar_metrics().scale {
+                    c.text(&label, r, font, ink);
+                } else {
+                    let mut half = r;
+                    half.h /= 2.;
+                    let font = (self.metrics.label_size * 1.1)
+                        .min(r.w / (0.65 * pages.to_string().len() as f32 + 0.6));
+                    c.text(&page.to_string(), half, font, ink);
+                    half.y += half.h;
+                    c.text(&format!("/{pages}"), half, font, ink);
+                }
+            } else {
+                let x = r.x + r.w * 0.5;
+                let y = r.y + r.h * 0.5;
+                let d = r.w.min(r.h) * 0.18;
+                let a = if key == Key::Previous {
+                    d * 0.58
+                } else {
+                    -d * 0.58
+                };
+                c.polyline(
+                    &[(x + a, y - d), (x - a, y), (x + a, y + d)],
+                    ink,
+                    (d * 0.4).max(1.),
+                );
+            }
+        }
+    }
+
+    fn jump_layout(&self) -> (Rect, [(Key, Rect); 12]) {
+        let m = self.metrics;
+        let top = (self.size.1 - m.item_h - 2. * m.bottom_margin).max(1.);
+        let unit = (self.sidebar_metrics().scale * 54.)
+            .min(top / 5.6)
+            .min(self.size.0 / 4.8);
+        let width = unit * 4.6;
+        let height = unit * 5.5;
+        let rect = Rect::new(
+            (self.size.0 - width - m.side_margin).max(0.),
+            top - height,
+            width,
+            height,
+        );
+        let keys = std::array::from_fn(|i| {
+            let key = match i {
+                9 => Key::Delete,
+                10 => Key::Digit(0),
+                11 => Key::Go,
+                n => Key::Digit(n as u32 + 1),
+            };
+            (
+                key,
+                Rect::new(
+                    rect.x + unit * (0.2 + (i % 3) as f32 * 1.4),
+                    rect.y + unit * (1.3 + (i / 3) as f32),
+                    unit * 1.4,
+                    unit,
+                ),
+            )
+        });
+        (rect, keys)
+    }
+
+    pub(super) fn jump_hit(&self, x: f32, y: f32) -> Hit {
+        let (rect, keys) = self.jump_layout();
+        if let Some((key, _)) = keys.into_iter().find(|(_, r)| r.contains(x, y)) {
+            return Hit::PdfKey(key);
+        }
+        if rect.contains(x, y) {
+            Hit::Absorb
+        } else {
+            Hit::PdfKey(Key::Close)
+        }
+    }
+
+    pub(super) fn draw_keypad(&self, c: &mut dyn Canvas, number: u32, pages: u32, page: u32) {
+        let (rect, keys) = self.jump_layout();
+        panel(c, rect, &self.metrics);
+        let unit = keys[0].1.h;
+        let title = if number == 0 {
+            format!("跳转页码    {page} / {pages}")
+        } else {
+            format!("第 {number} 页    共 {pages} 页")
+        };
+        let font = (unit * 0.34).min(rect.w / (title.chars().count() as f32 * 0.83));
+        c.text(
+            &title,
+            Rect::new(rect.x, rect.y, rect.w, 1.3 * unit),
+            font,
+            if number > pages {
+                Color(0xFFB63232)
+            } else {
+                theme::ICON
+            },
+        );
+        for (key, r) in keys {
+            let (text, accent) = match key {
+                Key::Digit(n) => (n.to_string(), false),
+                Key::Delete => ("退格".into(), false),
+                Key::Go => ("跳转".into(), (1..=pages).contains(&number)),
+                _ => unreachable!(),
+            };
+            let bg = if accent {
+                theme::ACCENT
+            } else if self.pressed == Some(Hit::PdfKey(key)) {
+                Color(0xFFB7DFFF)
+            } else {
+                Color(0xFFF6F6F6)
+            };
+            c.fill_round_rect(r.inflate(-unit * 0.055), self.metrics.radius, bg);
+            c.text(
+                &text,
+                r,
+                unit * 0.36,
+                if accent {
+                    theme::CHECKED
+                } else if key == Key::Go {
+                    theme::DISABLED
+                } else {
+                    theme::ICON
+                },
+            );
+        }
+    }
+
+    pub(super) fn pdf_press(&mut self, key: Key) -> Option<Command> {
+        let (stack, page) = self.active_pdf()?;
+        self.menu_open = false;
+        self.popup = None;
+        let target = match key {
+            Key::Previous => page.checked_sub(1),
+            Key::Next => page.checked_add(1),
+            Key::Jump => {
+                self.pdf_jump = Some(0);
+                None
+            }
+            Key::Close => {
+                self.pdf_jump = None;
+                None
+            }
+            Key::Digit(n) => {
+                let num = self.pdf_jump?;
+                if num < 10u32.saturating_pow(stack.pages.ilog10()) {
+                    self.pdf_jump = num
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add(n))
+                        .or(Some(num));
+                }
+                None
+            }
+            Key::Delete => {
+                self.pdf_jump = Some(self.pdf_jump? / 10);
+                None
+            }
+            Key::Go => self.pdf_jump,
+        }?;
+        if !(1..=stack.pages).contains(&target) {
+            return None;
+        }
+        self.pdf_jump = None;
+        self.run(Command::Photo(stack.id + u64::from(target - 1)))
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn pdf_keyboard(&mut self, code: usize) -> Option<Option<Command>> {
+        self.pdf_jump?;
+        self.active_pdf()?;
+        let key = match code {
+            0x30..=0x39 => Key::Digit(code as u32 - 0x30),
+            0x60..=0x69 => Key::Digit(code as u32 - 0x60),
+            8 => Key::Delete,
+            13 => Key::Go,
+            27 => Key::Close,
+            _ => return None,
+        };
+        Some(self.pdf_press(key))
+    }
 }

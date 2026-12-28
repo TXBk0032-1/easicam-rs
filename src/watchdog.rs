@@ -171,7 +171,7 @@ impl ServerProcess {
 }
 
 /// 用映像文件的卷号和文件索引验证身份，兼容大小写、长短路径和硬链接。
-fn file_identity(path: &Path) -> io::Result<(u32, u32, u32)> {
+pub(crate) fn file_identity(path: &Path) -> io::Result<(u32, u32, u32)> {
     let file = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .open(path)?;

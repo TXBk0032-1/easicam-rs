@@ -117,7 +117,11 @@ impl LivePlatform {
         settings: crate::storage::Settings,
     ) -> io::Result<Self> {
         let shared = Arc::new(Shared::default());
-        *shared.enhancement.lock().unwrap() = settings.enhancement;
+        shared
+            .enhancement
+            .lock()
+            .unwrap()
+            .configure(settings.enhancement);
         shared
             .auto_denoise
             .store(settings.auto_denoise, Ordering::Release);
@@ -886,6 +890,11 @@ impl Capture {
             keys.select(Some((&dev.link, light)));
         }
         self.epoch = epoch;
+        self.shared
+            .enhancement
+            .lock()
+            .unwrap()
+            .open_stream(cam.native.fps_num, cam.native.fps_den);
         self.cam = Some(cam);
         if saved_focus.is_none() {
             self.wait_for_initial_focus(focus);
@@ -1323,7 +1332,7 @@ impl Capture {
         } else {
             self.denoise = Default::default();
         }
-        let options = *self.shared.enhancement.lock().unwrap();
+        let options = self.shared.enhancement.lock().unwrap().effective();
         if !scanning && options.enabled {
             let start = self.perf.start_timing();
             self.enhancer
