@@ -37,6 +37,9 @@ pub trait Platform {
     fn responsive(&mut self) -> bool {
         true
     }
+    fn ready_for_upgrade(&mut self) -> bool {
+        self.responsive()
+    }
 }
 
 /// When a watched thread last showed it was handling its messages. Shared
@@ -146,7 +149,18 @@ impl<P: Platform> Resident<P> {
                             let _ = req.reply.send(Command::Pong);
                         }
                     }
-                    Command::Pong | Command::Starting | Command::Stopping => {}
+                    Command::Pong
+                    | Command::Starting
+                    | Command::Stopping
+                    | Command::ClassActive => {}
+                    Command::QuitIfIdle => {
+                        // 最小化仍属于正在使用。安装程序不替老师关闭课堂。
+                        if self.machine.window || !self.platform.ready_for_upgrade() {
+                            let _ = req.reply.send(Command::ClassActive);
+                        } else if req.reply.send(Command::Stopping).is_ok() {
+                            break;
+                        }
+                    }
                     Command::Show | Command::ShowDebug | Command::ShowFromWhiteboard => {
                         self.platform
                             .set_perf_logging(req.cmd == Command::ShowDebug);

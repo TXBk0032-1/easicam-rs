@@ -210,6 +210,11 @@ mod win {
             }),
             Some("release") => release_camera()
                 .map(|sent| if sent { "released" } else { "not running" }.to_string()),
+            Some("prepare-upgrade") => match watchdog::prepare_upgrade() {
+                Ok(true) => Ok("ready for upgrade".to_string()),
+                Ok(false) => return ExitCode::from(10),
+                Err(e) => Err(e),
+            },
             Some("quit") => watchdog::quit().map(|sent| {
                 if sent {
                     "resident stopped"
@@ -220,7 +225,7 @@ mod win {
             }),
             _ => {
                 eprintln!(
-                    "usage: easicam [show] [--debug] | easicam -from <en5|en3|en3C|default> | easicam <show-from-whiteboard|resident|status|release|quit>"
+                    "usage: easicam [show] [--debug] | easicam -from <en5|en3|en3C|default> | easicam <show-from-whiteboard|resident|status|release|quit|prepare-upgrade>"
                 );
                 return ExitCode::from(2);
             }

@@ -46,6 +46,29 @@ fn sync(tx: &Sender<Msg>) {
 }
 
 #[test]
+fn upgrade_leaves_the_class_open_and_only_stops_after_hide() {
+    let (tx, rec, handle) = start();
+    let ask = || {
+        let (reply, rx) = channel();
+        tx.send(Msg::Pipe(Request {
+            cmd: Command::QuitIfIdle,
+            reply,
+        }))
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap()
+    };
+    send(&tx, Command::ShowFromWhiteboard);
+    sync(&tx);
+    let before = rec.0.lock().unwrap().clone();
+    assert_eq!(ask(), Command::ClassActive);
+    sync(&tx);
+    assert_eq!(*rec.0.lock().unwrap(), before);
+    send(&tx, Command::Hide);
+    assert_eq!(ask(), Command::Stopping);
+    handle.join().unwrap();
+}
+
+#[test]
 fn release_reply_waits_for_platform_confirmation() {
     struct Barrier {
         entered: Sender<Sender<Command>>,

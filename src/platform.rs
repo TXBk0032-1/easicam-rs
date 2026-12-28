@@ -235,6 +235,14 @@ impl LivePlatform {
 }
 
 impl Platform for LivePlatform {
+    fn ready_for_upgrade(&mut self) -> bool {
+        // HideWindow 通过消息投递，原生对话框可能暂缓实际隐藏。
+        let hwnd = HWND(self.view.handle().raw() as *mut _);
+        self.responsive()
+            && !self.shared.scanning.load(Ordering::Acquire)
+            && !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }.as_bool()
+    }
+
     fn raise_window(&mut self) {
         self.view.handle().post_show(None, self.from_whiteboard);
     }

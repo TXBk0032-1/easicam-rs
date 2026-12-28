@@ -12,10 +12,11 @@
 #endif
 #define AppName "EasiCam 展台"
 #define AppExe "easicam.exe"
+#define ProductId "4E63AD2D-6F1C-48C0-A0A7-3E5BE70723E0"
 
 [Setup]
 ; 升级和卸载通过 AppId 找到已安装的版本。
-AppId={{4E63AD2D-6F1C-48C0-A0A7-3E5BE70723E0}
+AppId={{{#ProductId}}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
@@ -25,6 +26,9 @@ VersionInfoDescription={#AppName} 安装程序
 DefaultDirName={autopf}\EasiCam
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
+DisableWelcomePage=yes
+DisableReadyPage=yes
+DisableDirPage=auto
 ; 默认给所有用户安装，/CURRENTUSER 可免管理员权限给当前用户安装。
 PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=commandline
@@ -37,14 +41,27 @@ SetupIconFile=..\assets\icon\easicam.ico
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName}
 WizardStyle=modern
+WizardSizePercent=100,100
+#if Ver >= EncodeVer(6,7,0)
+WizardSmallImageFile=..\assets\icon\icon-64.png
+#endif
 Compression=lzma2/max
 SolidCompression=yes
-; 先请求常驻进程正常退出，其余占用交给 Restart Manager。
-CloseApplications=yes
+; 禁止 Restart Manager 在授课时自动关闭展台，静默安装也遵循同一规则。
+CloseApplications=no
 RestartApplications=no
 
 [Languages]
 Name: "chinesesimp"; MessagesFile: "ChineseSimplified.isl"
+
+[Messages]
+WizardSelectDir=安装 {#AppName}
+SelectDirDesc=展示实物、批注课件，随时切回希沃白板。
+SelectDirLabel3=安装位置
+SelectDirBrowseLabel=点击「浏览」可更改安装位置。
+WizardSelectTasks=安装选项
+SelectTasksDesc=选择需要的快捷方式和启动选项。
+SelectTasksLabel2=请确认以下选项。
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "快捷方式："
@@ -79,6 +96,96 @@ const
   // 白板 5.2.4.12240 是 32 位程序，只读取机器级 ExePath。
   CameraKey = 'Software\Seewo\EasiCamera';
   BackupKey = 'Software\EasiCam\Whiteboard';
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{{#ProductId}}_is1';
+
+var
+  PreviousDir: String;
+  DesktopChoice, StartupChoice, WhiteboardChoice: TNewCheckBox;
+  FirstInstall, SimpleInstall: Boolean;
+
+function AddChoice(const Text: String; Y: Integer): TNewCheckBox;
+begin
+  Result := TNewCheckBox.Create(WizardForm);
+  Result.Parent := WizardForm.SelectDirPage;
+  Result.SetBounds(0, Y, WizardForm.DirEdit.Width + WizardForm.DirBrowseButton.Width,
+    ScaleY(21));
+  Result.Caption := Text;
+end;
+
+procedure InitializeWizard;
+var
+  Y, I: Integer;
+  Note: TNewStaticText;
+begin
+  RegQueryStringValue(HKA, UninstallKey, 'InstallLocation', PreviousDir);
+  FirstInstall := PreviousDir = '';
+  SimpleInstall := FirstInstall and not WizardSilent;
+  // 显式部署参数交由原生任务页处理，保留命令行和应答文件的选择。
+  for I := 1 to ParamCount do
+    if (Pos('/TASKS=', Uppercase(ParamStr(I))) = 1) or
+       (Pos('/MERGETASKS=', Uppercase(ParamStr(I))) = 1) or
+       (Pos('/LOADINF=', Uppercase(ParamStr(I))) = 1) then
+      SimpleInstall := False;
+  if not SimpleInstall then Exit;
+
+  // 沿用 Inno 的目录控件和校验；命令行部署仍使用 [Tasks]。
+  if IsAdminInstallMode then
+    WizardForm.SelectDirLabel.Caption := '安装位置（所有用户）'
+  else
+    WizardForm.SelectDirLabel.Caption := '安装位置（仅当前用户）';
+  WizardForm.SelectDirBrowseLabel.Visible := False;
+  WizardForm.DirEdit.Top := WizardForm.SelectDirBrowseLabel.Top;
+  WizardForm.DirBrowseButton.Top := WizardForm.DirEdit.Top - ScaleY(1);
+  Y := WizardForm.DirEdit.Top + WizardForm.DirEdit.Height + ScaleY(22);
+  DesktopChoice := AddChoice('创建桌面快捷方式', Y);
+  DesktopChoice.Checked := True;
+  StartupChoice := AddChoice('登录 Windows 时在后台启动，方便快速打开展台', Y + ScaleY(30));
+  if IsAdminInstallMode then
+  begin
+    WhiteboardChoice := AddChoice('从希沃白板 5 的「展台」打开 EasiCam', Y + ScaleY(60));
+    Note := TNewStaticText.Create(WizardForm);
+    Note.Parent := WizardForm.SelectDirPage;
+    Note.AutoSize := False;
+    Note.WordWrap := True;
+    Note.SetBounds(ScaleX(17), Y + ScaleY(82), WizardForm.SelectDirPage.Width - ScaleX(20), ScaleY(34));
+    Note.Font.Color := clGrayText;
+    Note.Caption := '保留原版展台。卸载 EasiCam 时会恢复原来的白板入口。';
+  end;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if SimpleInstall and (CurPageID = wpSelectDir) then
+  begin
+    WizardForm.NextButton.Caption := '立即安装(&I)';
+    WizardForm.ActiveControl := WizardForm.NextButton;
+  end
+  else if (not FirstInstall) and (CurPageID = wpSelectTasks) then
+  begin
+    WizardForm.PageNameLabel.Caption := '更新 {#AppName}';
+    WizardForm.PageDescriptionLabel.Caption := '保留已有设置和课堂资料。';
+    WizardForm.SelectTasksLabel.Caption := '请先保存课堂内容并关闭展台窗口。空闲的后台进程将自动退出。';
+    WizardForm.NextButton.Caption := '立即更新(&I)';
+  end;
+end;
+
+function Choice(const Name: String; Box: TNewCheckBox): String;
+begin
+  if Box.Checked then Result := Name else Result := '!' + Name;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+var
+  Choices: String;
+begin
+  Result := SimpleInstall and (PageID = wpSelectTasks);
+  if not Result then Exit;
+  // Inno 在离开目录页后才初始化任务列表。
+  Choices := Choice('desktopicon', DesktopChoice) + ',' + Choice('autostart', StartupChoice);
+  if IsAdminInstallMode then
+    Choices := Choices + ',' + Choice('whiteboard', WhiteboardChoice);
+  WizardSelectTasks(Choices);
+end;
 
 function LinkWhiteboard: Boolean;
 var
@@ -172,19 +279,56 @@ begin
   end;
 end;
 
-// 退出命令须由已安装的 EXE 发送，旧版未等待结束时由 Restart Manager 处理占用。
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+// 只尝试以写权限打开已有文件，不截断、不修改。其他登录会话也可能占用程序。
+function CanReplace(const Exe: String): Boolean;
 var
-  Exe: String;
+  Stream: TFileStream;
+begin
+  Result := not FileExists(Exe);
+  if Result then Exit;
+  try
+    Stream := TFileStream.Create(Exe, fmOpenWrite or fmShareDenyNone);
+    Stream.Free;
+    Result := True;
+  except
+    Log('程序文件暂不可替换：' + GetExceptionMessage);
+  end;
+end;
+
+function CheckClassroom: String;
+var
+  Exe, Target: String;
   Code: Integer;
 begin
   Result := '';
-  Exe := ExpandConstant('{app}\{#AppExe}');
-  if not FileExists(Exe) then
-    Exit;
+  Target := ExpandConstant('{app}\{#AppExe}');
+  if PreviousDir <> '' then
+  begin
+    Exe := AddBackslash(PreviousDir) + '{#AppExe}';
+    if not CanReplace(Exe) then
+    begin
+      // 仅调用同一安装范围已登记的程序，绝不对旧版降级使用 quit。
+      if not ExecAsOriginalUser(Exe, 'prepare-upgrade', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+        Result := '暂时无法检查展台状态。请保存课堂内容并从展台菜单退出，再重试。'
+      else if Code = 10 then
+        Result := '展台正在使用中。请先保存批注，等拍摄或导入完成后关闭展台窗口，再重试。'
+      else if Code = 2 then
+        Result := '旧版展台仍在运行。请保存课堂内容，在展台左下角菜单中点击「退出」，再重试。'
+      else if (Code <> 0) or not CanReplace(Exe) then
+        Result := '展台尚未退出或文件仍被占用。请确认其他登录用户也已结束授课，再重试。';
+    end;
+  end;
+  if (Result = '') and not CanReplace(Target) then
+    Result := '安装目录中的展台程序正在使用或无法写入。请退出展台或检查目录权限后重试。';
+end;
 
-  if not ExecAsOriginalUser(Exe, 'quit', '', SW_HIDE, ewWaitUntilTerminated, Code) then
-    Log(Format('无法启动已安装的退出客户端（%d）。', [Code]))
-  else if Code <> 0 then
-    Log(Format('常驻进程退出客户端返回 %d。', [Code]));
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  repeat
+    Result := CheckClassroom;
+    if Result = '' then Exit;
+    Log('暂停安装：' + Result);
+    if WizardSilent then Exit;
+  until MsgBox(Result + #13#10#13#10 + '现在取消安装也不会影响当前课堂。',
+    mbInformation, MB_RETRYCANCEL) <> IDRETRY;
 end;

@@ -5,7 +5,9 @@
 use super::*;
 use crate::test_rng::{Rng, iterations, seeds};
 
-const ALL: [Command; 10] = [
+const ALL: [Command; 12] = [
+    Command::QuitIfIdle,
+    Command::ClassActive,
     Command::Show,
     Command::ShowDebug,
     Command::ShowFromWhiteboard,

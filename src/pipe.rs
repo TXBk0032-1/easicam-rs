@@ -368,7 +368,7 @@ fn handle_connection(mut file: File, tx: Sender<Request>, lifecycle: &Lifecycle)
         } else {
             IDLE_TIMEOUT
         });
-        if cmd == Command::Ping
+        if matches!(cmd, Command::Ping | Command::QuitIfIdle)
             && let Some(reply) = lifecycle.ping_reply()
         {
             if ipc::write_command(&mut file, reply).is_err() {
@@ -387,7 +387,7 @@ fn handle_connection(mut file: File, tx: Sender<Request>, lifecycle: &Lifecycle)
             // Main loop is gone; nothing left to serve.
             return;
         }
-        if matches!(cmd, Command::Ping | Command::Release) {
+        if matches!(cmd, Command::Ping | Command::Release | Command::QuitIfIdle) {
             let timeout = if cmd == Command::Release {
                 std::time::Duration::from_secs(4)
             } else {

@@ -331,6 +331,38 @@ pub fn quit() -> io::Result<bool> {
     quit_on(&pipe_name()?, QUIT_TIMEOUT)
 }
 
+/// 安装程序只可结束空闲常驻。true 表示没有进程或已确认退出，false 表示课堂仍开着。
+pub fn prepare_upgrade() -> io::Result<bool> {
+    prepare_upgrade_on(&pipe_name()?, QUIT_TIMEOUT)
+}
+
+pub fn prepare_upgrade_on(name: &str, timeout: Duration) -> io::Result<bool> {
+    let deadline = Instant::now() + timeout;
+    let (mut file, process) = match connect(name, timeout.min(PING_TIMEOUT))? {
+        Connection::NoServer => return Ok(true),
+        Connection::Busy => return Err(quit_timeout()),
+        Connection::Connected(file, process) => (file, process),
+    };
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        let result = ipc::write_command(&mut file, Command::QuitIfIdle)
+            .and_then(|()| ipc::read_frame(&mut file));
+        let _ = tx.send(result);
+    });
+    let left = || deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(left()) {
+        Ok(Ok(Some(Ok(Command::ClassActive)))) => return Ok(false),
+        Ok(Ok(Some(Ok(Command::Starting)))) => return Err(io::ErrorKind::WouldBlock.into()),
+        // 进程可能比回包先结束，必须以操作系统确认的退出为准。
+        _ => {}
+    }
+    if process.wait(left())? {
+        Ok(true)
+    } else {
+        Err(quit_timeout())
+    }
+}
+
 /// [`quit`] 的指定管道版本。
 pub fn quit_on(name: &str, timeout: Duration) -> io::Result<bool> {
     let deadline = Instant::now() + timeout;

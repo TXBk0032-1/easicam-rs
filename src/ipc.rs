@@ -41,6 +41,10 @@ pub enum Command {
     Stopping,
     /// Exit the resident process.
     Quit,
+    /// 仅当没有课堂窗口时退出。由常驻主循环一次完成判断与退出。
+    QuitIfIdle,
+    /// 展台仍在使用，升级程序须保留当前会话。
+    ClassActive,
 }
 
 impl Command {
@@ -56,6 +60,8 @@ impl Command {
             Command::Starting => 8,
             Command::Stopping => 9,
             Command::ShowFromWhiteboard => 10,
+            Command::QuitIfIdle => 11,
+            Command::ClassActive => 12,
         }
     }
 
@@ -71,6 +77,8 @@ impl Command {
             8 => Command::Starting,
             9 => Command::Stopping,
             10 => Command::ShowFromWhiteboard,
+            11 => Command::QuitIfIdle,
+            12 => Command::ClassActive,
             _ => return None,
         })
     }
@@ -168,7 +176,9 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    const ALL: [Command; 10] = [
+    const ALL: [Command; 12] = [
+        Command::QuitIfIdle,
+        Command::ClassActive,
         Command::Show,
         Command::ShowDebug,
         Command::ShowFromWhiteboard,

@@ -4,7 +4,7 @@
 
 use easicam::ipc::{self, Command, Request};
 use easicam::pipe::{IDLE_TIMEOUT, bind, reserve_instance};
-use easicam::watchdog::{Outcome, Probe, launch_on, probe_on, quit_on};
+use easicam::watchdog::{Outcome, Probe, launch_on, prepare_upgrade_on, probe_on, quit_on};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -148,6 +148,23 @@ fn one_missed_ping_does_not_restart_the_resident() {
 const QUIT_FIXTURE_PIPE: &str = "EASICAM_TEST_QUIT_PIPE";
 
 #[test]
+fn upgrade_never_sends_unconditional_quit_to_a_class() {
+    let name = r"\\.\pipe\easicam-test-upgrade-active";
+    let rx = start_server(name);
+    let server = thread::spawn(move || {
+        let req = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(req.cmd, Command::QuitIfIdle);
+        req.reply.send(Command::ClassActive).unwrap();
+        let req = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(req.cmd, Command::Ping);
+        req.reply.send(Command::Pong).unwrap();
+    });
+    assert!(!prepare_upgrade_on(name, Duration::from_secs(2)).unwrap());
+    assert!(matches!(probe_on(name, TIMEOUT).unwrap(), Probe::Alive(_)));
+    server.join().unwrap();
+}
+
+#[test]
 fn quit_fixture() {
     let Ok(name) = std::env::var(QUIT_FIXTURE_PIPE) else {
         return;
@@ -176,11 +193,13 @@ fn quit_waits_for_a_starting_resident_to_finish_cleanup() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(20));
     }
+    assert!(prepare_upgrade_on(&name, TIMEOUT).is_err());
     let start = Instant::now();
     assert!(quit_on(&name, Duration::from_secs(3)).unwrap());
     assert!(start.elapsed() >= Duration::from_millis(250));
     assert!(child.try_wait().unwrap().unwrap().success());
     assert!(!quit_on(&name, TIMEOUT).unwrap());
+    assert!(prepare_upgrade_on(&name, TIMEOUT).unwrap());
 }
 
 #[test]

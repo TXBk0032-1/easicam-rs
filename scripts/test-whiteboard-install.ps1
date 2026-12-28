@@ -13,9 +13,9 @@ if ($machine.OpenSubKey($key) -or (Test-Path $target)) {
     throw '执行器已有展台，停止安装测试'
 }
 
-function Invoke-Setup([string] $File, [string] $Options) {
-    $process = Start-Process -FilePath $File -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART $Options" -Wait -PassThru
-    if ($process.ExitCode -ne 0) { throw "安装或卸载失败，退出码 $($process.ExitCode)" }
+function Invoke-Setup([string] $File, [string] $Options, [int] $ExpectedExit = 0) {
+    $process = Start-Process -FilePath $File -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART $Options" -WindowStyle Hidden -Wait -PassThru
+    if ($process.ExitCode -ne $ExpectedExit) { throw "安装程序预期退出码 $ExpectedExit，实际为 $($process.ExitCode)" }
 }
 function Install-Camera([string] $Tasks) {
     Invoke-Setup $installer "/ALLUSERS /DIR=`"$target`" /TASKS=`"$Tasks`""
@@ -50,6 +50,14 @@ if ((Test-Path "$target/Data/logs/current.log") -or !(Test-Path "$copy/Data/logs
     throw '安装目录和便携副本未正确区分'
 }
 Assert-Entry $original
+# 模拟其他会话仍在占用程序。Inno 在准备阶段返回 7，不能替换程序或接管白板。
+$lock = [IO.File]::Open($exe, 'Open', 'Read', 'Read')
+try {
+    Invoke-Setup $installer "/ALLUSERS /DIR=`"$target`" /TASKS=`"whiteboard`"" 7
+    Assert-Entry $original
+} finally {
+    $lock.Dispose()
+}
 Install-Camera 'whiteboard'
 Assert-Entry $exe
 # 重装不能把原路径备份覆盖为自己的路径。
