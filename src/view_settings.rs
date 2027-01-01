@@ -27,6 +27,11 @@ use super::window_style::{self, HEADER, RAIL, Scroll, client_rect, repaint};
 pub(super) const MESSAGE: u32 = WM_APP + 12;
 const CLASS: PCWSTR = w!("EasiCamSettings");
 const CONTENT: i32 = RAIL + 28;
+const ROW: i32 = 42;
+const FEATURE_TOP: i32 = 354;
+const FEATURE_STEP: i32 = 52;
+const WEIGHT_TOP: i32 = 170;
+const WEIGHT_STEP: i32 = 78;
 const TBM_GETPOS: u32 = WM_USER;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,11 +54,11 @@ impl Page {
 
     fn height(self) -> i32 {
         match self {
-            Self::Camera => 1114,
-            Self::Capture => 390,
-            Self::Display => 355,
-            Self::Prediction => 470,
-            Self::Files => 438,
+            Self::Camera => 1296,
+            Self::Capture => FEATURE_TOP + ROW + 76,
+            Self::Display => 456,
+            Self::Prediction => WEIGHT_TOP + WEIGHT_STEP * WEIGHTS.len() as i32 + ROW + 8,
+            Self::Files => 494,
         }
     }
 }
@@ -218,6 +223,7 @@ const WEIGHTS: [(Id, Id, &str, &str); 4] = [
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Label,
+    RowLabel,
     Button,
     Navigation,
     Combo,
@@ -232,7 +238,7 @@ impl Kind {
     fn native(self) -> (PCWSTR, u32) {
         let tab = WS_TABSTOP.0;
         match self {
-            Self::Label => (w!("STATIC"), 0),
+            Self::Label | Self::RowLabel => (w!("STATIC"), 0),
             Self::Button => (w!("BUTTON"), tab),
             Self::Navigation => (w!("BUTTON"), tab | BS_OWNERDRAW as u32),
             Self::Combo => (
@@ -403,7 +409,7 @@ fn create(owner: HWND, page: Page) -> Result<HWND> {
         };
         // 重开窗口时复用本进程已注册的窗口类。
         RegisterClassW(&class);
-        let (width, height) = (scale(736), scale(520));
+        let (width, height) = (scale(800), scale(568));
         let hwnd = CreateWindowExW(
             WS_EX_CONTROLPARENT,
             CLASS,
@@ -420,7 +426,7 @@ fn create(owner: HWND, page: Page) -> Result<HWND> {
         )?;
         // 支持圆角的系统使用 DWM 裁剪，旧版 Windows 保留直角。
         use windows::Win32::Graphics::Dwm::*;
-        let corner = DWMWCP_ROUND;
+        let corner = DWMWCP_ROUNDSMALL;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -458,9 +464,9 @@ fn select_page(hwnd: HWND, page: Page) {
         window.text(
             Id::Heading,
             match page {
-                Page::Camera => "摄像头设置",
+                Page::Camera => "摄像头",
                 Page::Capture => "拍摄选项",
-                Page::Display => "显示与笔迹设置",
+                Page::Display => "显示与笔迹",
                 Page::Prediction => "笔尖预测",
                 Page::Files => "文件管理",
             },
@@ -484,6 +490,13 @@ pub(super) fn sync(
     distances: &str,
 ) {
     with_window(|window| {
+        if style::set_appearance(model.appearance) {
+            repaint(window.hwnd);
+            repaint(window.body);
+            for control in &window.controls {
+                repaint(control.hwnd);
+            }
+        }
         window.camera_open = model.current_camera.is_some() && model.is_live;
         window.combo(
             Id::Camera,
@@ -608,6 +621,7 @@ impl Window {
     fn new(hwnd: HWND, owner: HWND, page: Page, instance: HINSTANCE) -> Result<Self> {
         let dpi = crate::win_compat::window_dpi(hwnd);
         let body = style::viewport(hwnd, instance)?;
+        style::set_appearance(Appearance::Light);
         let mut window = Self {
             hwnd,
             body,
@@ -647,282 +661,147 @@ impl Window {
         }
 
         use Kind::*;
-        let (camera, display, files) = (Some(Page::Camera), Some(Page::Display), Some(Page::Files));
-        let capture = Some(Page::Capture);
-        let x = CONTENT;
         for (i, ((_, text), id)) in Page::ALL.into_iter().zip(TABS).enumerate() {
+            // 导航与主工具栏一样上图下文，实际高度由可用空间决定。
             window.add(
                 instance,
                 None,
-                (
-                    Navigation,
-                    Some(id),
-                    text,
-                    [12, 78 + i as i32 * 50, RAIL - 24, 42],
-                ),
+                (Navigation, Some(id), text, [0, i as i32, RAIL, 0]),
             )?;
         }
-
         window.add(
             instance,
             None,
-            (Label, Some(Id::Heading), "", [x, 16, -48, 34]),
+            (RowLabel, Some(Id::Heading), "", [CONTENT, 0, -48, HEADER]),
         )?;
         window.add(
             instance,
             None,
-            (Button, Some(Id::Close), "关闭设置", [-54, 13, 38, 38]),
+            (Button, Some(Id::Close), "关闭设置", [-60, 8, 48, 48]),
         )?;
-        for (page, kind, id, text, pos) in [
-            (capture, Label, None, "照片画质（JPEG）", [x, 79, 0, 24]),
-            (capture, Combo, Some(Id::Quality), "", [x, 105, 230, 160]),
-            (
-                capture,
-                Label,
-                None,
-                "数值越高，字迹细节保留越多，照片文件也越大。",
-                [x, 146, 0, 44],
-            ),
-            (
-                capture,
-                CheckBox,
-                Some(Id::Denoise),
-                "自动降噪",
-                [x, 200, 185, 28],
-            ),
-            (
-                capture,
-                Label,
-                None,
-                "根据画面噪声自动调节强度，保护文字和彩色笔迹边缘。",
-                [x, 235, 0, 50],
-            ),
-            (
-                capture,
-                Label,
-                None,
-                "拍照时会等待对焦稳定。冻结画面按当前帧保存。",
-                [x, 295, 0, 48],
-            ),
-            (camera, Label, None, "信号源", [x, 79, 0, 24]),
-            (camera, Combo, Some(Id::Camera), "", [x, 104, 0, 230]),
-            (camera, Label, None, "分辨率", [x, 162, -134, 24]),
-            (camera, Combo, Some(Id::Resolution), "", [x, 188, -134, 230]),
-            (camera, Label, None, "帧率偏好", [-140, 162, 116, 24]),
-            (camera, Combo, Some(Id::Rate), "", [-140, 188, 116, 130]),
-            (camera, Label, None, "对焦", [x, 250, 0, 24]),
-            (camera, Radio, Some(Id::Auto), "自动", [x, 278, 75, 28]),
-            (camera, Radio, Some(Id::Lock), "手动", [x + 82, 278, 75, 28]),
-            (
-                camera,
-                Button,
-                Some(Id::Refresh),
-                "读取状态",
-                [-120, 276, 96, 32],
-            ),
-            (camera, Slider, Some(Id::Slider), "", [x, 321, -180, 36]),
-            (camera, Edit, Some(Id::Value), "", [-192, 325, 82, 28]),
-            (camera, Button, Some(Id::Apply), "应用", [-98, 325, 74, 28]),
-            (camera, Label, Some(Id::Status), "", [x, 367, 0, 43]),
-            (
-                camera,
-                CheckBox,
-                Some(Id::SoftwareFocus),
-                "软件对焦（实验性）",
-                [x, 414, 218, 28],
-            ),
-            (
-                camera,
-                Button,
-                Some(Id::SaveCalibration),
-                "保存桌面焦点",
-                [-150, 412, 126, 32],
-            ),
-            (
-                camera,
-                Label,
-                Some(Id::CalibrationStatus),
-                "",
-                [x, 458, 0, 46],
-            ),
-            (
-                camera,
-                Label,
-                None,
-                "展台梯形校正（实验性）",
-                [x, 534, 0, 24],
-            ),
-            (
-                camera,
-                Button,
-                Some(Id::Desk),
-                "用 A4 纸校正",
-                [x, 563, 125, 31],
-            ),
-            (
-                camera,
-                Button,
-                Some(Id::DeskReset),
-                "恢复原画",
-                [x + 137, 563, 96, 31],
-            ),
-            (
-                camera,
-                Button,
-                Some(Id::CompareDesk),
-                "对比 3 秒",
-                [x + 241, 563, 86, 31],
-            ),
-            (camera, Label, Some(Id::DeskStatus), "", [x, 604, 0, 52]),
-            (
-                camera,
-                CheckBox,
-                Some(Id::PredictFocus),
-                "两帧估焦（实验性）",
-                [x, 666, 240, 28],
-            ),
-            (
-                camera,
-                CheckBox,
-                Some(Id::LearnFocus),
-                "自动学习焦点（实验性）",
-                [x, 702, 228, 30],
-            ),
-            (
-                camera,
-                Button,
-                Some(Id::ClearLearned),
-                "清除学习记录",
-                [-138, 701, 114, 31],
-            ),
-            (camera, Label, Some(Id::LearnStatus), "", [x, 742, 0, 74]),
-            (
-                camera,
-                Label,
-                None,
-                "手动距离标定（可选）　手动调清细字，输入镜头到纸面的厘米数。标定会向两侧各试一步再回位。",
-                [x, 824, 0, 78],
-            ),
-            (camera, Edit, Some(Id::Distance), "", [x, 906, 60, 28]),
-            (camera, Label, None, "厘米", [x + 68, 909, 45, 25]),
-            (
-                camera,
-                Button,
-                Some(Id::Fit),
-                "标定此距离",
-                [x + 115, 904, 102, 32],
-            ),
-            (
-                camera,
-                Button,
-                Some(Id::ResetFit),
-                "清除记录",
-                [x + 225, 904, 92, 32],
-            ),
-            (
-                camera,
-                Button,
-                Some(Id::Recall),
-                "按距离调焦（标定范围内）",
-                [x, 946, 240, 32],
-            ),
-            (camera, Label, Some(Id::Points), "", [x, 988, 0, 116]),
-            (display, Label, None, "主题", [x, 79, 0, 24]),
-            (display, Combo, Some(Id::Theme), "", [x, 104, 168, 120]),
-            (display, Label, None, "笔压强度", [x, 155, 0, 24]),
-            (display, Slider, Some(Id::Pressure), "", [x, 182, -154, 36]),
-            (
-                display,
-                Label,
-                Some(Id::PressureValue),
-                "",
-                [-149, 190, 55, 24],
-            ),
-            (
-                display,
-                Button,
-                Some(Id::ApplyPressure),
-                "应用",
-                [-98, 183, 74, 29],
-            ),
-            (
-                display,
-                Label,
-                None,
-                "0% 等宽，100% 完整压感。应用到新笔画。",
-                [x, 227, 0, 42],
-            ),
-            (
-                display,
-                CheckBox,
-                Some(Id::SteadyInk),
-                "慢速书写防抖",
-                [x, 270, 240, 28],
-            ),
-            (
-                display,
-                Label,
-                None,
-                "轻微平滑慢写时的抖动，保留起笔和收笔位置。",
-                [x, 306, 0, 46],
-            ),
-            (files, Label, None, "照片位置", [x, 79, 0, 24]),
-            (files, Path, Some(Id::Photos), "", [x, 104, 0, 27]),
-            (
-                files,
-                Button,
-                Some(Id::OpenPhotos),
-                "打开",
-                [x, 140, 75, 29],
-            ),
-            (
-                files,
-                Button,
-                Some(Id::ChangePhotos),
-                "更改…",
-                [x + 87, 140, 82, 29],
-            ),
-            (files, Label, None, "数据目录", [x, 190, 0, 24]),
-            (files, Path, Some(Id::Data), "", [x, 215, -100, 27]),
-            (
-                files,
-                Button,
-                Some(Id::OpenData),
-                "打开",
-                [-99, 215, 75, 29],
-            ),
-            (files, Label, None, "自动清理", [x, 259, 0, 24]),
-            (files, Combo, Some(Id::Retention), "", [x, 283, 168, 175]),
-            (files, Label, None, "日志级别", [x, 328, 0, 24]),
-            (files, Combo, Some(Id::LogLevel), "", [x, 353, 168, 120]),
-            (
-                files,
-                Label,
-                None,
-                "详细日志记录采集、渲染、重连和对焦情况。",
-                [x, 392, 0, 46],
-            ),
-        ] {
-            window.add(instance, page, (kind, id, text, pos))?;
-        }
-        for (i, (id, _, label)) in FEATURES.into_iter().enumerate() {
-            let indent = if i == 0 { 0 } else { 24 };
-            window.add(
-                instance,
-                capture,
-                (
-                    CheckBox,
-                    Some(id),
-                    label,
-                    [x + indent, 350 + i as i32 * 36, 0, 30],
-                ),
-            )?;
-        }
+        window.add_camera_controls(instance)?;
+        window.add_capture_controls(instance)?;
+        window.add_display_controls(instance)?;
         window.add_prediction_controls(instance)?;
+        window.add_file_controls(instance)?;
         window.fonts();
         window.send(Id::Pressure, TBM_SETRANGEMAX, 1, 100);
         window.send(Id::Pressure, TBM_SETLINESIZE, 0, 1);
         Ok(window)
+    }
+
+    // 坐标以 96 DPI 为准。负的横坐标相对右边缘，非正宽度填充到右侧留白。
+    // 下拉框的高度包含展开的列表，收起时的高度在 fonts 中统一设置。
+    fn add_camera_controls(&mut self, instance: HINSTANCE) -> Result<()> {
+        use Kind::*;
+        let x = CONTENT;
+        let mut add = |kind, id, text: &str, pos| {
+            self.add(instance, Some(Page::Camera), (kind, id, text, pos))
+        };
+        add(RowLabel, None, "信号源", [x, 82, 94, ROW])?;
+        add(Combo, Some(Id::Camera), "", [x + 100, 82, 0, 260])?;
+        add(Label, None, "分辨率", [x, 146, -134, 26])?;
+        add(Combo, Some(Id::Resolution), "", [x, 176, -134, 260])?;
+        add(Label, None, "帧率偏好", [-140, 146, 116, 26])?;
+        add(Combo, Some(Id::Rate), "", [-140, 176, 116, 140])?;
+
+        add(RowLabel, None, "对焦", [x, 256, 94, ROW])?;
+        add(Radio, Some(Id::Auto), "自动", [x + 100, 256, 88, ROW])?;
+        add(Radio, Some(Id::Lock), "手动", [x + 188, 256, 88, ROW])?;
+        add(Button, Some(Id::Refresh), "读取状态", [-136, 256, 112, ROW])?;
+        add(Slider, Some(Id::Slider), "", [x, 312, -194, ROW])?;
+        add(Edit, Some(Id::Value), "", [-206, 312, 86, ROW])?;
+        add(Button, Some(Id::Apply), "应用", [-108, 312, 84, ROW])?;
+        add(Label, Some(Id::Status), "", [x, 364, 0, 64])?;
+
+        add(CheckBox, Some(Id::SoftwareFocus), "软件对焦（实验性）", [x, 454, 0, ROW])?;
+        add(Label, Some(Id::CalibrationStatus), "", [x, 506, -152, 56])?;
+        add(Button, Some(Id::SaveCalibration), "保存桌面焦点", [-164, 506, 140, ROW])?;
+        add(CheckBox, Some(Id::PredictFocus), "两帧估焦（实验性）", [x, 572, 0, ROW])?;
+        add(CheckBox, Some(Id::LearnFocus), "自动学习焦点（实验性）", [x, 624, 0, ROW])?;
+        add(Label, Some(Id::LearnStatus), "", [x, 680, -152, 90])?;
+        add(Button, Some(Id::ClearLearned), "清除学习记录", [-164, 680, 140, ROW])?;
+
+        add(Label, None, "展台梯形校正（实验性）", [x, 796, 0, 28])?;
+        add(Button, Some(Id::Desk), "用 A4 纸校正", [x, 832, 136, ROW])?;
+        add(Button, Some(Id::DeskReset), "恢复原画", [x + 148, 832, 112, ROW])?;
+        add(Button, Some(Id::CompareDesk), "对比 3 秒", [x + 272, 832, 112, ROW])?;
+        add(Label, Some(Id::DeskStatus), "", [x, 884, 0, 68])?;
+
+        add(Label, None, "手动距离标定（可选）", [x, 984, 0, 28])?;
+        add(
+            Label,
+            None,
+            "手动调清细字，输入镜头到纸面的距离。标定时焦点会向两侧各试一步再回位。",
+            [x, 1018, 0, 64],
+        )?;
+        add(Edit, Some(Id::Distance), "", [x, 1086, 78, ROW])?;
+        add(RowLabel, None, "厘米", [x + 88, 1086, 42, ROW])?;
+        add(Button, Some(Id::Fit), "标定此距离", [x + 140, 1086, 120, ROW])?;
+        add(Button, Some(Id::ResetFit), "清除记录", [x + 272, 1086, 112, ROW])?;
+        add(Button, Some(Id::Recall), "按距离调焦（标定范围内）", [x, 1140, 260, ROW])?;
+        add(Label, Some(Id::Points), "", [x, 1192, 0, 104])
+    }
+
+    fn add_capture_controls(&mut self, instance: HINSTANCE) -> Result<()> {
+        use Kind::*;
+        let x = CONTENT;
+        let mut add = |kind, id, text: &str, pos| {
+            self.add(instance, Some(Page::Capture), (kind, id, text, pos))
+        };
+        add(RowLabel, None, "照片画质（JPEG）", [x, 88, 156, ROW])?;
+        add(Combo, Some(Id::Quality), "", [-260, 88, 236, 220])?;
+        add(
+            Label,
+            None,
+            "画质越高，保留的字迹细节越多，照片文件也越大。",
+            [x, 146, 0, 48],
+        )?;
+        add(CheckBox, Some(Id::Denoise), "自动降噪", [x, 220, 0, ROW])?;
+        add(
+            Label,
+            None,
+            "根据画面噪声调节强度，保留文字和彩色笔迹的边缘。",
+            [x, 274, 0, 48],
+        )?;
+        for (i, (id, _, label)) in FEATURES.into_iter().enumerate() {
+            let indent = if i == 0 { 0 } else { 24 };
+            let y = FEATURE_TOP + i as i32 * FEATURE_STEP;
+            add(CheckBox, Some(id), label, [x + indent, y, 0, ROW])?;
+        }
+        add(
+            Label,
+            None,
+            "拍照时会等待对焦稳定。冻结画面按当前帧保存。",
+            [x, FEATURE_TOP + ROW + 28, 0, 48],
+        )
+    }
+
+    fn add_display_controls(&mut self, instance: HINSTANCE) -> Result<()> {
+        use Kind::*;
+        let x = CONTENT;
+        let mut add = |kind, id, text: &str, pos| {
+            self.add(instance, Some(Page::Display), (kind, id, text, pos))
+        };
+        add(RowLabel, None, "主题", [x, 88, 120, ROW])?;
+        add(Combo, Some(Id::Theme), "", [-232, 88, 208, 140])?;
+        add(Label, None, "笔压强度", [x, 186, 0, 28])?;
+        add(Slider, Some(Id::Pressure), "", [x, 222, -164, ROW])?;
+        add(RowLabel, Some(Id::PressureValue), "", [-178, 222, 64, ROW])?;
+        add(Button, Some(Id::ApplyPressure), "应用", [-108, 222, 84, ROW])?;
+        add(
+            Label,
+            None,
+            "0% 等宽，100% 完整压感。应用到新笔画。",
+            [x, 278, 0, 48],
+        )?;
+        add(CheckBox, Some(Id::SteadyInk), "慢速书写防抖", [x, 352, 0, ROW])?;
+        add(
+            Label,
+            None,
+            "轻微平滑慢写时的抖动，保留起笔和收笔位置。",
+            [x, 408, 0, 48],
+        )
     }
 
     fn add_prediction_controls(&mut self, instance: HINSTANCE) -> Result<()> {
@@ -933,7 +812,7 @@ impl Window {
             self.add(
                 instance,
                 page,
-                (Radio, Some(id), text, [x + 96 * i as i32, 70, 90, 30]),
+                (Radio, Some(id), text, [x + 108 * i as i32, 80, 108, ROW]),
             )?;
         }
         self.add(
@@ -942,45 +821,61 @@ impl Window {
             (
                 Label,
                 None,
-                "自适应权重可调至 0%–200%。100% 为默认值，0% 忽略该项。",
-                [x, 110, 0, 46],
+                "权重范围 0%–200%。默认 100%，0% 忽略该项。",
+                [x, 130, 0, 38],
             ),
         )?;
         for (i, (slider, value, label, hint)) in WEIGHTS.into_iter().enumerate() {
-            let y = 158 + 65 * i as i32;
-            self.add(instance, page, (Label, None, label, [x, y + 4, 90, 24]))?;
+            let y = WEIGHT_TOP + WEIGHT_STEP * i as i32;
+            self.add(instance, page, (RowLabel, None, label, [x, y, 96, ROW]))?;
             self.add(
                 instance,
                 page,
-                (Slider, Some(slider), "", [x + 90, y, -60, 30]),
+                (Slider, Some(slider), "", [x + 100, y, -72, ROW]),
             )?;
             self.add(
                 instance,
                 page,
-                (Label, Some(value), "", [-78, y + 4, 54, 24]),
+                (RowLabel, Some(value), "", [-82, y, 58, ROW]),
             )?;
-            self.add(instance, page, (Label, None, hint, [x, y + 33, 0, 24]))?;
+            self.add(instance, page, (Label, None, hint, [x, y + ROW, 0, 30]))?;
             self.send(slider, TBM_SETRANGEMAX, 1, 200);
         }
+        let y = WEIGHT_TOP + WEIGHT_STEP * WEIGHTS.len() as i32 + 8;
         self.add(
             instance,
             page,
-            (
-                Button,
-                Some(Id::ResetPrediction),
-                "恢复默认",
-                [x, 428, 106, 34],
-            ),
+            (Button, Some(Id::ResetPrediction), "恢复默认", [x, y, 120, ROW]),
         )?;
         self.add(
             instance,
             page,
-            (
-                Button,
-                Some(Id::ApplyPrediction),
-                "应用",
-                [-118, 428, 94, 34],
-            ),
+            (Button, Some(Id::ApplyPrediction), "应用", [-144, y, 120, ROW]),
+        )
+    }
+
+    fn add_file_controls(&mut self, instance: HINSTANCE) -> Result<()> {
+        use Kind::*;
+        let x = CONTENT;
+        let mut add = |kind, id, text: &str, pos| {
+            self.add(instance, Some(Page::Files), (kind, id, text, pos))
+        };
+        add(Label, None, "照片位置", [x, 84, 0, 26])?;
+        add(Path, Some(Id::Photos), "", [x, 116, -196, ROW])?;
+        add(Button, Some(Id::OpenPhotos), "打开", [-208, 116, 84, ROW])?;
+        add(Button, Some(Id::ChangePhotos), "更改…", [-112, 116, 88, ROW])?;
+        add(Label, None, "数据目录", [x, 190, 0, 26])?;
+        add(Path, Some(Id::Data), "", [x, 222, -100, ROW])?;
+        add(Button, Some(Id::OpenData), "打开", [-112, 222, 88, ROW])?;
+        add(RowLabel, None, "自动清理", [x, 318, 120, ROW])?;
+        add(Combo, Some(Id::Retention), "", [-232, 318, 208, 260])?;
+        add(RowLabel, None, "日志级别", [x, 388, 120, ROW])?;
+        add(Combo, Some(Id::LogLevel), "", [-232, 388, 208, 140])?;
+        add(
+            Label,
+            None,
+            "详细日志记录采集、渲染、重连和对焦情况。",
+            [x, 446, 0, 48],
         )
     }
 
@@ -1043,7 +938,7 @@ impl Window {
                     w!("Microsoft YaHei UI"),
                 )
             };
-            let (normal, heading) = (create(14, 400), create(20, 600));
+            let (normal, heading) = (create(16, 400), create(20, 400));
             for widget in &self.controls {
                 let font = if widget.id == Some(Id::Heading) {
                     heading
@@ -1066,7 +961,7 @@ impl Window {
                         widget.hwnd,
                         CB_SETITEMHEIGHT,
                         Some(WPARAM(usize::MAX)),
-                        Some(LPARAM(self.px(32) as isize)),
+                        Some(LPARAM(self.px(ROW - 6) as isize)),
                     );
                 }
             }
@@ -1077,12 +972,16 @@ impl Window {
         }
     }
 
-    fn scroll_area(&self) -> Scroll {
-        let extra = if self.page == Page::Capture && self.enhancement_open {
-            7 * 36
+    fn feature_offset(&self) -> i32 {
+        if self.page == Page::Capture && self.enhancement_open {
+            (FEATURES.len() as i32 - 1) * FEATURE_STEP
         } else {
             0
-        };
+        }
+    }
+
+    fn scroll_area(&self) -> Scroll {
+        let extra = self.feature_offset();
         Scroll::new(
             client_rect(self.hwnd).bottom - self.px(HEADER + 6),
             self.px(self.page.height() + extra + 20 - HEADER),
@@ -1109,7 +1008,10 @@ impl Window {
             );
         }
         for widget in &self.controls {
-            let [x, y, w, h] = widget.pos;
+            let [x, mut y, w, h] = widget.pos;
+            if widget.page == Some(Page::Capture) && widget.kind == Kind::Label && y > FEATURE_TOP {
+                y += self.feature_offset();
+            }
             let x = self.px(x) + if x < 0 { client.right } else { 0 };
             let w = if w <= 0 {
                 (client.right - x - self.px(24 - w)).max(1)
@@ -1122,11 +1024,16 @@ impl Window {
                 (x, self.px(y))
             };
             let (mut w, mut h) = (w, self.px(h));
+            if widget.kind == Kind::Navigation {
+                let step = ((client.bottom - top) / TABS.len() as i32).clamp(1, self.px(98));
+                y = top + widget.pos[1] * step;
+                h = step;
+            }
             if matches!(widget.kind, Kind::Edit | Kind::Path) {
                 x += self.px(8);
-                y += self.px(4);
+                y += self.px(10);
                 w = (w - self.px(16)).max(1);
-                h -= self.px(6);
+                h -= self.px(18);
             }
             let show = widget.page.is_none_or(|page| page == self.page)
                 && (self.enhancement_open

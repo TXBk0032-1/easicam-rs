@@ -95,7 +95,7 @@ impl Appearance {
         }
     }
 
-    fn chrome_color(self, color: Color) -> Color {
+    pub(crate) fn chrome_color(self, color: Color) -> Color {
         if self == Self::Light {
             return color;
         }

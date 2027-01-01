@@ -3,16 +3,10 @@ use crate::canvas::Color;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-pub(super) const RAIL: i32 = 168;
+pub(super) const RAIL: i32 = 124;
 pub(super) const HEADER: i32 = 64;
 pub(super) const WHITE: Color = Color(0xFFFFFFFF);
-pub(super) const PANE: Color = Color(0xFFF2F6FC);
 pub(super) const INK: Color = Color(0xFF172C48);
-pub(super) const DIM: Color = Color(0xFF526680);
-pub(super) const BLUE: Color = Color(0xFF126BD6);
-pub(super) const PALE: Color = Color(0xFFEAF3FF);
-pub(super) const BORDER: Color = Color(0xFFCBDAEA);
-pub(super) const MUTED: Color = Color(0xFF8393A9);
 
 pub(super) fn rgb(c: Color) -> COLORREF {
     COLORREF(u32::from(c.r()) | (u32::from(c.g()) << 8) | (u32::from(c.b()) << 16))
